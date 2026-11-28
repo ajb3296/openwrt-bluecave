@@ -12,6 +12,7 @@ KERNEL_PATCHVER:=6.18
 
 DEFAULT_PACKAGES += \
 	iw \
+	uboot-envtools \
 	wifi-scripts \
 	wireless-regdb \
 	wpad-basic-mbedtls

@@ -36,3 +36,6 @@ git-src
 .ccache
 .sccache
 .vscode*
+
+# Vendor WAV500 firmware blobs - extracted at install time (see docs/bringup-plan.md), never committed
+target/linux/grx500/base-files/lib/firmware/wav500/
