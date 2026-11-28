@@ -416,6 +416,7 @@ static int wav500_cfg_del_station(struct wiphy *wiphy, struct net_device *dev,
 	if (!priv->fw_ready || !params->mac)
 		return 0;
 	if (!wav500_sta_find_sid(priv, params->mac, &sid)) {
+		wav500_umi_stop_sid(priv, sid);
 		wav500_umi_remove_sta(priv, sid);
 		wav500_umi_remove_sid(priv, sid);
 		wav500_sta_unregister(priv, params->mac);

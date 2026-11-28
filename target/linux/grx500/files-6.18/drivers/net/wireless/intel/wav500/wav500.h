@@ -201,6 +201,7 @@ int wav500_umi_set_tpc_gen5(struct wav500_priv *priv, u8 target_ch);
 int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id);
 int wav500_umi_request_sid(struct wav500_priv *priv, const u8 *mac, u16 *sid_out);
 int wav500_umi_remove_sid(struct wav500_priv *priv, u16 sid);
+int wav500_umi_stop_sid(struct wav500_priv *priv, u16 sid);
 int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		       const u8 *mac, struct station_parameters *params);
 int wav500_umi_remove_sta(struct wav500_priv *priv, u16 sid);

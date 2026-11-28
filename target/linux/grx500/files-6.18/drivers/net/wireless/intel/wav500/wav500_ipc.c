@@ -1541,6 +1541,24 @@ int wav500_umi_remove_sid(struct wav500_priv *priv, u16 sid)
 	return rsp[2] ? -EIO : 0;
 }
 
+/* The upper-FW requires per-SID traffic to be quiesced (CSM state machine)
+ * before the station can be removed; removing without it trips a
+ * MAC_FATAL (GroupID=10 ChannelSwitchManager, "illegal event").
+ */
+int wav500_umi_stop_sid(struct wav500_priv *priv, u16 sid)
+{
+	u8 req[4] = { };
+	u8 rsp[4] = { };
+	int ret;
+
+	put_unaligned_le16(sid, &req[0]);
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_STOP_TRAFFIC_REQ, 0,
+				      req, sizeof(req), rsp, sizeof(rsp), 5000);
+	if (ret)
+		return ret;
+	return rsp[2] ? -EIO : 0;
+}
+
 int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		       const u8 *mac, struct station_parameters *params)
 {
