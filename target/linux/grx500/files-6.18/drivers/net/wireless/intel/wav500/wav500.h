@@ -136,6 +136,7 @@ struct wav500_priv {
 	u32 tx_mgmt_count;
 	u32 rx_data_count;
 	u32 tx_data_count;
+	u32 tx_done_count;
 	spinlock_t sta_lock;
 	struct wav500_sta_entry stas[WAV500_MAX_STAS];
 	u64 mgmt_cookie;

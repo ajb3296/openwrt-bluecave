@@ -415,7 +415,11 @@ static void wav500_drain_bss_tx(struct wav500_priv *priv)
 		u32 idx;
 
 		rmb();
+		if (!(le32_to_cpu(hd->w[3]) & WAV500_HD_OWN_BIT))
+			break;
 		idx = le32_to_cpu(hd->w[4]);
+		hd->w[3] = cpu_to_le32(le32_to_cpu(hd->w[3]) &
+				      ~WAV500_HD_OWN_BIT);
 		ring->read_idx++;
 		if (ring->read_idx >= ring->count)
 			ring->read_idx = 0;
@@ -500,17 +504,29 @@ static void wav500_drain_data_tx(struct wav500_priv *priv)
 		u32 idx;
 
 		rmb();
+		/* Only consume HDs the FW has actually completed (OWN set);
+		 * consuming un-completed HDs desyncs read_idx from the FW
+		 * pointer and permanently wedges the TX ring.
+		 */
+		if (!(le32_to_cpu(hd->w[3]) & WAV500_HD_OWN_BIT))
+			break;
 		idx = le32_to_cpu(hd->w[4]);
+		hd->w[3] = cpu_to_le32(le32_to_cpu(hd->w[3]) &
+				      ~WAV500_HD_OWN_BIT);
 		ring->read_idx++;
 		if (ring->read_idx >= ring->count)
 			ring->read_idx = 0;
 		if (idx < ring->count)
 			clear_bit(idx, ring->in_use);
+		priv->tx_done_count++;
 		consumed++;
 	}
 
-	if (consumed)
+	if (consumed) {
 		wav500_ring_clear_int(priv, ring, consumed);
+		if (priv->primary_vif && priv->primary_vif->ndev)
+			netif_wake_queue(priv->primary_vif->ndev);
+	}
 }
 
 void wav500_dma_tasklet(struct tasklet_struct *t)
@@ -626,13 +642,23 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		return wav500_dma_tx_eapol(priv, vap_id, skb->data, skb->len);
 
 	is_mcast = is_multicast_ether_addr(skb->data);
-	if (!is_mcast && wav500_sta_find_sid(priv, skb->data, &sid))
+	if (!is_mcast && wav500_sta_find_sid(priv, skb->data, &sid)) {
+		pr_info_ratelimited("wav500 tx: no sid for %pM vap=%u",
+				    skb->data, vap_id);
+		pr_cont(", sent=%u\n", priv->tx_data_count);
 		return -ENOENT;
+	}
 
 	spin_lock_irqsave(&priv->dp_lock, flags);
 	slot = find_first_zero_bit(ring->in_use, ring->count);
 	if (slot >= ring->count) {
+		u32 hds = wav500_ring_get_hds(priv, ring);
+
 		spin_unlock_irqrestore(&priv->dp_lock, flags);
+		pr_info_ratelimited("wav500 tx ring full: %d/%u w=%u r=%u hds=%u sent=%u\n",
+				    bitmap_weight(ring->in_use, ring->count),
+				    ring->count, ring->write_idx, ring->read_idx,
+				    hds, priv->tx_data_count);
 		return -EBUSY;
 	}
 	set_bit(slot, ring->in_use);

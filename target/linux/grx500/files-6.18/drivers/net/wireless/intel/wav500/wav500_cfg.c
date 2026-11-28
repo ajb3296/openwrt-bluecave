@@ -162,6 +162,13 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 	ret = wav500_dma_tx_data(priv, vif->vap_id, skb);
 	if (ret) {
 		ndev->stats.tx_dropped++;
+		if (ret == -EBUSY) {
+			/* Ring full: kick completions and pause the queue so
+			 * a lost completion IRQ cannot wedge TX permanently.
+			 */
+			tasklet_schedule(&priv->dp_tasklet);
+			netif_stop_queue(ndev);
+		}
 	} else {
 		ndev->stats.tx_packets++;
 		ndev->stats.tx_bytes += skb->len;
@@ -420,6 +427,11 @@ static int wav500_cfg_del_station(struct wiphy *wiphy, struct net_device *dev,
 		wav500_umi_remove_sta(priv, sid);
 		wav500_umi_remove_sid(priv, sid);
 		wav500_sta_unregister(priv, params->mac);
+		pr_info("wav500 del_station %pM sid=%u: sent=%u done=%u in_use=%d\n",
+			params->mac, sid, priv->tx_data_count,
+			priv->tx_done_count,
+			bitmap_weight(priv->tx_ring.in_use,
+				      priv->tx_ring.count));
 	}
 	return 0;
 }
