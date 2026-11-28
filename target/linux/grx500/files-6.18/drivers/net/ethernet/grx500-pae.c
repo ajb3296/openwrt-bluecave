@@ -552,6 +552,11 @@ int grx500_pae_session_add(struct grx500_pae_ctx *ctx,
 		ret = grx500_pae_mac_alloc(ctx, flow->src_mac, &smac_idx);
 		if (ret)
 			goto err_mtu;
+		if (smac_idx > 0xff) {
+			grx500_pae_mac_put(ctx, smac_idx);
+			ret = -ENOSPC;
+			goto err_mtu;
+		}
 	}
 	if (flow->use_dst_mac) {
 		ret = grx500_pae_mac_alloc(ctx, flow->dst_mac, &dmac_idx);
@@ -593,7 +598,7 @@ int grx500_pae_session_add(struct grx500_pae_ctx *ctx,
 		prog.key[5] = idx;
 		ret = grx500_pae_rtbl_write(ctx, &prog);
 		if (ret)
-			goto err_pppoe;
+			goto err_sess;
 		memset(&prog, 0, sizeof(prog));
 	}
 
@@ -644,6 +649,15 @@ int grx500_pae_session_add(struct grx500_pae_ctx *ctx,
 	return 0;
 
 err_sess:
+	if (ctx->sess[idx].prev >= 0) {
+		s16 prev = ctx->sess[idx].prev;
+
+		ctx->sess[prev].next = -1;
+		ctx->sess[prev].hw_next = prev;
+	}
+	ctx->sess[idx].valid = false;
+	ctx->sess[idx].prev = -1;
+	ctx->sess[idx].next = -1;
 	grx500_pae_link_free(ctx, idx);
 err_pppoe:
 	if (flow->pppoe_en)

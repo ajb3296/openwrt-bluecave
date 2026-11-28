@@ -1,0 +1,79 @@
+From: Blue Cave OpenWrt Bringup <bringup@localhost>
+Subject: [PATCH] mips: mips-cm: route GRX500 SSX7 window through IOCU
+
+On GRX500/GRX350 the bootloader does not program CP0 CMGCRBase with a
+usable value (it reads back 0x40800000, which decodes to the DDR alias
+at 0x08000000<<4), so mips_cm_probe() fails its sanity check and the
+generic GCR accessors stay disabled. As a consequence GCR region
+registers REG0..REG3 keep their reset value (0xffff0000, target
+DISABLED) and the CM's IOCU never routes the SSX7 peripheral window at
+0xa0000000. Every CPU access to MPE/TOE/MCPY (0xa0000000, 0xa2000000,
+0xa2800000, ...) then terminates as a bus error (Data bus error ->
+do_be -> panic).
+
+The vendor 3.10 kernel hardcodes the CM/GCMP base at 0x12300000
+(arch/mips/include/asm/mach-lantiq/grx500/lantiq_soc.h, GCMP_BASE_ADDR;
+consistent with the GIC living at CM+0x2000 = 0x12320000) and programs
+GCR region 0 for the SSX7 window before any SSX7 driver touches it:
+
+  gcmp_setregion(0, 0xa0000000, 0xf8000000, CMDEFTGT_IOCU2)
+  /* "Second IOCU for MPE or other master access register" */
+
+Measured on-board (6.18.64, out-of-tree test module): the GCR block at
+0x12300000 is real (GCR_CONFIG=0x00080201, NUMIOCU=2, PCORES=1) with
+REG0..REG3 at reset 0xffff0000. Writing REG0_BASE=0xa0000000 and
+REG0_MASK=0xf8000000|CMTGT_IOCU1 immediately makes 0xa2800200 (MCPY)
+and 0xa2000000 (TOE) readable; before that they raise SIGBUS/DBE.
+
+Add a small DT-qualified early initcall in mips-cm.c that maps the CM
+block and programs region 0 exactly like the vendor kernel. The generic
+mips_cm_probe()/mips_cm_phys_base() machinery is deliberately left
+untouched: the existing SMP/VMB core bring-up paths were validated with
+the GCR accessors disabled and must not change behaviour.
+
+--- a/arch/mips/kernel/mips-cm.c
++++ b/arch/mips/kernel/mips-cm.c
+@@ -312,6 +312,43 @@ int mips_cm_probe(void)
+ 	return 0;
+ }
+ 
++/*
++ * GRX500/GRX350: the SSX7 window (MPE/TOE/MCPY at 0xa0000000..) sits behind
++ * the CM's IOCU and is only decoded once a GCR region register routes it
++ * there. CP0 CMGCRBase is not programmed by the GRX500 bootloader, so the
++ * generic CM probe fails and no regions are ever programmed. The CM/GCMP
++ * block lives at a fixed SoC address (0x12300000; the GIC is at +0x2000 and
++ * is mapped from DT), and the vendor kernel programs region 0 exactly as
++ * below before any SSX7 access. Do the same here, without enabling the rest
++ * of the GCR framework, which the SMP bring-up paths expect to stay off.
++ */
++#define GRX500_CM_BASE			0x12300000
++#define GRX500_SSX7_WINDOW_BASE		0xa0000000
++#define GRX500_SSX7_WINDOW_MASK		0xf8000000
++
++static int __init grx500_cm_iocu_window(void)
++{
++	void __iomem *gcr;
++
++	if (!of_machine_is_compatible("intel,grx500") &&
++	    !of_machine_is_compatible("lantiq,xrx500"))
++		return 0;
++
++	gcr = ioremap(GRX500_CM_BASE, 0x1000);
++	if (!gcr)
++		return -ENOMEM;
++
++	writel(GRX500_SSX7_WINDOW_BASE, gcr + 0x090); /* GCR_REGn_BASE0 */
++	writel(0, gcr + 0x094);
++	writel(GRX500_SSX7_WINDOW_MASK | CM_GCR_REGn_MASK_CMTGT_IOCU1,
++	       gcr + 0x098); /* GCR_REGn_MASK0 */
++	writel(0, gcr + 0x09c);
++
++	iounmap(gcr);
++	return 0;
++}
++early_initcall(grx500_cm_iocu_window);
++
+ void mips_cm_lock_other(unsigned int cluster, unsigned int core,
+ 			unsigned int vp, unsigned int block)
+ {

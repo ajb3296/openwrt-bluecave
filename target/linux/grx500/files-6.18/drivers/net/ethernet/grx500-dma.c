@@ -1951,6 +1951,22 @@ int ltq_dma_p2p_cfg(u32 rx_chan, u32 tx_chan)
 }
 EXPORT_SYMBOL(ltq_dma_p2p_cfg);
 
+static inline void dma_desc_sync_for_cpu(struct dma_ctrl *pctrl,
+					 struct dmax_chan *pch, u32 idx)
+{
+	dma_sync_single_for_cpu(pctrl->dev,
+				pch->desc_phys + idx * pctrl->desc_size,
+				pctrl->desc_size, DMA_BIDIRECTIONAL);
+}
+
+static inline void dma_desc_sync_for_device(struct dma_ctrl *pctrl,
+					    struct dmax_chan *pch, u32 idx)
+{
+	dma_sync_single_for_device(pctrl->dev,
+				   pch->desc_phys + idx * pctrl->desc_size,
+				   pctrl->desc_size, DMA_BIDIRECTIONAL);
+}
+
 static int dma_chan_4dws_read(struct dmax_chan *pch, char **dataptr, void **opt)
 {
 	unsigned long sys_flag;
@@ -1962,6 +1978,7 @@ static int dma_chan_4dws_read(struct dmax_chan *pch, char **dataptr, void **opt)
 
 	spin_lock_irqsave(&pch->irq_lock, sys_flag);
 	/* Get the rx data first */
+	dma_desc_sync_for_cpu(pctrl, pch, pch->curr_desc);
 	rx_desc_p = (struct dma_rx_desc *)pch->desc_base + pch->curr_desc;
 	if (!((rx_desc_p->status.field.own == CPU_OWN)
 		&& rx_desc_p->status.field.c)) {
@@ -1996,6 +2013,7 @@ static int dma_chan_4dws_read(struct dmax_chan *pch, char **dataptr, void **opt)
 		wmb();
 		rx_desc_p->status.field.own = DMA_OWN;
 		wmb();
+		dma_desc_sync_for_device(pctrl, pch, pch->curr_desc);
 	} else {
 	/*
 	 * It will handle client driver using the dma_device_desc_setup
@@ -2010,6 +2028,7 @@ static int dma_chan_4dws_read(struct dmax_chan *pch, char **dataptr, void **opt)
 		wmb();
 		rx_desc_p->status.field.own = DMA_OWN;
 		wmb();
+		dma_desc_sync_for_device(pctrl, pch, pch->curr_desc);
 	}
 
 	/*
@@ -2034,6 +2053,7 @@ static int dma_chan_2dws_read(struct dmax_chan *pch, char **dataptr, void **opt)
 
 	spin_lock_irqsave(&pch->irq_lock, sys_flag);
 	/* Get the rx data first */
+	dma_desc_sync_for_cpu(pctrl, pch, pch->curr_desc);
 	rx_desc_p = (struct dma_rx_desc_2dw *)pch->desc_base + pch->curr_desc;
 	if (!((rx_desc_p->status.field.own == CPU_OWN)
 		&& rx_desc_p->status.field.c)) {
@@ -2067,6 +2087,7 @@ static int dma_chan_2dws_read(struct dmax_chan *pch, char **dataptr, void **opt)
 		wmb();
 		rx_desc_p->status.field.own = DMA_OWN;
 		wmb();
+		dma_desc_sync_for_device(pctrl, pch, pch->curr_desc);
 	} else {
 	/*
 	 * It will handle client driver using the dma_device_desc_setup
@@ -2081,6 +2102,7 @@ static int dma_chan_2dws_read(struct dmax_chan *pch, char **dataptr, void **opt)
 		wmb();
 		rx_desc_p->status.field.own = DMA_OWN;
 		wmb();
+		dma_desc_sync_for_device(pctrl, pch, pch->curr_desc);
 	}
 
 	/*
@@ -2132,6 +2154,7 @@ static int dma_chan_4dws_write(struct dmax_chan *pch, char *dataptr,
 	 * If its sendout then clear the buffer based on the client driver
 	 * buffer free callaback function
 	 */
+	dma_desc_sync_for_cpu(pctrl, pch, pch->prev_desc);
 	tx_desc_p = (struct dma_tx_desc *)pch->desc_base + pch->prev_desc;
 	while ((tx_desc_p->status.field.own == CPU_OWN)
 		&& tx_desc_p->status.field.c) {
@@ -2140,11 +2163,14 @@ static int dma_chan_4dws_write(struct dmax_chan *pch, char *dataptr,
 		pch->free((char *) __va(tx_desc_p->data_pointer),
 			pch->opt[pch->prev_desc]);
 		memset(tx_desc_p, 0, sizeof(*tx_desc_p));
+		dma_desc_sync_for_device(pctrl, pch, pch->prev_desc);
 		pch->prev_desc = (pch->prev_desc + 1) % (pch->desc_len);
+		dma_desc_sync_for_cpu(pctrl, pch, pch->prev_desc);
 		tx_desc_p = (struct dma_tx_desc *)pch->desc_base
 			+ pch->prev_desc;
 	}
 	/* Set the current descriptor pointer */
+	dma_desc_sync_for_cpu(pctrl, pch, pch->curr_desc);
 	tx_desc_p = (struct dma_tx_desc *)pch->desc_base + pch->curr_desc;
 
 	/*
@@ -2156,7 +2182,8 @@ static int dma_chan_4dws_write(struct dmax_chan *pch, char *dataptr,
 	if ((tx_desc_p->status.field.own == DMA_OWN)
 		|| tx_desc_p->status.field.c) {
 		/* This descriptor has not been released */
-		pch->intr_handler(pch->lnr, pch->priv, TX_BUF_FULL_INT);
+		if (pch->intr_handler)
+			pch->intr_handler(pch->lnr, pch->priv, TX_BUF_FULL_INT);
 		spin_unlock_irqrestore(&pch->irq_lock, sys_flag);
 		return 0;
 	}
@@ -2177,14 +2204,17 @@ static int dma_chan_4dws_write(struct dmax_chan *pch, char *dataptr,
 	wmb();
 	tx_desc_p->status.field.own = DMA_OWN;
 	wmb();
+	dma_desc_sync_for_device(pctrl, pch, pch->curr_desc);
 	pch->curr_desc++;
 	if (pch->curr_desc == pch->desc_len)
 		pch->curr_desc = 0;
 	/* Check if the next descriptor is available */
+	dma_desc_sync_for_cpu(pctrl, pch, pch->curr_desc);
 	tx_desc_p = (struct dma_tx_desc *)pch->desc_base + pch->curr_desc;
 	if ((tx_desc_p->status.field.own == DMA_OWN || pch->desc_len == 1)
 		/* || tx_desc_p->status.field.C */)
-		pch->intr_handler(pch->lnr, pch->priv, TX_BUF_FULL_INT);
+		if (pch->intr_handler)
+			pch->intr_handler(pch->lnr, pch->priv, TX_BUF_FULL_INT);
 
 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
@@ -2214,6 +2244,7 @@ static int dma_chan_2dws_write(struct dmax_chan *pch, char *dataptr,
 	 * If its sendout then clear the buffer based on the client driver
 	 * buffer free callaback function
 	 */
+	dma_desc_sync_for_cpu(pctrl, pch, pch->prev_desc);
 	tx_desc_p = (struct dma_tx_desc_2dw *)pch->desc_base + pch->prev_desc;
 	while ((tx_desc_p->status.field.own == CPU_OWN)
 		&& tx_desc_p->status.field.c) {
@@ -2222,11 +2253,14 @@ static int dma_chan_2dws_write(struct dmax_chan *pch, char *dataptr,
 		pch->free((char *) __va(tx_desc_p->data_pointer),
 			pch->opt[pch->prev_desc]);
 		memset(tx_desc_p, 0, sizeof(*tx_desc_p));
+		dma_desc_sync_for_device(pctrl, pch, pch->prev_desc);
 		pch->prev_desc = (pch->prev_desc + 1) % (pch->desc_len);
+		dma_desc_sync_for_cpu(pctrl, pch, pch->prev_desc);
 		tx_desc_p = (struct dma_tx_desc_2dw *) pch->desc_base
 			+ pch->prev_desc;
 	}
 	/* Set the current descriptor pointer */
+	dma_desc_sync_for_cpu(pctrl, pch, pch->curr_desc);
 	tx_desc_p = (struct dma_tx_desc_2dw *)pch->desc_base + pch->curr_desc;
 
 	/*
@@ -2238,7 +2272,8 @@ static int dma_chan_2dws_write(struct dmax_chan *pch, char *dataptr,
 	if ((tx_desc_p->status.field.own == DMA_OWN)
 		|| tx_desc_p->status.field.c) {
 		/* This descriptor has not been released */
-		pch->intr_handler(pch->lnr, pch->priv, TX_BUF_FULL_INT);
+		if (pch->intr_handler)
+			pch->intr_handler(pch->lnr, pch->priv, TX_BUF_FULL_INT);
 		spin_unlock_irqrestore(&pch->irq_lock, sys_flag);
 		return 0;
 	}
@@ -2258,14 +2293,17 @@ static int dma_chan_2dws_write(struct dmax_chan *pch, char *dataptr,
 	wmb();
 	tx_desc_p->status.field.own = DMA_OWN;
 	wmb();
+	dma_desc_sync_for_device(pctrl, pch, pch->curr_desc);
 	pch->curr_desc++;
 	if (pch->curr_desc == pch->desc_len)
 		pch->curr_desc = 0;
 	/* Check if the next descriptor is available */
+	dma_desc_sync_for_cpu(pctrl, pch, pch->curr_desc);
 	tx_desc_p = (struct dma_tx_desc_2dw *)pch->desc_base + pch->curr_desc;
 	if ((tx_desc_p->status.field.own == DMA_OWN)
 		/* || tx_desc_p->status.field.C */)
-		pch->intr_handler(pch->lnr, pch->priv, TX_BUF_FULL_INT);
+		if (pch->intr_handler)
+			pch->intr_handler(pch->lnr, pch->priv, TX_BUF_FULL_INT);
 
 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
@@ -2658,7 +2696,7 @@ static void dma_disable_irq(struct irq_data *d)
 		return;
 
 	cn = d->irq - pctrl->irq_base;
-	reg_off = (cn > 32) ? DMA_IRNEN1 : DMA_IRNEN;
+	reg_off = (cn >= 32) ? DMA_IRNEN1 : DMA_IRNEN;
 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
 	ltq_dma_w32_mask(pctrl, BIT((cn & 0x1f)), 0, reg_off);
 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
@@ -2675,7 +2713,7 @@ static void dma_enable_irq(struct irq_data *d)
 		return;
 
 	cn = d->irq - pctrl->irq_base;
-	reg_off = (cn > 32) ? DMA_IRNEN1 : DMA_IRNEN;
+	reg_off = (cn >= 32) ? DMA_IRNEN1 : DMA_IRNEN;
 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
 	ltq_dma_w32_mask(pctrl, 0, BIT((cn & 0x1f)), reg_off);
 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
@@ -2691,7 +2729,7 @@ static void dma_ack_irq(struct irq_data *d)
 		return;
 
 	cn = d->irq - pctrl->irq_base;
-	reg_off = (cn > 32) ? DMA_IRNCR1 : DMA_IRNCR;
+	reg_off = (cn >= 32) ? DMA_IRNCR1 : DMA_IRNCR;
 	ltq_dma_w32(pctrl, BIT((cn & 0x1f)), reg_off);
 }
 
@@ -2706,10 +2744,10 @@ static void dma_mask_and_ack_irq(struct irq_data *d)
 		return;
 
 	cn = d->irq - pctrl->irq_base;
-	reg_off = (cn > 32) ? DMA_IRNEN1 : DMA_IRNEN;
+	reg_off = (cn >= 32) ? DMA_IRNEN1 : DMA_IRNEN;
 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
 	ltq_dma_w32_mask(pctrl, BIT((cn & 0x1f)), 0, reg_off);
-	reg_off = (cn > 32) ? DMA_IRNCR1 : DMA_IRNCR;
+	reg_off = (cn >= 32) ? DMA_IRNCR1 : DMA_IRNCR;
 	ltq_dma_w32(pctrl, BIT((cn & 0x1f)), reg_off);
 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
 }

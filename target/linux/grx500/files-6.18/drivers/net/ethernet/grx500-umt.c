@@ -9,11 +9,14 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <linux/spinlock.h>
 #include <asm/mipsregs.h>
+#include <asm/paccess.h>
 #include <linux/lantiq_dmax.h>
 
 #define GRX500_MCPY_INT_MASK		0x080
@@ -47,6 +50,19 @@
 #define GRX500_MCPY_DBASE		0x10600u
 #define GRX500_MCPY_DBASE_OFFSET	0x100u
 #define GRX500_MCPY_DMA_DESC_SIZE	8u
+
+/* CGU/PMU clock gate block (cgu@16200000). Measured on-board: module0
+ * gate1 STAT at 0x120 reads 0x1ef27fe4 at boot (all gates ON, matching
+ * the vendor GATE1_CLK_MASK), EN at 0x124 / DIS at 0x128 are write-only
+ * self-clearing control aliases. Writing EN asserts the TOE (bit 22) and
+ * MPE (bit 23) gates that clock the SSX7 bridge carrying MCPY traffic;
+ * the actual gate-off panic cause was the unprogrammed CM GCR_REG0 IOCU
+ * window, not these gates, but asserting them here is harmless and
+ * matches the vendor clock driver's final state.
+ */
+#define GRX500_CGU_GATE1_EN		0x124
+#define GRX500_GATE1_TOE		BIT(22)
+#define GRX500_GATE1_MPE		BIT(23)
 
 struct grx500_umt_port {
 	spinlock_t lock;
@@ -450,37 +466,6 @@ int grx500_umt_release(u32 umt_id, u32 ep_id)
 }
 EXPORT_SYMBOL_GPL(grx500_umt_release);
 
-static int grx500_umt_enable_sys_clk(struct device *dev, const char *dev_id,
-				     struct clk **out_clk, unsigned long *rate)
-{
-	struct clk *clk;
-	int ret;
-
-	clk = clk_get_sys(dev_id, NULL);
-	if (IS_ERR(clk)) {
-		dev_err(dev, "clk_get_sys(%s) failed: %ld\n",
-			dev_id, PTR_ERR(clk));
-		*out_clk = NULL;
-		return PTR_ERR(clk);
-	}
-
-	ret = clk_prepare_enable(clk);
-	if (ret) {
-		dev_err(dev, "clk_prepare_enable(%s) failed: %d\n",
-			dev_id, ret);
-		clk_put(clk);
-		*out_clk = NULL;
-		return ret;
-	}
-
-	if (rate && !*rate)
-		*rate = clk_get_rate(clk);
-	*out_clk = clk;
-	dev_info(dev, "enabled clock %s (rate=%lu)\n",
-		 dev_id, clk_get_rate(clk));
-	return 0;
-}
-
 static void grx500_umt_disable_sys_clk(struct clk **clk)
 {
 	if (!*clk)
@@ -560,6 +545,7 @@ static int grx500_umt_probe(struct platform_device *pdev)
 {
 	struct grx500_umt_ctx *ctx;
 	struct resource *res;
+	struct regmap *cgu;
 	unsigned long rate = 0;
 	u32 val, i;
 	int ret;
@@ -577,18 +563,35 @@ static int grx500_umt_probe(struct platform_device *pdev)
 	if (IS_ERR(ctx->base))
 		return PTR_ERR(ctx->base);
 
-	/* SSX7/SSX8 (TOE/MCPY/MPE) CGU clock gates are disabled by default at boot. */
-	ret = grx500_umt_enable_sys_clk(&pdev->dev, "1e300000.dma",
-					&ctx->toe_clk, &rate);
-	if (ret)
-		return ret;
+	/* Assert the TOE (bit 22) and MPE (bit 23) clock gates through the
+	 * CGU/PMU syscon's write-only gate1 EN alias (0x124) before
+	 * touching the engine. Measured on-board these gates are already
+	 * ON at boot (gate1 STAT 0x120 == 0x1ef27fe4); the write is
+	 * idempotent insurance against a bootloader that disabled them.
+	 */
+	cgu = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
+					      "lantiq,cgu-syscon");
+	if (IS_ERR(cgu))
+		return dev_err_probe(&pdev->dev, PTR_ERR(cgu),
+				     "failed to get CGU syscon\n");
+	regmap_write(cgu, GRX500_CGU_GATE1_EN,
+		     GRX500_GATE1_TOE | GRX500_GATE1_MPE);
 
-	ret = grx500_umt_enable_sys_clk(&pdev->dev, "a0000000.mpe",
-					&ctx->mpe_clk, &rate);
-	if (ret) {
-		grx500_umt_disable_sys_clk(&ctx->toe_clk);
-		return ret;
+	/* Acquire optional DT clock; fall back to default FPI rate if absent. */
+	ctx->toe_clk = clk_get_optional(&pdev->dev, NULL);
+	if (IS_ERR(ctx->toe_clk))
+		return dev_err_probe(&pdev->dev, PTR_ERR(ctx->toe_clk),
+				     "failed to get UMT clock\n");
+	if (ctx->toe_clk) {
+		ret = clk_prepare_enable(ctx->toe_clk);
+		if (ret) {
+			clk_put(ctx->toe_clk);
+			ctx->toe_clk = NULL;
+			return ret;
+		}
+		rate = clk_get_rate(ctx->toe_clk);
 	}
+	ctx->mpe_clk = NULL;
 	ctx->clk_mhz = rate ? max_t(u32, rate / 1000000u, 1) :
 			      (GRX500_UMT_DEFAULT_CLK_HZ / 1000000u);
 
@@ -604,8 +607,22 @@ static int grx500_umt_probe(struct platform_device *pdev)
 		ctx->ports[i].dma_cid = dmacid;
 	}
 
+	/* First touch of MCPY: if SSX7 is still unclocked the load raises a
+	 * Data bus error; get_dbe() (MIPS DBE-safe accessor) converts that
+	 * into -EFAULT so probe fails cleanly instead of halting the board.
+	 */
+	if (get_dbe(val, (u32 __force __iomem *)
+		    (ctx->base + GRX500_MCPY_GCTRL))) {
+		dev_err(&pdev->dev, "MCPY register access failed (SSX7 not clocked?)\n");
+		return -ENODEV;
+	}
+	if (val == 0x0 || val == 0xffffffff) {
+		dev_err(&pdev->dev, "MCPY GCTRL reads 0x%08x, giving up\n", val);
+		return -ENODEV;
+	}
+
 	/* Reset MCPY/UMT engine before programming EVA SegCtl and UMT regs (vendor mcpy_sw_reset). */
-	val = grx500_umt_read(ctx, GRX500_MCPY_GCTRL) | BIT(4);
+	val |= BIT(4);
 	grx500_umt_write(ctx, GRX500_MCPY_GCTRL, val);
 	for (i = 0; i < 10000; i++) {
 		if (!(grx500_umt_read(ctx, GRX500_MCPY_GCTRL) & BIT(4)))

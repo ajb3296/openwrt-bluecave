@@ -88,6 +88,20 @@
 			reg = <1>;
 			clocks = <&cpu_clk>;
 		};
+
+		cpu@2 {
+			device_type = "cpu";
+			compatible = "mips,interAptiv";
+			reg = <2>;
+			clocks = <&cpu_clk>;
+		};
+
+		cpu@3 {
+			device_type = "cpu";
+			compatible = "mips,interAptiv";
+			reg = <3>;
+			clocks = <&cpu_clk>;
+		};
 	};
 
 	cpu_clk: cpu-clk {
@@ -361,7 +375,10 @@
 
 	mcpy: mcpy@a2800000 {
 		compatible = "lantiq,grx500-umt";
-		reg = <0xa2800000 0x1000>;
+		reg = <0xa2800000 0x800000>;
+		clocks = <&fpi_clk>;
+		lantiq,cgu-syscon = <&cgu0>;
+		status = "okay";
 		lantiq,umt0-dmacid = <7>;
 		lantiq,umt1-dmacid = <8>;
 		lantiq,umt2-dmacid = <9>;

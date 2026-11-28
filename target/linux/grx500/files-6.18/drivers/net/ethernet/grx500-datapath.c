@@ -3276,6 +3276,7 @@ static void grx500_datapath_remove(struct platform_device *pdev)
 	if (netif_running(dp->ndev))
 		dev_close(dp->ndev);
 	grx500_shutdown(dp);
+	netif_napi_del(&dp->napi);
 	unregister_netdevice(dp->ndev);
 	rtnl_unlock();
 	mutex_lock(&dp->pae_lock);
@@ -3285,7 +3286,6 @@ static void grx500_datapath_remove(struct platform_device *pdev)
 	}
 	mutex_unlock(&dp->pae_lock);
 	grx500_pae_destroy(dp->pae);
-	netif_napi_del(&dp->napi);
 	free_netdev(dp->ndev);
 	device_remove_file(&pdev->dev, &dev_attr_status);
 }
