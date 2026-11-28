@@ -577,20 +577,16 @@ static int grx500_umt_probe(struct platform_device *pdev)
 	regmap_write(cgu, GRX500_CGU_GATE1_EN,
 		     GRX500_GATE1_TOE | GRX500_GATE1_MPE);
 
-	/* Acquire optional DT clock; fall back to default FPI rate if absent. */
-	ctx->toe_clk = clk_get_optional(&pdev->dev, NULL);
+	/* Acquire optional DT clock (devm-managed: enabled here, disabled on
+	 * any later probe error and on remove); fall back to default FPI
+	 * rate if absent.
+	 */
+	ctx->toe_clk = devm_clk_get_optional_enabled(&pdev->dev, NULL);
 	if (IS_ERR(ctx->toe_clk))
 		return dev_err_probe(&pdev->dev, PTR_ERR(ctx->toe_clk),
 				     "failed to get UMT clock\n");
-	if (ctx->toe_clk) {
-		ret = clk_prepare_enable(ctx->toe_clk);
-		if (ret) {
-			clk_put(ctx->toe_clk);
-			ctx->toe_clk = NULL;
-			return ret;
-		}
+	if (ctx->toe_clk)
 		rate = clk_get_rate(ctx->toe_clk);
-	}
 	ctx->mpe_clk = NULL;
 	ctx->clk_mhz = rate ? max_t(u32, rate / 1000000u, 1) :
 			      (GRX500_UMT_DEFAULT_CLK_HZ / 1000000u);
@@ -697,7 +693,9 @@ static void grx500_umt_remove(struct platform_device *pdev)
 	grx500_umt_cleanup_mcpy_dma(ctx);
 	g_umt_ctx = NULL;
 	grx500_umt_disable_sys_clk(&ctx->mpe_clk);
-	grx500_umt_disable_sys_clk(&ctx->toe_clk);
+	/* toe_clk is devm-managed (devm_clk_get_optional_enabled) and is
+	 * disabled automatically after remove.
+	 */
 }
 
 static const struct of_device_id grx500_umt_of_match[] = {
