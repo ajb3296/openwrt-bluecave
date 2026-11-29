@@ -1648,8 +1648,22 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 
 	put_unaligned_le16(sid, &req[0]);
 	req[2] = vap_id;
-	req[4] = 0; /* band */
-	req[5] = 0;
+	/* Vendor UMI_STA_ADD byte layout (from _mtlk_core_ap_add_sta_req):
+	 *   byte4 = u8ListenInterval, byte5 = u8BSS_Coex_20/40,
+	 *   byte6 = u8UAPSD_Queues,   byte7 = u8Max_SP.
+	 * These drive the firmware's power-save buffering/TIM for this STA.
+	 * Leaving ListenInterval at 0 (we previously mislabelled byte4 as
+	 * "band") starves a power-save client's downlink unicast: the FW
+	 * never delivers the buffered DHCP ACK/OFFER to the sleeping phone,
+	 * so it retransmits and is aged out ~18s later. Populate the listen
+	 * interval from the association request (hostapd fills
+	 * params->listen_interval); keep U-APSD off (UAPSD_Queues=Max_SP=0).
+	 */
+	if (params && params->listen_interval > 0)
+		req[4] = (u8)min_t(int, params->listen_interval, 0xff);
+	req[5] = 0; /* BSS_Coex_20/40 */
+	req[6] = 0; /* UAPSD_Queues (U-APSD disabled) */
+	req[7] = 0; /* Max_SP */
 	if (params && params->aid)
 		put_unaligned_le16(params->aid, &req[8]);
 	else

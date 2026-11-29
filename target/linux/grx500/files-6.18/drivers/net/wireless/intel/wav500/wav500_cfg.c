@@ -432,7 +432,12 @@ static int wav500_cfg_change_station(struct wiphy *wiphy, struct net_device *dev
 				     const u8 *mac,
 				     struct station_parameters *params)
 {
-	/* Station was already added to FW in add_station; do not re-send STA_ADD */
+	/* Station was already added to FW in add_station; do not re-send
+	 * STA_ADD. The cfg80211 AP path exposes no power-save station flag
+	 * (NL80211_STA_FLAG_* has no POWER_SAVE), so the client's PS state
+	 * is tracked only by hostapd/mac80211 and by the firmware from the
+	 * air frames; there is nothing PS-specific to forward here.
+	 */
 	return 0;
 }
 
