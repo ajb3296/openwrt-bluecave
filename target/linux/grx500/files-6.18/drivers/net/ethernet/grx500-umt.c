@@ -76,6 +76,7 @@ struct grx500_umt_port {
 	void __iomem *dqpc_reg;
 	void __iomem *dst_iomem;
 	u32 dst_mapped_phys;
+	bool dst_mapped;
 	u32 dq_idx;
 	u32 sw_ticks;
 	u32 sw_writes;
@@ -280,6 +281,34 @@ void grx500_umt_sw_set_dqpc(u32 umt_id, void __iomem *dqpc_reg)
 }
 EXPORT_SYMBOL_GPL(grx500_umt_sw_set_dqpc);
 
+/*
+ * Point the SW UMT timer's destination at a caller-owned kernel virtual
+ * address (a dma_alloc_coherent counter).  On MIPS ioremap() refuses to
+ * remap System RAM above 512 MiB, and memremap(WB) would hand back a
+ * cached direct-map alias distinct from the coherent VA — the FW polls
+ * this counter over PCIe DMA, so the timer must write through the exact
+ * coherent VA.  Setting dst_mapped_phys == pa keeps grx500_umt_set_mode()
+ * from re-mapping; dst_mapped stays false so cleanup never iounmaps it.
+ */
+void grx500_umt_set_dst_virt(u32 umt_id, void *virt, u32 pa)
+{
+	struct grx500_umt_ctx *ctx = g_umt_ctx;
+	struct grx500_umt_port *port;
+	unsigned long flags;
+
+	if (!ctx || umt_id >= GRX500_UMT_PORTS_NUM)
+		return;
+	port = &ctx->ports[umt_id];
+	spin_lock_irqsave(&port->lock, flags);
+	if (port->dst_iomem && port->dst_mapped)
+		iounmap(port->dst_iomem);
+	port->dst_iomem = (void __iomem *)virt;
+	port->dst_mapped_phys = pa;
+	port->dst_mapped = false;
+	spin_unlock_irqrestore(&port->lock, flags);
+}
+EXPORT_SYMBOL_GPL(grx500_umt_set_dst_virt);
+
 int grx500_umt_set_mode(u32 umt_id, u32 ep_id, enum grx500_umt_mode umt_mode,
 			enum grx500_umt_msg_mode msg_mode, u32 phy_dst,
 			u32 period_us, bool enable)
@@ -288,6 +317,7 @@ int grx500_umt_set_mode(u32 umt_id, u32 ep_id, enum grx500_umt_mode umt_mode,
 	struct grx500_umt_port *port;
 	void __iomem *old_iomem = NULL;
 	void __iomem *new_iomem = NULL;
+	bool old_mapped = false;
 	u32 pa = phy_dst;
 	unsigned long flags;
 
@@ -316,8 +346,10 @@ int grx500_umt_set_mode(u32 umt_id, u32 ep_id, enum grx500_umt_mode umt_mode,
 
 	if (new_iomem) {
 		old_iomem = port->dst_iomem;
+		old_mapped = port->dst_mapped;
 		port->dst_iomem = new_iomem;
 		port->dst_mapped_phys = pa;
+		port->dst_mapped = true;
 	}
 
 	grx500_umt_hw_enable(ctx, umt_id, false);
@@ -343,7 +375,7 @@ int grx500_umt_set_mode(u32 umt_id, u32 ep_id, enum grx500_umt_mode umt_mode,
 		 grx500_umt_read(ctx, GRX500_MCPY_UMT_TRG_MUX));
 	spin_unlock_irqrestore(&port->lock, flags);
 
-	if (old_iomem)
+	if (old_iomem && old_mapped)
 		iounmap(old_iomem);
 	if (port->dqpc_reg && enable && port->sw_timer_init)
 		hrtimer_start(&port->sw_timer,
@@ -450,9 +482,11 @@ int grx500_umt_release(u32 umt_id, u32 ep_id)
 	}
 	grx500_umt_hw_enable(ctx, umt_id, false);
 	if (port->dst_iomem) {
-		iounmap(port->dst_iomem);
+		if (port->dst_mapped)
+			iounmap(port->dst_iomem);
 		port->dst_iomem = NULL;
 		port->dst_mapped_phys = 0;
+		port->dst_mapped = false;
 	}
 	port->dqpc_reg = NULL;
 	port->ep_id = 0;
@@ -684,8 +718,10 @@ static void grx500_umt_remove(struct platform_device *pdev)
 		if (ctx->ports[i].sw_timer_init)
 			hrtimer_cancel(&ctx->ports[i].sw_timer);
 		if (ctx->ports[i].dst_iomem) {
-			iounmap(ctx->ports[i].dst_iomem);
+			if (ctx->ports[i].dst_mapped)
+				iounmap(ctx->ports[i].dst_iomem);
 			ctx->ports[i].dst_iomem = NULL;
+			ctx->ports[i].dst_mapped = false;
 		}
 		if (ctx->ports[i].enabled)
 			grx500_umt_hw_enable(ctx, i, false);

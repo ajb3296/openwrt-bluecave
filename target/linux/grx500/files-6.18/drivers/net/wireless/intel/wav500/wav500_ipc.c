@@ -627,20 +627,61 @@ int wav500_umi_data_path_init(struct wav500_priv *priv)
 	if (priv->dp_inited)
 		return 0;
 
-	/* SW internal rings mode (mode 0): TX in/out, RX in/out, BSS_TX, BSS_RX */
-	put_unaligned_le32((u32)priv->tx_ring.hds_dma,     &req[0x00]);
-	put_unaligned_le32(ring_bytes,                     &req[0x04]);
-	put_unaligned_le32((u32)priv->tx_ring.hds_dma,     &req[0x08]);
-	put_unaligned_le32(ring_bytes,                     &req[0x0c]);
-	put_unaligned_le32((u32)priv->rx_ring.hds_dma,     &req[0x10]);
-	put_unaligned_le32(ring_bytes,                     &req[0x14]);
-	put_unaligned_le32((u32)priv->rx_ring.hds_dma,     &req[0x18]);
-	put_unaligned_le32(ring_bytes,                     &req[0x1c]);
+	if (priv->dcdp_port) {
+		struct grx500_dcdp_port *p = priv->dcdp_port;
+
+		/*
+		 * DCDP SW_MODE1: same UMI, mode byte 0 (SW path) but the
+		 * data rings are the GSWIP-side CBM/DQM rings instead of
+		 * the PCI CHI rings. Vendor pair order (FUN_0008368c,
+		 * SW_MODE1): [0]=DMA1TX desc (dev2soc), [1]=CBM dequeue
+		 * (DQM CPU desc, soc2dev), [2]=ptr_rtn, [3]=CBM buffer
+		 * supply table (20B entries, host-seeded). BSS TX/RX stay
+		 * on the CHI rings.
+		 */
+		put_unaligned_le32((u32)p->rx_out.phys, &req[0x00]);
+		put_unaligned_le32(p->rx_out.entries * p->rx_out.entry_size,
+				   &req[0x04]);
+		put_unaligned_le32((u32)p->tx_in.phys, &req[0x08]);
+		put_unaligned_le32(p->tx_in.entries * p->tx_in.entry_size,
+				   &req[0x0c]);
+		put_unaligned_le32((u32)p->tx_out.phys, &req[0x10]);
+		put_unaligned_le32(p->tx_out.entries * p->tx_out.entry_size,
+				   &req[0x14]);
+		put_unaligned_le32((u32)p->buf_free.phys, &req[0x18]);
+		put_unaligned_le32(p->buf_free.entries * p->buf_free.entry_size,
+				   &req[0x1c]);
+		/* UMT counters (vendor param[0x3ec]+0x44/0x50/0x5c/0x68):
+		 * host-RAM doorbell counters the FW polls.  We keep one
+		 * counter and advertise it in all four slots.
+		 */
+		put_unaligned_le32((u32)p->umt_cnt.phys, &req[0x30]);
+		put_unaligned_le32((u32)p->umt_cnt.phys, &req[0x34]);
+		put_unaligned_le32((u32)p->umt_cnt.phys, &req[0x38]);
+		put_unaligned_le32((u32)p->umt_cnt.phys, &req[0x3c]);
+	} else {
+		/* SW internal rings mode (mode 0): TX in/out, RX in/out, BSS_TX, BSS_RX */
+		put_unaligned_le32((u32)priv->tx_ring.hds_dma,     &req[0x00]);
+		put_unaligned_le32(ring_bytes,                     &req[0x04]);
+		put_unaligned_le32((u32)priv->tx_ring.hds_dma,     &req[0x08]);
+		put_unaligned_le32(ring_bytes,                     &req[0x0c]);
+		put_unaligned_le32((u32)priv->rx_ring.hds_dma,     &req[0x10]);
+		put_unaligned_le32(ring_bytes,                     &req[0x14]);
+		put_unaligned_le32((u32)priv->rx_ring.hds_dma,     &req[0x18]);
+		put_unaligned_le32(ring_bytes,                     &req[0x1c]);
+	}
 	put_unaligned_le32((u32)priv->bss_tx_ring.hds_dma, &req[0x20]);
 	put_unaligned_le32(ring_bytes,                     &req[0x24]);
 	put_unaligned_le32((u32)priv->bss_rx_ring.hds_dma, &req[0x28]);
 	put_unaligned_le32(ring_bytes,                     &req[0x2c]);
-	req[0x40] = 0; /* SW mode 0 */
+	/* Vendor DATA_PATH_INIT mode (FUN_0008368c param[0x3f3]):
+	 *   0 = internal SW rings (PCI), 1 = DCDP SW_MODE1 (20B SW rings),
+	 *   2 = HW_MODE0, 3 = HW_MODE1.  The GRX500 CBM/DQM/EQM SoC path is
+	 *   the hardware path; UMT doorbell counters (req[0x30..0x3c]) are
+	 *   consumed by the FW only in the HW_MODE1 family, so register the
+	 *   DCDP port as HW (mode byte 2) and keep the PCI path at 0.
+	 */
+	req[0x40] = priv->dcdp_port ? 2 : 0;
 	req[0x41] = 1;
 	req[0x42] = 1;
 	req[0x43] = priv->radio_idx;
@@ -651,6 +692,11 @@ int wav500_umi_data_path_init(struct wav500_priv *priv)
 	if (ret) {
 		dev_err(dev, "UMI DATA_PATH_INIT (0x040e) failed: %d\n", ret);
 		return ret;
+	}
+	if (priv->dcdp_port) {
+		ret = grx500_dcdp_seed_buf_free(priv->dcdp_port);
+		if (ret)
+			dev_err(dev, "DCDP buf_free seeding failed: %d\n", ret);
 	}
 	priv->dp_inited = true;
 	dev_info(dev, "UMI DATA_PATH_INIT (0x040e, dma=%pad) cfm: ok\n",

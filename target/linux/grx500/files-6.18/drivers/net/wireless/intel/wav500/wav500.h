@@ -15,6 +15,8 @@
 #include <linux/interrupt.h>
 #include <net/cfg80211.h>
 
+#include <linux/grx500-dcdp.h>
+
 #include "wav500_regs.h"
 
 #define WAV500_DP_RING_SIZE	64
@@ -137,6 +139,7 @@ struct wav500_priv {
 	u32 rx_data_count;
 	u32 tx_data_count;
 	u32 tx_done_count;
+	struct grx500_dcdp_port *dcdp_port;	/* DirectConnect SW_MODE1 */
 	spinlock_t sta_lock;
 	struct wav500_sta_entry stas[WAV500_MAX_STAS];
 	u64 mgmt_cookie;
@@ -230,6 +233,7 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		       struct sk_buff *skb);
 int wav500_sta_find_sid(struct wav500_priv *priv, const u8 *mac, u16 *sid_out);
 int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid, u8 vap_id);
+int wav500_dcdp_get_subif(struct net_device *dev, const u8 *mac, u16 *subif_id);
 void wav500_sta_unregister(struct wav500_priv *priv, const u8 *mac);
 
 /* wav500_cfg.c */

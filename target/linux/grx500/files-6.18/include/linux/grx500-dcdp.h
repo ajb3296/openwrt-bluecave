@@ -15,6 +15,8 @@ struct sk_buff;
 
 #define GRX500_DCDP_RING_DESC_SIZE	16U
 #define GRX500_DCDP_TXOUT_DESC_SIZE	4U
+#define GRX500_DCDP_BUF_FREE_ENTRIES	32U
+#define GRX500_DCDP_BUF_FREE_DESC_SIZE	20U
 #define GRX500_DCDP_DEFAULT_UMT_US	200U
 
 typedef int (*grx500_dcdp_get_subif_fn)(struct net_device *dev, const u8 *mac,
@@ -43,9 +45,12 @@ struct grx500_dcdp_port {
 	u32 dma_cid;
 	u32 dma_ch;
 	bool dma_ch_open;
+	bool umt_enabled;
 	struct grx500_dcdp_ring tx_in;	/* soc2dev: CBM DQM desc0 (16B) */
 	struct grx500_dcdp_ring tx_out;	/* soc2dev_ret: CBM DQM ptr_rtn (4B) */
 	struct grx500_dcdp_ring rx_out;	/* dev2soc: host DMA ring (16B) */
+	struct grx500_dcdp_ring buf_free; /* dev2soc: CBM buffer supply table (20B) */
+	struct grx500_dcdp_ring umt_cnt;	/* SW UMT doorbell counter (4B, host RAM) */
 	struct net_device *dev;
 	struct grx500_dcdp_netdev netdevs[GRX500_DCDP_MAX_NETDEVS];
 	bool shared_res;
@@ -55,6 +60,7 @@ struct grx500_dcdp_port {
 int grx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 			       u32 umt_dst_phys, u32 rx_ring_entries,
 			       struct grx500_dcdp_port **out_port);
+int grx500_dcdp_seed_buf_free(struct grx500_dcdp_port *port);
 void grx500_dcdp_unregister_radio(struct grx500_dcdp_port *port);
 int grx500_dcdp_bind_netdev(struct grx500_dcdp_port *port,
 			    struct net_device *ndev,

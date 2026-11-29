@@ -38,6 +38,27 @@ static const struct wav500_fw_region wav500_gen5b_wrx500_fw[] = {
 	{ "wav500/rx_handler_gen5b.bin",       WAV500_RX_HANDLER_OFF, WAV500_RX_HANDLER_MAX_SIZE },
 };
 
+/*
+ * Datapath selection (roadmap Phase 2, DirectConnect):
+ *   dc_mode = 0 (default): PCI DMA rings ("SW internal rings" mode 0)
+ *   dc_mode = 1: DCDP SW_MODE1 - data frames ride the GSWIP fabric
+ *       WLAN endpoints (ports 8/9); BSS/mgmt frames keep using the CHI
+ *       rings. Vendor mode mapping: byte 0x40 of UMI 0x040e stays 0 for
+ *       both SW paths; only the ring addresses in the payload change.
+ * dc_umt_phys: CPU-physical address of the device-side UMT doorbell the
+ *       SoC UMT engine pokes every 200us (0 = do not arm the doorbell).
+ * dc_rx_entries: DMA1TX descriptor ring depth for dev2soc RX.
+ */
+int wav500_dc_mode;
+module_param_named(dc_mode, wav500_dc_mode, int, 0644);
+MODULE_PARM_DESC(dc_mode, "datapath: 0 = PCI rings (default), 1 = DCDP SW_MODE1; takes effect on the next firmware boot (re-write fw_boot sysfs)");
+static u32 dc_umt_phys;
+module_param(dc_umt_phys, uint, 0644);
+MODULE_PARM_DESC(dc_umt_phys, "device-side UMT doorbell phys addr (0 = off)");
+static u32 dc_rx_entries = 512;
+module_param(dc_rx_entries, uint, 0644);
+MODULE_PARM_DESC(dc_rx_entries, "DCDP dev2soc DMA1TX ring entries (default 512)");
+
 static void wav500_umac_sec_write(struct wav500_priv *priv, u32 reg, u32 val)
 {
 	wav500_w32(priv, WAV500_UMAC_SEC_UNLOCK, WAV500_SEC_UNLOCK_KEY1);
@@ -186,6 +207,42 @@ static int wav500_load_fw_regions(struct wav500_priv *priv)
 	return 0;
 }
 
+static void wav500_dcdp_teardown(struct wav500_priv *priv)
+{
+	if (!priv->dcdp_port)
+		return;
+	if (priv->primary_vif && priv->primary_vif->ndev)
+		grx500_dcdp_unbind_netdev(priv->primary_vif->ndev);
+	grx500_dcdp_unregister_radio(priv->dcdp_port);
+	priv->dcdp_port = NULL;
+}
+
+static int wav500_dcdp_setup(struct wav500_priv *priv)
+{
+	u32 ep = priv->radio_idx ? GRX500_DCDP_EP_WLAN1 : GRX500_DCDP_EP_WLAN0;
+	int ret;
+
+	ret = grx500_dcdp_register_radio(ep,
+					 priv->primary_vif ? priv->primary_vif->ndev : NULL,
+					 dc_umt_phys, dc_rx_entries,
+					 &priv->dcdp_port);
+	if (ret) {
+		dev_err(&priv->pdev->dev,
+			"DCDP register_radio(ep=%u) failed: %d (PCI fallback)\n",
+			ep, ret);
+		priv->dcdp_port = NULL;
+		return ret;
+	}
+	if (priv->primary_vif && priv->primary_vif->ndev)
+		grx500_dcdp_bind_netdev(priv->dcdp_port,
+					priv->primary_vif->ndev,
+					wav500_dcdp_get_subif);
+	dev_info(&priv->pdev->dev,
+		 "DCDP datapath active: ep=%u rx_entries=%u umt_phys=0x%08x\n",
+		 ep, dc_rx_entries, dc_umt_phys);
+	return 0;
+}
+
 static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 {
 	struct device *dev = &priv->pdev->dev;
@@ -199,6 +256,7 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	priv->irq_count = 0;
 
 	/* Free any previous DMA ring/buffer pools before re-initializing */
+	wav500_dcdp_teardown(priv);
 	wav500_dma_cleanup_rings(priv);
 	priv->dp_inited = false;
 
@@ -284,6 +342,8 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 				 wav500_r32(priv, WAV500_IRQ_STATUS));
 
 		/* Vendor order: DATA_PATH_INIT -> cal -> HW_DEP_CFG -> ProgModel -> RSSI_CAL -> PSDB */
+		if (wav500_dc_mode == 1)
+			wav500_dcdp_setup(priv);	/* PCI fallback on error */
 		wav500_dma_init_rings(priv);
 		wav500_load_cal(priv);
 		wav500_umi_hw_dep_cfg(priv, priv->xtal_val ? priv->xtal_val : 0x8c);
@@ -455,6 +515,7 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	priv->dp_irq_enabled = false;
 	wav500_w32(priv, WAV500_IRQ_MASK, 0);
 	tasklet_kill(&priv->dp_tasklet);
+	wav500_dcdp_teardown(priv);
 	wav500_dma_cleanup_rings(priv);
 	wav500_cfg_unregister_primary_vif(priv);
 	wav500_put_cpus_to_reset(priv);

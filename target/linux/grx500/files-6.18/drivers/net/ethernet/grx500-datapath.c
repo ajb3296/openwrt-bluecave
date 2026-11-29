@@ -2645,15 +2645,73 @@ static ssize_t status_show(struct device *dev,
 			"pae_regs gctrl0=%04x gctrl1=%04x tfcr_num=%04x tfcr0_k12=%04x tfcr0_v9=%04x tfcr0_vld=%u\n",
 			gctrl0, gctrl1, tfcr_num, k12, v9, vld);
 	}
-	if (dp->dcdp_ports[0].active) {
+	for (i = 0; i < GRX500_DCDP_MAX_RADIOS; i++) {
+		struct grx500_dcdp_port *p = &dp->dcdp_ports[i];
 		u32 cctrl = 0, cdba = 0, cdptnrd = 0, cis = 0, cie = 0;
 
-		if (ltq_dma_chan_get_debug(dp->dcdp_ports[0].dma_ch,
+		if (!p->active)
+			continue;
+		if (ltq_dma_chan_get_debug(p->dma_ch,
 					   &cctrl, &cdba, &cdptnrd,
 					   &cis, &cie) == 0)
 			len += sysfs_emit_at(buf, len,
-				"dma1tx_ch7 cctrl=%08x cdba=%08x cdptnrd=%08x cis=%08x cie=%08x\n",
-				cctrl, cdba, cdptnrd, cis, cie);
+				"dcdp%u dma1tx_ch%u cctrl=%08x cdba=%08x cdptnrd=%08x cis=%08x cie=%08x\n",
+				i, p->dma_cid, cctrl, cdba, cdptnrd, cis, cie);
+		if (p->rx_out.virt) {
+			void __iomem *ring = p->rx_out.virt;
+			int d;
+
+			for (d = 0; d < 4 && (u32)d < p->rx_out.entries; d++)
+				len += sysfs_emit_at(buf, len,
+					"dcdp%u_rxout%d=%08x:%08x:%08x:%08x\n",
+					i, d,
+					__raw_readl(ring + d * 16),
+					__raw_readl(ring + d * 16 + 4),
+					__raw_readl(ring + d * 16 + 8),
+					__raw_readl(ring + d * 16 + 12));
+		}
+		if (p->tx_in.virt) {
+			void __iomem *ring = p->tx_in.virt;
+			int d;
+
+			for (d = 0; d < 2; d++)
+				len += sysfs_emit_at(buf, len,
+					"dcdp%u_txin%d=%08x:%08x:%08x:%08x\n",
+					i, d,
+					__raw_readl(ring + d * 16),
+					__raw_readl(ring + d * 16 + 4),
+					__raw_readl(ring + d * 16 + 8),
+					__raw_readl(ring + d * 16 + 12));
+		}
+		if (p->buf_free.virt) {
+			void __iomem *ring = p->buf_free.virt;
+			int d;
+
+			for (d = 0; d < 8 && (u32)d < p->buf_free.entries; d++)
+				len += sysfs_emit_at(buf, len,
+					"dcdp%u_buftbl%d=%08x:%08x\n",
+					i, d,
+					__raw_readl(ring + d * 20),
+					__raw_readl(ring + d * 20 + 4));
+		}
+		{
+			void __iomem *dqm = dp->base[GRX500_DQM];
+			u32 off = p->tmu_port * GRX500_CBM_CPU_PORT_STRIDE;
+
+			len += sysfs_emit_at(buf, len,
+				"dcdp%u_dqm cfg=%08x dptr=%08x dqpc=%08x bprc=%08x resv2=%08x\n",
+				i,
+				__raw_readl(dqm + GRX500_DQM_CPU_CFG + off),
+				__raw_readl(dqm + GRX500_DQM_CPU_DPTR + off),
+				__raw_readl(dqm + GRX500_DQM_CPU_DQPC + off),
+				__raw_readl(dqm + GRX500_DQM_CPU_BPRC + off),
+				__raw_readl(dqm + GRX500_DQM_CPU_RESV2_0 + off));
+		}
+		if (p->umt_cnt.virt)
+			len += sysfs_emit_at(buf, len,
+				"dcdp%u_umt cnt=%08x phys=%08x\n", i,
+				*(u32 *)p->umt_cnt.virt,
+				(u32)p->umt_cnt.phys);
 	}
 	if (dp->gswip[0]) {
 		u32 cctrl = 0, cdba = 0, cdptnrd = 0, cis = 0, cie = 0;
@@ -2695,6 +2753,26 @@ static ssize_t status_show(struct device *dev,
 	return len;
 }
 static DEVICE_ATTR_RO(status);
+
+static ssize_t dcdp_seed_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct grx500_datapath *dp = dev_get_drvdata(dev);
+	int i, ret, done = 0;
+
+	for (i = 0; i < GRX500_DCDP_MAX_RADIOS; i++) {
+		if (!dp->dcdp_ports[i].active)
+			continue;
+		ret = grx500_dcdp_seed_buf_free(&dp->dcdp_ports[i]);
+		if (ret)
+			dev_info(dp->dev, "DCDP seed slot %d: %d\n", i, ret);
+		else
+			done++;
+	}
+	dev_info(dp->dev, "DCDP seeded %d port(s)\n", done);
+	return count;
+}
+static DEVICE_ATTR_WO(dcdp_seed);
 
 static void grx500_dcdp_set_cbm_wlan_ep(struct grx500_datapath *dp,
 					u32 ep_id, u32 tmu_port)
@@ -2774,6 +2852,60 @@ static void grx500_dcdp_unmap_uncached(void __iomem *virt)
 		vunmap((void *)((unsigned long)virt & PAGE_MASK));
 }
 
+/*
+ * dev2soc buffer supply (SW_MODE1): the FW cannot run the CBM allocator
+ * itself, so the host seeds a buffer table with standard-pool frames
+ * popped through the CPU EQM port. The FW pops entries for incoming
+ * frames; the CPU returns consumed frames via the DQM PTR_RTN register
+ * and the FW recycles them. Entry layout follows the vendor table: 20B
+ * stride, frame address at offset 0, slot index at offset 4.
+ *
+ * The FW memsets the rings passed in DATA_PATH_INIT, so seeding must
+ * happen again after that UMI; the call is idempotent and cheap.
+ */
+int grx500_dcdp_seed_buf_free(struct grx500_dcdp_port *port)
+{
+	struct grx500_datapath *dp = READ_ONCE(g_grx500_dp);
+	__le32 *tbl;
+	u32 i, seeded = 0;
+
+	if (!dp || !port || !port->active || !port->buf_free.virt)
+		return -EINVAL;
+
+	tbl = port->buf_free.virt;
+	for (i = 0; i < port->buf_free.entries; i++) {
+		__le32 *e = tbl + i * (GRX500_DCDP_BUF_FREE_DESC_SIZE / 4);
+		phys_addr_t frame;
+		int ret;
+
+		if (e[0])
+			continue;
+		ret = grx500_cbm_cpu_alloc_standard(dp, 0, &frame, NULL);
+		if (ret)
+			break;
+		/* The FW is little-endian (the LE DATA_PATH_INIT payload
+		 * parses correctly); the table lives in host RAM and is
+		 * read by the FW via DMA, so entries are LE.
+		 */
+		e[0] = cpu_to_le32((u32)frame);
+		e[1] = cpu_to_le32(i);
+		seeded++;
+	}
+
+	/* Recharge the DQM port's RX buffer pool counter so the FW knows
+	 * how many buffers are now available for dev2soc frames.
+	 */
+	if (seeded) {
+		void __iomem *bprc = dp->base[GRX500_DQM] +
+			GRX500_DQM_CPU_BPRC +
+			port->tmu_port * GRX500_CBM_CPU_PORT_STRIDE;
+
+		__raw_writel(__raw_readl(bprc) + seeded, bprc);
+	}
+	return seeded ? 0 : -ENOSPC;
+}
+EXPORT_SYMBOL_GPL(grx500_dcdp_seed_buf_free);
+
 int grx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 			       u32 umt_dst_phys, u32 rx_ring_entries,
 			       struct grx500_dcdp_port **out_port)
@@ -2783,7 +2915,7 @@ int grx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 	u32 slot, cbm_pid, tmu_port, tmu_queue;
 	int ret;
 
-	if (!dp || !umt_dst_phys || !rx_ring_entries || !out_port)
+	if (!dp || !rx_ring_entries || !out_port)
 		return -EINVAL;
 
 	if (ep_id == GRX500_DCDP_EP_WLAN0) {
@@ -2829,6 +2961,8 @@ int grx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 		port->tx_in = primary->tx_in;
 		port->tx_out = primary->tx_out;
 		port->rx_out = primary->rx_out;
+		port->buf_free = primary->buf_free;
+		port->umt_cnt = primary->umt_cnt;
 
 		if (dp->gswip[1]) {
 			ret = grx500_gswip_configure_wlan_port(dp->gswip[1],
@@ -2937,20 +3071,81 @@ int grx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 	port->tx_out.entries = 32;
 	port->tx_out.entry_size = GRX500_DCDP_TXOUT_DESC_SIZE;
 
+	/*
+	 * dev2soc buffer supply table + SW UMT doorbell counter in one
+	 * coherent allocation (see grx500_dcdp_seed_buf_free): table
+	 * physical address goes into DATA_PATH_INIT payload 0x18, the
+	 * counter into 0x30-0x3c; entries are seeded after the UMI.
+	 */
+	{
+		void *tbl;
+		dma_addr_t tbl_dma;
+
+		tbl = dma_alloc_coherent(dp->dev,
+					 GRX500_DCDP_BUF_FREE_ENTRIES *
+					 GRX500_DCDP_BUF_FREE_DESC_SIZE + 4,
+					 &tbl_dma, GFP_KERNEL);
+		if (!tbl) {
+			dev_err(dp->dev,
+				"DCDP: buftbl+umt_cnt dma_alloc failed\n");
+			ret = -ENOMEM;
+			goto err_free_rx;
+		}
+		port->buf_free.virt = tbl;
+		port->buf_free.dma = tbl_dma;
+		port->buf_free.phys = (phys_addr_t)tbl_dma;
+		port->buf_free.entries = GRX500_DCDP_BUF_FREE_ENTRIES;
+		port->buf_free.entry_size = GRX500_DCDP_BUF_FREE_DESC_SIZE;
+		port->umt_cnt.virt = (u8 *)tbl +
+			GRX500_DCDP_BUF_FREE_ENTRIES *
+			GRX500_DCDP_BUF_FREE_DESC_SIZE;
+		port->umt_cnt.dma = tbl_dma +
+			GRX500_DCDP_BUF_FREE_ENTRIES *
+			GRX500_DCDP_BUF_FREE_DESC_SIZE;
+		port->umt_cnt.phys = port->buf_free.phys +
+			GRX500_DCDP_BUF_FREE_ENTRIES *
+			GRX500_DCDP_BUF_FREE_DESC_SIZE;
+		port->umt_cnt.entries = 1;
+		port->umt_cnt.entry_size = 4;
+		*(u32 *)port->umt_cnt.virt = 0;
+	}
+
 	grx500_umt_sw_set_dqpc(port->umt_id,
 			       dp->base[GRX500_DQM] + GRX500_DQM_CPU_DQPC +
 			       tmu_port * GRX500_CBM_CPU_PORT_STRIDE);
 
-	ret = grx500_umt_set_mode(port->umt_id, ep_id, 0, 3, umt_dst_phys,
-				  GRX500_DCDP_DEFAULT_UMT_US, true);
-	if (ret)
-		goto err_free_rx;
-	ret = grx500_umt_enable(port->umt_id, ep_id, true);
-	if (ret)
-		goto err_free_rx;
+	/*
+	 * SW UMT doorbell: the SW UMT timer writes pending DQPC deltas
+	 * into the host-RAM counter above; the FW polls it (address in
+	 * DATA_PATH_INIT payload 0x30-0x3c).  dc_umt_phys overrides the
+	 * destination for experiments.
+	 */
+	if (!umt_dst_phys)
+		umt_dst_phys = (u32)port->umt_cnt.phys;
+	if (umt_dst_phys) {
+		grx500_umt_set_dst_virt(port->umt_id, port->umt_cnt.virt,
+					umt_dst_phys);
+		ret = grx500_umt_set_mode(port->umt_id, ep_id, 0, 3,
+					  umt_dst_phys,
+					  GRX500_DCDP_DEFAULT_UMT_US, true);
+		if (ret) {
+			dev_err(dp->dev,
+				"DCDP: UMT%u set_mode(dst=%08x) failed: %d\n",
+				port->umt_id, umt_dst_phys, ret);
+			goto err_free_buf;
+		}
+		ret = grx500_umt_enable(port->umt_id, ep_id, true);
+		if (ret) {
+			dev_err(dp->dev,
+				"DCDP: UMT%u enable failed: %d\n",
+				port->umt_id, ret);
+			goto err_free_buf;
+		}
+		port->umt_enabled = true;
+	}
 	ret = ltq_dma_chan_open(port->dma_ch);
 	if (ret)
-		goto err_free_rx;
+		goto err_free_buf;
 	port->dma_ch_open = true;
 
 	port->active = true;
@@ -2958,14 +3153,22 @@ int grx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 	mutex_unlock(&dp->dcdp_lock);
 
 	dev_info(dp->dev,
-		 "DCDP radio registered: ep=%u cbm_pid=%u tmu_port=%u q=%u umt=%u dma_cid=%u tx_in=%pa tx_out=%pa rx_out=%pa\n",
+		 "DCDP radio registered: ep=%u cbm_pid=%u tmu_port=%u q=%u umt=%u dma_cid=%u tx_in=%pa tx_out=%pa rx_out=%pa buf_free=%pa\n",
 		 port->ep_id, port->cbm_pid, port->tmu_port, port->tmu_queue,
 		 port->umt_id, port->dma_cid, &port->tx_in.phys,
-		 &port->tx_out.phys, &port->rx_out.phys);
+		 &port->tx_out.phys, &port->rx_out.phys, &port->buf_free.phys);
 	return 0;
 
+err_free_buf:
+	dma_free_coherent(dp->dev,
+			  GRX500_DCDP_BUF_FREE_ENTRIES *
+			  GRX500_DCDP_BUF_FREE_DESC_SIZE + 4,
+			  port->buf_free.virt, port->buf_free.dma);
+	port->buf_free.virt = NULL;
+	port->umt_cnt.virt = NULL;
 err_free_rx:
-	grx500_umt_enable(port->umt_id, ep_id, false);
+	if (port->umt_enabled)
+		grx500_umt_enable(port->umt_id, ep_id, false);
 	grx500_dcdp_unmap_uncached(port->rx_out.virt);
 err_qidt_clear:
 	grx500_dcdp_set_qidt_ep(dp, ep_id, 255);
@@ -3012,7 +3215,21 @@ void grx500_dcdp_unregister_radio(struct grx500_dcdp_port *port)
 		ltq_free_dma(port->dma_ch);
 		port->dma_ch_open = false;
 	}
-	grx500_umt_enable(port->umt_id, port->ep_id, false);
+	/* Seeded EQM frames are not returned to the FSQM free list: the
+	 * only CPU-side return path (DQM PTR_RTN) is owned by the FW while
+	 * the port is configured. 32 frames per switch is bounded and the
+	 * pool is reinitialized on datapath stop.
+	 */
+	if (port->buf_free.virt) {
+		dma_free_coherent(dp->dev,
+				  GRX500_DCDP_BUF_FREE_ENTRIES *
+				  GRX500_DCDP_BUF_FREE_DESC_SIZE + 4,
+				  port->buf_free.virt, port->buf_free.dma);
+		port->buf_free.virt = NULL;
+		port->umt_cnt.virt = NULL;
+	}
+	if (port->umt_enabled)
+		grx500_umt_enable(port->umt_id, port->ep_id, false);
 	grx500_dcdp_set_qidt_ep(dp, port->ep_id, 255);
 	grx500_dcdp_set_cbm_wlan_ep(dp, 0, port->tmu_port);
 	grx500_umt_release(port->umt_id, port->ep_id);
@@ -3216,6 +3433,9 @@ static int grx500_datapath_probe(struct platform_device *pdev)
 	}
 	platform_set_drvdata(pdev, dp);
 	ret = device_create_file(&pdev->dev, &dev_attr_status);
+	if (ret)
+		return ret;
+	ret = device_create_file(&pdev->dev, &dev_attr_dcdp_seed);
 	if (ret)
 		return ret;
 

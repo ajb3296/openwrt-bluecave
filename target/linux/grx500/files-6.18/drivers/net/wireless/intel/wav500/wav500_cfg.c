@@ -159,6 +159,29 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 		return NETDEV_TX_OK;
 	}
 
+	if (priv->dcdp_port) {
+		u16 sid;
+		u32 len = skb->len;
+
+		/* DirectConnect: CBM frame + EQM CPU descriptor. The FW
+		 * resolves sid -> STA; unknown/broadcast goes via the VAP
+		 * broadcast sid (0xfb), same as the PCI path.
+		 */
+		if (is_multicast_ether_addr(skb->data) ||
+		    wav500_sta_find_sid(priv, skb->data, &sid) != 0)
+			sid = 0xfb;
+		ret = grx500_dcdp_xmit(priv->dcdp_port, sid, skb);
+		if (ret == -EINVAL || ret == -ENETDOWN || ret == -EBUSY)
+			dev_kfree_skb_any(skb);	/* xmit left it alone */
+		if (ret) {
+			ndev->stats.tx_dropped++;
+		} else {
+			ndev->stats.tx_packets++;
+			ndev->stats.tx_bytes += len;
+		}
+		return NETDEV_TX_OK;
+	}
+
 	ret = wav500_dma_tx_data(priv, vif->vap_id, skb);
 	if (ret) {
 		ndev->stats.tx_dropped++;
@@ -434,6 +457,17 @@ static int wav500_cfg_del_station(struct wiphy *wiphy, struct net_device *dev,
 				      priv->tx_ring.count));
 	}
 	return 0;
+}
+
+/*
+ * DCDP RX classification hook: map a source MAC seen on the GSWIP fabric
+ * back to this radio's netdev. Returns 0 (found) iff the STA is known.
+ */
+int wav500_dcdp_get_subif(struct net_device *dev, const u8 *mac, u16 *subif_id)
+{
+	struct wav500_vif *vif = netdev_priv(dev);
+
+	return wav500_sta_find_sid(vif->priv, mac, subif_id);
 }
 
 static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
