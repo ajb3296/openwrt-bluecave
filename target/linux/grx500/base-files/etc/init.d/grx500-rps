@@ -34,12 +34,15 @@ start() {
 	# when the datapath seeds its RX buffers -- which can happen after the
 	# interface reports carrier.  An RX queue written before that final RX
 	# bring-up is reset, so wait for the datapath RX path to settle, then
-	# re-sweep so the WAN conduit keeps RPS.
-	local i
-	for i in 1 2 3 4 5 6 7 8 9 10; do
-		[ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = 1 ] && break
-		sleep 2
-	done
-	sleep 5
-	apply
+	# re-sweep so the WAN conduit keeps RPS.  Run the wait in the background:
+	# this script is START=99, and a link that never comes up must not stall
+	# the boot sequence for ~25s.
+	(
+		for i in 1 2 3 4 5 6 7 8 9 10; do
+			[ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = 1 ] && break
+			sleep 2
+		done
+		sleep 5
+		apply
+	) &
 }

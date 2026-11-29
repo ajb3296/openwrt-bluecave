@@ -294,6 +294,7 @@ void grx500_umt_set_dst_virt(u32 umt_id, void *virt, u32 pa)
 {
 	struct grx500_umt_ctx *ctx = g_umt_ctx;
 	struct grx500_umt_port *port;
+	void __iomem *old_iomem = NULL;
 	unsigned long flags;
 
 	if (!ctx || umt_id >= GRX500_UMT_PORTS_NUM)
@@ -301,11 +302,15 @@ void grx500_umt_set_dst_virt(u32 umt_id, void *virt, u32 pa)
 	port = &ctx->ports[umt_id];
 	spin_lock_irqsave(&port->lock, flags);
 	if (port->dst_iomem && port->dst_mapped)
-		iounmap(port->dst_iomem);
+		old_iomem = port->dst_iomem;
 	port->dst_iomem = (void __iomem *)virt;
 	port->dst_mapped_phys = pa;
 	port->dst_mapped = false;
 	spin_unlock_irqrestore(&port->lock, flags);
+	/* iounmap() may sleep: tear down the old mapping outside the
+	 * atomic section, mirroring grx500_umt_set_mode(). */
+	if (old_iomem)
+		iounmap(old_iomem);
 }
 EXPORT_SYMBOL_GPL(grx500_umt_set_dst_virt);
 

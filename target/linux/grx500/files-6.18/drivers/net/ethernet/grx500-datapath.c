@@ -1495,20 +1495,14 @@ static int grx500_poll(struct napi_struct *napi, int budget)
 					skb_put_data(skb, data + GRX500_PMAC_SIZE,
 						     wlan_len);
 					skb->protocol = eth_type_trans(skb, wlan_ndev);
-					if (unlikely(!IS_ALIGNED((unsigned long)skb->data, 4))) {
-						struct sk_buff *nskb;
-
-						nskb = skb_copy(skb, GFP_ATOMIC);
-						dev_kfree_skb_any(skb);
-						skb = nskb;
-					}
-					if (skb) {
-						napi_gro_receive(napi, skb);
-						wlan_ndev->stats.rx_packets++;
-						wlan_ndev->stats.rx_bytes += wlan_len;
-					} else {
-						wlan_ndev->stats.rx_dropped++;
-					}
+					/* napi_alloc_skb() already reserves
+					 * NET_SKB_PAD + NET_IP_ALIGN headroom, so
+					 * skb->data is aligned the way the stack
+					 * expects (IP header 4-byte aligned).  No
+					 * manual realign is needed. */
+					napi_gro_receive(napi, skb);
+					wlan_ndev->stats.rx_packets++;
+					wlan_ndev->stats.rx_bytes += wlan_len;
 				} else {
 					wlan_ndev->stats.rx_dropped++;
 				}
@@ -1517,24 +1511,14 @@ static int grx500_poll(struct napi_struct *napi, int budget)
 				if (skb) {
 					skb_put_data(skb, data, len);
 					skb->protocol = eth_type_trans(skb, dp->ndev);
-					if (unlikely(!IS_ALIGNED((unsigned long)skb->data, 4))) {
-						struct sk_buff *nskb;
-
-						nskb = skb_copy(skb, GFP_ATOMIC);
-						dev_kfree_skb_any(skb);
-						skb = nskb;
-					}
-					if (skb) {
-						napi_gro_receive(napi, skb);
-						u64_stats_update_begin(&dp->rx_syncp);
-						dp->rx_packets++;
-						dp->rx_bytes += len;
-						u64_stats_update_end(&dp->rx_syncp);
-					} else {
-						u64_stats_update_begin(&dp->rx_syncp);
-						dp->rx_dropped++;
-						u64_stats_update_end(&dp->rx_syncp);
-					}
+					/* napi_alloc_skb() already reserves
+					 * NET_SKB_PAD + NET_IP_ALIGN headroom; no
+					 * manual realign needed. */
+					napi_gro_receive(napi, skb);
+					u64_stats_update_begin(&dp->rx_syncp);
+					dp->rx_packets++;
+					dp->rx_bytes += len;
+					u64_stats_update_end(&dp->rx_syncp);
 				} else {
 					u64_stats_update_begin(&dp->rx_syncp);
 					dp->rx_dropped++;
@@ -2925,6 +2909,7 @@ int grx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 	struct grx500_datapath *dp = READ_ONCE(g_grx500_dp);
 	struct grx500_dcdp_port *port;
 	u32 slot, cbm_pid, tmu_port, tmu_queue;
+	bool umt_released = false;
 	int ret;
 
 	if (!dp || !rx_ring_entries || !out_port)
@@ -3132,11 +3117,16 @@ int grx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 	 * DATA_PATH_INIT payload 0x30-0x3c).  dc_umt_phys overrides the
 	 * destination for experiments.
 	 */
-	if (!umt_dst_phys)
+	if (!umt_dst_phys) {
 		umt_dst_phys = (u32)port->umt_cnt.phys;
-	if (umt_dst_phys) {
+		/* Default: point the timer at our own coherent counter's VA so
+		 * set_mode() does not ioremap System RAM.  When the consumer gave
+		 * a dc_umt_phys override, skip this so set_mode() ioremaps that
+		 * address and the timer writes there, not the coherent counter. */
 		grx500_umt_set_dst_virt(port->umt_id, port->umt_cnt.virt,
 					umt_dst_phys);
+	}
+	if (umt_dst_phys) {
 		ret = grx500_umt_set_mode(port->umt_id, ep_id, 0, 3,
 					  umt_dst_phys,
 					  GRX500_DCDP_DEFAULT_UMT_US, true);
@@ -3172,6 +3162,13 @@ int grx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 	return 0;
 
 err_free_buf:
+	/* Stop the SW UMT doorbell and release the UMT port before freeing
+	 * buf_free: port->umt_cnt.virt lives inside that allocation and the
+	 * hrtimer writes through it every period -- freeing first is a UAF. */
+	if (port->umt_enabled)
+		grx500_umt_enable(port->umt_id, ep_id, false);
+	grx500_umt_release(port->umt_id, ep_id);
+	umt_released = true;
 	dma_free_coherent(dp->dev,
 			  GRX500_DCDP_BUF_FREE_ENTRIES *
 			  GRX500_DCDP_BUF_FREE_DESC_SIZE + 4,
@@ -3179,8 +3176,6 @@ err_free_buf:
 	port->buf_free.virt = NULL;
 	port->umt_cnt.virt = NULL;
 err_free_rx:
-	if (port->umt_enabled)
-		grx500_umt_enable(port->umt_id, ep_id, false);
 	grx500_dcdp_unmap_uncached(port->rx_out.virt);
 err_qidt_clear:
 	grx500_dcdp_set_qidt_ep(dp, ep_id, 255);
@@ -3190,7 +3185,8 @@ err_cbm_clear:
 err_dma_free:
 	ltq_free_dma(port->dma_ch);
 err_umt_release:
-	grx500_umt_release(port->umt_id, ep_id);
+	if (!umt_released)
+		grx500_umt_release(port->umt_id, ep_id);
 err_unlock:
 	memset(port, 0, sizeof(*port));
 	mutex_unlock(&dp->dcdp_lock);
@@ -3232,6 +3228,12 @@ void grx500_dcdp_unregister_radio(struct grx500_dcdp_port *port)
 	 * the port is configured. 32 frames per switch is bounded and the
 	 * pool is reinitialized on datapath stop.
 	 */
+	/* Stop the SW UMT doorbell and release the UMT port before freeing
+	 * buf_free: port->umt_cnt.virt lives inside that allocation and the
+	 * hrtimer writes through it each period -- freeing first is a UAF. */
+	if (port->umt_enabled)
+		grx500_umt_enable(port->umt_id, port->ep_id, false);
+	grx500_umt_release(port->umt_id, port->ep_id);
 	if (port->buf_free.virt) {
 		dma_free_coherent(dp->dev,
 				  GRX500_DCDP_BUF_FREE_ENTRIES *
@@ -3240,11 +3242,8 @@ void grx500_dcdp_unregister_radio(struct grx500_dcdp_port *port)
 		port->buf_free.virt = NULL;
 		port->umt_cnt.virt = NULL;
 	}
-	if (port->umt_enabled)
-		grx500_umt_enable(port->umt_id, port->ep_id, false);
 	grx500_dcdp_set_qidt_ep(dp, port->ep_id, 255);
 	grx500_dcdp_set_cbm_wlan_ep(dp, 0, port->tmu_port);
-	grx500_umt_release(port->umt_id, port->ep_id);
 	memset(port, 0, sizeof(*port));
 	mutex_unlock(&dp->dcdp_lock);
 }
@@ -3449,7 +3448,7 @@ static int grx500_datapath_probe(struct platform_device *pdev)
 		return ret;
 	ret = device_create_file(&pdev->dev, &dev_attr_dcdp_seed);
 	if (ret)
-		return ret;
+		goto err_sysfs;
 
 	ndev = alloc_etherdev(sizeof(struct grx500_datapath *));
 	if (!ndev) {
@@ -3486,6 +3485,7 @@ err_register:
 	netif_napi_del(&dp->napi);
 	free_netdev(ndev);
 err_sysfs:
+	device_remove_file(&pdev->dev, &dev_attr_dcdp_seed);
 	device_remove_file(&pdev->dev, &dev_attr_status);
 	return ret;
 }
@@ -3519,6 +3519,7 @@ static void grx500_datapath_remove(struct platform_device *pdev)
 	mutex_unlock(&dp->pae_lock);
 	grx500_pae_destroy(dp->pae);
 	free_netdev(dp->ndev);
+	device_remove_file(&pdev->dev, &dev_attr_dcdp_seed);
 	device_remove_file(&pdev->dev, &dev_attr_status);
 }
 
