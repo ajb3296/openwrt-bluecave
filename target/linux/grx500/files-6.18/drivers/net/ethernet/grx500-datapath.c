@@ -1496,12 +1496,18 @@ static int grx500_poll(struct napi_struct *napi, int budget)
 						     wlan_len);
 					skb->protocol = eth_type_trans(skb, wlan_ndev);
 					if (unlikely(!IS_ALIGNED((unsigned long)skb->data, 4))) {
-						wlan_ndev->stats.rx_errors++;
+						struct sk_buff *nskb;
+
+						nskb = skb_copy(skb, GFP_ATOMIC);
 						dev_kfree_skb_any(skb);
-					} else {
+						skb = nskb;
+					}
+					if (skb) {
 						napi_gro_receive(napi, skb);
 						wlan_ndev->stats.rx_packets++;
 						wlan_ndev->stats.rx_bytes += wlan_len;
+					} else {
+						wlan_ndev->stats.rx_dropped++;
 					}
 				} else {
 					wlan_ndev->stats.rx_dropped++;
@@ -1512,15 +1518,21 @@ static int grx500_poll(struct napi_struct *napi, int budget)
 					skb_put_data(skb, data, len);
 					skb->protocol = eth_type_trans(skb, dp->ndev);
 					if (unlikely(!IS_ALIGNED((unsigned long)skb->data, 4))) {
-						u64_stats_update_begin(&dp->rx_syncp);
-						dp->rx_errors++;
-						u64_stats_update_end(&dp->rx_syncp);
+						struct sk_buff *nskb;
+
+						nskb = skb_copy(skb, GFP_ATOMIC);
 						dev_kfree_skb_any(skb);
-					} else {
+						skb = nskb;
+					}
+					if (skb) {
 						napi_gro_receive(napi, skb);
 						u64_stats_update_begin(&dp->rx_syncp);
 						dp->rx_packets++;
 						dp->rx_bytes += len;
+						u64_stats_update_end(&dp->rx_syncp);
+					} else {
+						u64_stats_update_begin(&dp->rx_syncp);
+						dp->rx_dropped++;
 						u64_stats_update_end(&dp->rx_syncp);
 					}
 				} else {

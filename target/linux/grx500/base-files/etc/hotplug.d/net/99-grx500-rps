@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# The GRX500 CBM/GSWIP receive path is a single hardware queue (one LS port,
+# one NAPI instance).  The SoC is quad-core, so enable Receive Packet
+# Steering on every single-queue NIC's RX queue(s) to spread the stack
+# processing (GRO, netfilter, routing) across CPUs 1-3 while CPU0 keeps the
+# hardirq and NAPI-poll duties.  This is the standard way to scale a
+# single-queue NIC across cores without hardware multi-queue.
+
+[ "$ACTION" = add ] || exit 0
+[ "$INTERFACE" = lo ] && exit 0
+
+mask=e
+
+for q in /sys/class/net/"$INTERFACE"/queues/rx-*; do
+	[ -e "$q/rps_cpus" ] || continue
+	echo "$mask" > "$q/rps_cpus" 2>/dev/null
+done

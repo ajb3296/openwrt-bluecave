@@ -1,0 +1,45 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# RPS sweep companion to the net.core.rps_default_mask default in
+# /etc/sysctl.d/99-grx500-rps.conf and the hotplug.d/net/99-grx500-rps hook.
+#
+# rps_default_mask only reaches RX queues created *after* the sysctl init
+# (START=11) runs.  eth0 (the datapath CPU conduit) and the DSA switch ports
+# are created by the kernel early in boot, sometimes before that sysctl has
+# been applied, and their net "add" uevents can be emitted before procd's
+# uevent handler is up, so those interfaces are missed by both the default
+# mask and the hotplug hook.  This script re-applies the mask after the
+# datapath driver has registered eth0, guaranteeing the WAN/lan datapath gets
+# RPS.  It runs last (START=99) and waits for the driver before the second
+# pass so it never races driver probe.
+
+START=99
+
+# CPUs 1-3 (mask 0xe): leave CPU0 for the hardirq/NAPI-poll core.
+mask=e
+
+apply() {
+	local q
+	for q in /sys/class/net/*/queues/rx-*; do
+		[ -e "$q/rps_cpus" ] || continue
+		echo "$mask" > "$q/rps_cpus" 2>/dev/null
+	done
+}
+
+start() {
+	apply
+	# eth0 is registered by the datapath driver several seconds into boot,
+	# brought UP by netifd a little later, and its RX queue is (re)initialised
+	# when the datapath seeds its RX buffers -- which can happen after the
+	# interface reports carrier.  An RX queue written before that final RX
+	# bring-up is reset, so wait for the datapath RX path to settle, then
+	# re-sweep so the WAN conduit keeps RPS.
+	local i
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		[ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = 1 ] && break
+		sleep 2
+	done
+	sleep 5
+	apply
+}
