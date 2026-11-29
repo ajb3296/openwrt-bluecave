@@ -616,6 +616,27 @@ int wav500_load_psdb(struct wav500_priv *priv)
 	return 0;
 }
 
+/*
+ * Vendor HW_MODE0/HW_MODE1 ring-depth encoders (FUN_0008368c).  The vendor
+ * stores these big-endian on its MIPS host; we reproduce the exact u32 value
+ * and store it with put_unaligned_be32.  The input is the descriptor count
+ * (resources->num_dma_desc), not a byte count.  pack28 is used for the 16-byte
+ * DMA1-TX / CBM-supply rings, pack30 for the CBM-dequeue (tx_in) ring.
+ */
+static u32 dcdp_pack28(u32 x)
+{
+	x &= 0x0fffffff;
+	return ((((x >> 0xc) << 0x18) | ((x >> 0x14) << 0x10)) >> 0x10) +
+	       (((x & 0xf) << 0xc) | ((x >> 4) & 0xff)) * 0x10000;
+}
+
+static u32 dcdp_pack30(u32 x)
+{
+	x &= 0x3fffffff;
+	return ((((x >> 0xe) << 0x18) | ((x >> 0x16) << 0x10)) >> 0x10) +
+	       (((x & 0x3f) << 10) | ((x >> 6) & 0xff)) * 0x10000;
+}
+
 int wav500_umi_data_path_init(struct wav500_priv *priv)
 {
 	struct device *dev = &priv->pdev->dev;
@@ -631,34 +652,40 @@ int wav500_umi_data_path_init(struct wav500_priv *priv)
 		struct grx500_dcdp_port *p = priv->dcdp_port;
 
 		/*
-		 * DCDP SW_MODE1: same UMI, mode byte 0 (SW path) but the
-		 * data rings are the GSWIP-side CBM/DQM rings instead of
-		 * the PCI CHI rings. Vendor pair order (FUN_0008368c,
-		 * SW_MODE1): [0]=DMA1TX desc (dev2soc), [1]=CBM dequeue
-		 * (DQM CPU desc, soc2dev), [2]=ptr_rtn, [3]=CBM buffer
-		 * supply table (20B entries, host-seeded). BSS TX/RX stay
-		 * on the CHI rings.
+		 * DCDP HW_MODE0 (vendor param[0x3f3]=2): the GRX350/xRX500
+		 * FastPath datapath.  Vendor baseline confirms the Blue Cave
+		 * runs "DC DP mode0 FastPath" (HW_MODE0); HW_MODE1 (mode byte
+		 * 2) is the GRX750 ring layout and the GRX350 firmware does
+		 * not populate its DMA1-TX (dev2soc) ring under that mode.
+		 *
+		 * HW_MODE0 payload layout (FUN_0008368c, iVar1==2):
+		 *   [0x00/0x04] = DMA1-TX desc ring (dev2soc rx_out)
+		 *   [0x08/0x0c] = CBM dequeue ring (soc2dev tx_in)
+		 *   [0x10/0x14] = ptr_rtn ring -> ZEROED in HW_MODE0
+		 *   [0x18/0x1c] = CBM buffer-supply table (buf_free)
+		 *   [0x30..0x3c] = UMT counters -> only HW_MODE1 uses them
+		 * BSS TX/RX stay on the CHI rings below.
+		 *
+		 * The vendor host is big-endian MIPS and stores each field as
+		 * a native u32.  Ring *addresses* go through a byte-swap
+		 * (bswap32) so the on-wire bytes are little-endian, which our
+		 * put_unaligned_le32 already reproduces.  HW ring *sizes* go
+		 * through a nibble-swizzle (pack28/pack30) stored big-endian;
+		 * the input is the descriptor count (resources->num_dma_desc),
+		 * NOT a byte count.  Feeding the raw byte size here made the
+		 * firmware see a bogus ring depth and post zero DMA1-TX
+		 * descriptors (cdptnrd stuck at cdba).
 		 */
 		put_unaligned_le32((u32)p->rx_out.phys, &req[0x00]);
-		put_unaligned_le32(p->rx_out.entries * p->rx_out.entry_size,
-				   &req[0x04]);
+		put_unaligned_be32(dcdp_pack28(p->rx_out.entries), &req[0x04]);
 		put_unaligned_le32((u32)p->tx_in.phys, &req[0x08]);
-		put_unaligned_le32(p->tx_in.entries * p->tx_in.entry_size,
-				   &req[0x0c]);
-		put_unaligned_le32((u32)p->tx_out.phys, &req[0x10]);
-		put_unaligned_le32(p->tx_out.entries * p->tx_out.entry_size,
-				   &req[0x14]);
+		put_unaligned_be32(dcdp_pack30(p->tx_in.entries), &req[0x0c]);
+		/* req[0x10]/[0x14] (ptr_rtn) left zero: HW_MODE0 has no
+		 * ptr_rtn ring; CBM handles buffer return. */
 		put_unaligned_le32((u32)p->buf_free.phys, &req[0x18]);
-		put_unaligned_le32(p->buf_free.entries * p->buf_free.entry_size,
-				   &req[0x1c]);
-		/* UMT counters (vendor param[0x3ec]+0x44/0x50/0x5c/0x68):
-		 * host-RAM doorbell counters the FW polls.  We keep one
-		 * counter and advertise it in all four slots.
-		 */
-		put_unaligned_le32((u32)p->umt_cnt.phys, &req[0x30]);
-		put_unaligned_le32((u32)p->umt_cnt.phys, &req[0x34]);
-		put_unaligned_le32((u32)p->umt_cnt.phys, &req[0x38]);
-		put_unaligned_le32((u32)p->umt_cnt.phys, &req[0x3c]);
+		put_unaligned_be32(dcdp_pack28(p->buf_free.entries), &req[0x1c]);
+		/* req[0x30..0x3c] (UMT counters) left zero: HW_MODE0 does not
+		 * advertise UMT doorbell counters (HW_MODE1 only). */
 	} else {
 		/* SW internal rings mode (mode 0): TX in/out, RX in/out, BSS_TX, BSS_RX */
 		put_unaligned_le32((u32)priv->tx_ring.hds_dma,     &req[0x00]);
@@ -674,14 +701,16 @@ int wav500_umi_data_path_init(struct wav500_priv *priv)
 	put_unaligned_le32(ring_bytes,                     &req[0x24]);
 	put_unaligned_le32((u32)priv->bss_rx_ring.hds_dma, &req[0x28]);
 	put_unaligned_le32(ring_bytes,                     &req[0x2c]);
-	/* Vendor DATA_PATH_INIT mode (FUN_0008368c param[0x3f3]):
-	 *   0 = internal SW rings (PCI), 1 = DCDP SW_MODE1 (20B SW rings),
-	 *   2 = HW_MODE0, 3 = HW_MODE1.  The GRX500 CBM/DQM/EQM SoC path is
-	 *   the hardware path; UMT doorbell counters (req[0x30..0x3c]) are
-	 *   consumed by the FW only in the HW_MODE1 family, so register the
-	 *   DCDP port as HW (mode byte 2) and keep the PCI path at 0.
+	/* Vendor DATA_PATH_INIT mode byte (FUN_0008368c *(__s+0x10),
+	 * derived from param[0x3f3]):
+	 *   0 = internal SW rings (PCI) or SW_MODE1,
+	 *   1 = HW_MODE0 (GRX350/xRX500 FastPath),
+	 *   2 = HW_MODE1 (GRX750 FastPath).
+	 * The vendor baseline boots the Blue Cave as "DC DP mode0 FastPath"
+	 * (HW_MODE0), so the DCDP port registers with mode byte 1; the PCI
+	 * fallback path stays 0.
 	 */
-	req[0x40] = priv->dcdp_port ? 2 : 0;
+	req[0x40] = priv->dcdp_port ? 1 : 0;
 	req[0x41] = 1;
 	req[0x42] = 1;
 	req[0x43] = priv->radio_idx;

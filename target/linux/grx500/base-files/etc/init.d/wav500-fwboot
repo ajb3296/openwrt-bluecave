@@ -4,6 +4,11 @@
 START=19
 
 start() {
+	# Data path stays on the PCI CHI rings (dc_mode=0, the module default).
+	# The DCDP dev2soc fastpath (dc_mode=1) is left disabled: the xRX500
+	# HW_MODE0 consumer is a closed 3.10-only blob (dc_mode0-xrx500.ko) and
+	# the PPE coprocessor stack is not brought up, so dev2soc data RX is
+	# non-functional. See docs/roadmap.md.
 	for dev in /sys/bus/pci/drivers/wav500/*; do
 		[ -w "$dev/fw_boot" ] || continue
 		case "$(basename "$dev")" in
