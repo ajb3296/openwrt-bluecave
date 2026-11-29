@@ -415,8 +415,13 @@ static void wav500_drain_bss_tx(struct wav500_priv *priv)
 		u32 idx;
 
 		rmb();
-		if (!(le32_to_cpu(hd->w[3]) & WAV500_HD_OWN_BIT))
-			break;
+		/* The FW signals BSS/mgmt TX completion only through the
+		 * ring's get_hds counter (budget above); it does NOT set
+		 * OWN_BIT in the host HD (observed head_own=0 with
+		 * get_hds==submitted). Gating on OWN here wedged the ring
+		 * at full and broke all host mgmt TX (probe responses).
+		 * Consume by get_hds, mirroring the working RX drains.
+		 */
 		idx = le32_to_cpu(hd->w[4]);
 		hd->w[3] = cpu_to_le32(le32_to_cpu(hd->w[3]) &
 				      ~WAV500_HD_OWN_BIT);

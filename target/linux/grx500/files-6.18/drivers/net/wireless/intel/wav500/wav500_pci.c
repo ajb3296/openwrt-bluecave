@@ -388,6 +388,20 @@ static ssize_t fw_boot_store(struct device *dev, struct device_attribute *attr,
 
 	if (kstrtoint(buf, 0, &val))
 		val = 1;
+	/*
+	 * Re-running the full boot sequence (PLL, FW image, CHI rings,
+	 * datapath setup, calibration) underneath a live interface leaves
+	 * host/FW state inconsistent and faults in the calibration loader
+	 * (observed MIPS address-error livelock). Require a full reboot to
+	 * change datapath mode while an interface is up.
+	 */
+	if (priv->fw_ready && priv->primary_vif && priv->primary_vif->ndev &&
+	    netif_running(priv->primary_vif->ndev)) {
+		dev_err(dev,
+			"fw_boot: refusing runtime re-boot while %s is up; reboot the device to change datapath mode\n",
+			priv->primary_vif->ndev->name);
+		return -EBUSY;
+	}
 	ret = wav500_boot_firmware(priv, val != 2);
 	return ret ? ret : count;
 }
@@ -398,10 +412,22 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct wav500_priv *priv = pci_get_drvdata(pdev);
 
-	return sysfs_emit(buf, "ready=%d chi_magic=0x%08x irqs=%u rx_mgmt=%u tx_mgmt=%u rx_data=%u tx_data=%u\n",
-			  priv->fw_ready, priv->chi_magic_seen, priv->irq_count,
-			  priv->rx_mgmt_count, priv->tx_mgmt_count,
-			  priv->rx_data_count, priv->tx_data_count);
+	{
+		struct wav500_dp_ring *r = &priv->bss_tx_ring;
+		u32 gh = r->get_hds_off ? wav500_r32(priv, r->get_hds_off) : 0;
+		u32 own = r->hds ?
+			(le32_to_cpu(r->hds[r->read_idx].w[3]) >> 31) & 1U : 0;
+
+		return sysfs_emit(buf,
+			"ready=%d chi_magic=0x%08x irqs=%u rx_mgmt=%u tx_mgmt=%u rx_data=%u tx_data=%u\n"
+			"bss_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u db=0x%x gh_off=0x%x\n",
+			priv->fw_ready, priv->chi_magic_seen, priv->irq_count,
+			priv->rx_mgmt_count, priv->tx_mgmt_count,
+			priv->rx_data_count, priv->tx_data_count,
+			gh, r->write_idx, r->read_idx,
+			bitmap_weight(r->in_use, r->count), r->count, own,
+			r->doorbell_off, r->get_hds_off);
+	}
 }
 static ssize_t test_ap_store(struct device *dev, struct device_attribute *attr,
 			     const char *buf, size_t count)
