@@ -2277,7 +2277,6 @@ static int grx500_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 
 	switch (f->command) {
 	case FLOW_BLOCK_BIND:
-		dp->pae_bind_cnt++;
 		block_cb = flow_block_cb_lookup(f->block, grx500_ft_block_cb, dp);
 		if (block_cb) {
 			flow_block_cb_incref(block_cb);
@@ -2288,13 +2287,17 @@ static int grx500_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 			return PTR_ERR(block_cb);
 		flow_block_cb_incref(block_cb);
 		flow_block_cb_add(block_cb, f);
+		dp->pae_bind_cnt++;
 		return 0;
 	case FLOW_BLOCK_UNBIND:
 		block_cb = flow_block_cb_lookup(f->block, grx500_ft_block_cb, dp);
 		if (!block_cb)
 			return 0;
-		if (!flow_block_cb_decref(block_cb))
+		if (!flow_block_cb_decref(block_cb)) {
 			flow_block_cb_remove(block_cb, f);
+			if (dp->pae_bind_cnt)
+				dp->pae_bind_cnt--;
+		}
 		return 0;
 	default:
 		return -EOPNOTSUPP;
