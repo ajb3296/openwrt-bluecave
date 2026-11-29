@@ -1716,8 +1716,10 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		dev_err(dev, "UMI STA_ADD(sid=%u %pM) failed: %d\n", sid, mac, ret);
 		return ret;
 	}
-	dev_info(dev, "UMI STA_ADD(vap=%u sid=%u %pM flags=0x%02x) cfm: st=%u\n",
-		 vap_id, sid, mac, flags, rsp[3]);
+	dev_info(dev, "UMI STA_ADD(vap=%u sid=%u %pM flags=0x%02x aid=%u li=%d) cfm: st=%u\n",
+		 vap_id, sid, mac, flags,
+		 (params && params->aid) ? params->aid : (unsigned)(sid + 1),
+		 params ? params->listen_interval : -1000, rsp[3]);
 	return rsp[3] ? -EIO : 0;
 }
 
