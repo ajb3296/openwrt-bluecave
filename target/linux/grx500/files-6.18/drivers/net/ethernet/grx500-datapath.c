@@ -2868,6 +2868,13 @@ int grx500_dcdp_seed_buf_free(struct grx500_dcdp_port *port)
 	if (!dp || !port || !port->active || !port->buf_free.virt)
 		return -EINVAL;
 
+	/* A shared-res radio reuses the primary's already-seeded buf_free
+	 * table; re-walking it finds every entry populated and would
+	 * return a spurious -ENOSPC. The primary seeded it; nothing to do.
+	 */
+	if (port->shared_res)
+		return 0;
+
 	tbl = port->buf_free.virt;
 	for (i = 0; i < port->buf_free.entries; i++) {
 		__le32 *e = tbl + i * (GRX500_DCDP_BUF_FREE_DESC_SIZE / 4);
@@ -2955,6 +2962,12 @@ int grx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 		port->umt_id = primary->umt_id;
 		port->dma_ctrl_id = primary->dma_ctrl_id;
 		port->dma_cid = primary->dma_cid;
+		/* The shared radio routes through the primary's DMA1-TX
+		 * (rx_out/dev2soc) channel. Without copying dma_ch the
+		 * status dump dereferenced a zero channel via
+		 * ltq_dma_chan_get_debug and panicked.
+		 */
+		port->dma_ch = primary->dma_ch;
 		port->tx_in = primary->tx_in;
 		port->tx_out = primary->tx_out;
 		port->rx_out = primary->rx_out;
