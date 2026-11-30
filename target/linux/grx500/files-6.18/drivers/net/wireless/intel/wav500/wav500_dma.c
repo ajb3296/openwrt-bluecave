@@ -978,9 +978,21 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	memcpy((u8 *)ring->buf_pool + slot * ring->buf_stride, skb->data, skb->len);
 	dma = ring->buf_pool_dma + slot * ring->buf_stride;
 
-	w0 = ((u32)(vap_id & 0xf) << 8) | (is_mcast ? 0x4000U : (sid & 0xff));
+	/* Vendor data-TX HD layout (the HD builder feeding
+	 * _mtlk_mmb_put_hd_to_ring): w[0] carries the vap id in bits 8-11 and
+	 * the station id (sid) in bits 0-7 for unicast; for multicast the AC
+	 * index sits in bits 0-6 with bit 14 (0x4000) selecting the group.
+	 * The 802.1p priority/packet-type byte is carried in w[1] bits 0-7.
+	 * The host is big-endian, so cpu_to_le32() stores the FW-visible value
+	 * verbatim (the FW reads the ring little-endian).
+	 */
+	if (is_mcast)
+		w0 = ((u32)(vap_id & 0xf) << 8) | 0x4000U |
+		     (u32)(skb->priority & 0x7f);
+	else
+		w0 = ((u32)(vap_id & 0xf) << 8) | (u32)(sid & 0xff);
 	hd.w[0] = cpu_to_le32(w0);
-	hd.w[1] = 0;
+	hd.w[1] = cpu_to_le32(skb->priority & 0xff);
 	hd.w[2] = cpu_to_le32((u32)(dma & ~7ULL));
 	hd.w[3] = cpu_to_le32((((u32)dma & 7U) << 23) |
 			      WAV500_HD_SINGLE_FRAG | (u32)skb->len);
