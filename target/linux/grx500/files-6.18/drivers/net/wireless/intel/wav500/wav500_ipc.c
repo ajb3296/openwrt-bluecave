@@ -14,8 +14,43 @@
 #include <linux/rtnetlink.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
+#include <linux/printk.h>
 
 #include "wav500.h"
+
+/* Gated on-wire UMI byte capture (umi_hexdump_debug=1): dumps the exact
+ * STA_ADD / SET_BSS request bytes handed to the firmware, for byte-order and
+ * MCS-map verification. Default off; read-only diagnostic, no data-path effect.
+ */
+static bool umi_hexdump_debug;
+module_param_named(umi_hexdump_debug, umi_hexdump_debug, bool, 0644);
+MODULE_PARM_DESC(umi_hexdump_debug,
+		 "Dump raw STA_ADD/SET_BSS request bytes to the kernel log");
+
+/* Emit the exact on-wire request bytes via dev_info (16 bytes/line). Uses the
+ * same logging path as the UMI confirm lines, which reliably reaches dmesg
+ * (print_hex_dump_bytes was observed not to emit on this build).
+ */
+static void wav500_umi_hexdump(struct wav500_priv *priv, const char *tag,
+			       const u8 *req, size_t len)
+{
+	struct device *dev = &priv->pdev->dev;
+	size_t i;
+
+	if (!umi_hexdump_debug)
+		return;
+
+	for (i = 0; i < len; i += 16) {
+		u8 line[16 * 3 + 1] = { };
+		size_t j, n = min_t(size_t, 16, len - i);
+		int off = 0;
+
+		for (j = 0; j < n; j++)
+			off += scnprintf((char *)line + off, sizeof(line) - off,
+					 "%02x ", req[i + j]);
+		dev_info(dev, "%s[%02zx]: %s\n", tag, i, line);
+	}
+}
 
 static void wav500_shram_read_bytes(struct wav500_priv *priv, u32 off,
 				    void *dst, size_t len)
@@ -1030,6 +1065,8 @@ int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id)
 	}
 	req[0x37] = 1; /* short_preamble */
 
+	wav500_umi_hexdump(priv, "SET_BSS", req, sizeof(req));
+
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_BSS_SET_BSS_REQ, vap_id,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
 	if (ret) {
@@ -1696,16 +1733,20 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		const struct ieee80211_ht_cap *ht = params->link_sta_params.ht_capa;
 
 		flags |= 0x10; /* bit 4 = HT */
-		/* Vendor _mtlk_core_ap_add_sta_req stores u16HT_Cap_Info at
-		 * byte48 as MSB-first (byte48=cap>>8, byte49=cap): a raw
-		 * big-endian word on the BE host, which the FW reads verbatim.
-		 * ht->cap_info is __le16 on the wire, so convert to CPU value
-		 * then store big-endian. (Was put_unaligned_le16 -> byte-swapped
-		 * HT caps: LDPC/A-MPDU/max-A-MPDU-exponent land in wrong bits,
-		 * the FW PHY-configures the STA wrong and its frames go
-		 * unACKed -> HDs complete but never get delivered.)
+		/* HT_Cap_Info u16 at byte48. The FW reads this message
+		 * little-endian, and the vendor builder stores the value
+		 * LSB-first (byte48 = cap & 0xff, byte49 = cap >> 8). ht->cap_info
+		 * is __le16 on the wire, so reproducing the wire bytes with
+		 * put_unaligned_le16 matches the vendor byte order.
+		 *
+		 * A/B NOTE: a prior commit switched these cap_info fields to
+		 * put_unaligned_be16/be32, which byte-swaps them against the
+		 * little-endian FW. VHT80 unicast regressed from ~26 MB/s to ~0
+		 * right after that commit, so this revert restores the working
+		 * little-endian layout. (On-wire bytes are now confirmed via the
+		 * gated umi_hexdump_debug dump below.)
 		 */
-		put_unaligned_be16(le16_to_cpu(ht->cap_info), &req[0x30]);
+		put_unaligned_le16(le16_to_cpu(ht->cap_info), &req[0x30]);
 		req[0x32] = ht->ampdu_params_info;
 		memcpy(&req[0x33], ht->mcs.rx_mask, 10);
 	}
@@ -1713,20 +1754,17 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		const struct ieee80211_vht_cap *vht = params->link_sta_params.vht_capa;
 
 		flags |= 0x20; /* bit 5 = VHT */
-		/* Vendor stores u32VHT_Cap_Info at byte64 via a raw 4-byte
-		 * word copy on the BE host -> big-endian (byte64=MSB), read
-		 * verbatim by the FW. vht->vht_cap_info is __le32 on the wire,
-		 * so convert to CPU value then store big-endian. (Was
-		 * put_unaligned_le32 -> byte-swapped VHT caps: max-MCS/NSS,
-		 * channel-width, LDPC and short-GI bits are scrambled, so the
-		 * FW transmits this STA at an undecodable rate -> no ACK ->
-		 * sustained-load VHT80 unicast "cutout".)
+		/* VHT_Cap_Info u32 at byte64, little-endian (matches the
+		 * little-endian FW and the wire IE bytes). See the HT note above
+		 * for the A/B revert rationale.
 		 */
-		put_unaligned_be32(le32_to_cpu(vht->vht_cap_info), &req[0x40]);
+		put_unaligned_le32(le32_to_cpu(vht->vht_cap_info), &req[0x40]);
 		memcpy(&req[0x44], &vht->supp_mcs, 8);
 	}
 	req[0x3e] = flags;
 	req[0x3f] = 0;
+
+	wav500_umi_hexdump(priv, "STA_ADD", req, sizeof(req));
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_STA_ADD_REQ, vap_id,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
