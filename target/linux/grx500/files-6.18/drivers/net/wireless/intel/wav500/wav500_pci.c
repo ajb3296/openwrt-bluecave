@@ -414,19 +414,37 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 
 	{
 		struct wav500_dp_ring *r = &priv->bss_tx_ring;
+		struct wav500_dp_ring *d = &priv->tx_ring;
 		u32 gh = r->get_hds_off ? wav500_r32(priv, r->get_hds_off) : 0;
 		u32 own = r->hds ?
 			(le32_to_cpu(r->hds[r->read_idx].w[3]) >> 31) & 1U : 0;
+		u32 dgh = d->get_hds_off ? wav500_r32(priv, d->get_hds_off) : 0;
+		u32 dhead_own = d->hds ?
+			(le32_to_cpu(d->hds[d->read_idx].w[3]) >> 31) & 1U : 0;
+		unsigned int d_own_count = 0;
+		u32 di;
+
+		if (d->hds)
+			for (di = 0; di < d->count; di++)
+				d_own_count +=
+					(le32_to_cpu(d->hds[di].w[3]) >> 31) & 1U;
 
 		return sysfs_emit(buf,
 			"ready=%d chi_magic=0x%08x irqs=%u rx_mgmt=%u tx_mgmt=%u rx_data=%u tx_data=%u\n"
-			"bss_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u db=0x%x gh_off=0x%x\n",
+			"bss_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u db=0x%x gh_off=0x%x\n"
+			"data_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u own_bm=%u qstop=%d done=%u\n",
 			priv->fw_ready, priv->chi_magic_seen, priv->irq_count,
 			priv->rx_mgmt_count, priv->tx_mgmt_count,
 			priv->rx_data_count, priv->tx_data_count,
 			gh, r->write_idx, r->read_idx,
 			bitmap_weight(r->in_use, r->count), r->count, own,
-			r->doorbell_off, r->get_hds_off);
+			r->doorbell_off, r->get_hds_off,
+			dgh, d->write_idx, d->read_idx,
+			bitmap_weight(d->in_use, d->count), d->count, dhead_own,
+			d_own_count,
+			(priv->primary_vif && priv->primary_vif->ndev) ?
+				netif_queue_stopped(priv->primary_vif->ndev) : -1,
+			priv->tx_done_count);
 	}
 }
 static ssize_t test_ap_store(struct device *dev, struct device_attribute *attr,
