@@ -8,11 +8,13 @@
 #include <linux/completion.h>
 #include <linux/etherdevice.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/pci.h>
 #include <linux/spinlock.h>
 #include <linux/interrupt.h>
+#include <linux/timer.h>
 #include <net/cfg80211.h>
 
 #include <linux/grx500-dcdp.h>
@@ -53,6 +55,13 @@ struct wav500_sta_entry {
 	u8 mac[ETH_ALEN];
 	u16 sid;
 	u8 vap_id;
+	/* Per-station link liveness (see the link watchdog in wav500_dma.c).
+	 * last_rx/last_tx are jiffies stamps maintained locklessly on the
+	 * datapath; last_notify gates the low-ack notification cooldown.
+	 */
+	unsigned long last_rx;
+	unsigned long last_tx;
+	unsigned long last_notify;
 };
 
 struct wav500_priv;
@@ -142,6 +151,8 @@ struct wav500_priv {
 	struct grx500_dcdp_port *dcdp_port;	/* DirectConnect SW_MODE1 */
 	spinlock_t sta_lock;
 	struct wav500_sta_entry stas[WAV500_MAX_STAS];
+	struct timer_list sta_link_timer;
+	bool sta_link_timer_on;
 	u64 mgmt_cookie;
 	u32 irq_count;
 	u32 chi_magic_seen;
