@@ -1696,7 +1696,16 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		const struct ieee80211_ht_cap *ht = params->link_sta_params.ht_capa;
 
 		flags |= 0x10; /* bit 4 = HT */
-		put_unaligned_le16(le16_to_cpu(ht->cap_info), &req[0x30]);
+		/* Vendor _mtlk_core_ap_add_sta_req stores u16HT_Cap_Info at
+		 * byte48 as MSB-first (byte48=cap>>8, byte49=cap): a raw
+		 * big-endian word on the BE host, which the FW reads verbatim.
+		 * ht->cap_info is __le16 on the wire, so convert to CPU value
+		 * then store big-endian. (Was put_unaligned_le16 -> byte-swapped
+		 * HT caps: LDPC/A-MPDU/max-A-MPDU-exponent land in wrong bits,
+		 * the FW PHY-configures the STA wrong and its frames go
+		 * unACKed -> HDs complete but never get delivered.)
+		 */
+		put_unaligned_be16(le16_to_cpu(ht->cap_info), &req[0x30]);
 		req[0x32] = ht->ampdu_params_info;
 		memcpy(&req[0x33], ht->mcs.rx_mask, 10);
 	}
@@ -1704,7 +1713,16 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		const struct ieee80211_vht_cap *vht = params->link_sta_params.vht_capa;
 
 		flags |= 0x20; /* bit 5 = VHT */
-		put_unaligned_le32(le32_to_cpu(vht->vht_cap_info), &req[0x40]);
+		/* Vendor stores u32VHT_Cap_Info at byte64 via a raw 4-byte
+		 * word copy on the BE host -> big-endian (byte64=MSB), read
+		 * verbatim by the FW. vht->vht_cap_info is __le32 on the wire,
+		 * so convert to CPU value then store big-endian. (Was
+		 * put_unaligned_le32 -> byte-swapped VHT caps: max-MCS/NSS,
+		 * channel-width, LDPC and short-GI bits are scrambled, so the
+		 * FW transmits this STA at an undecodable rate -> no ACK ->
+		 * sustained-load VHT80 unicast "cutout".)
+		 */
+		put_unaligned_be32(le32_to_cpu(vht->vht_cap_info), &req[0x40]);
 		memcpy(&req[0x44], &vht->supp_mcs, 8);
 	}
 	req[0x3e] = flags;
