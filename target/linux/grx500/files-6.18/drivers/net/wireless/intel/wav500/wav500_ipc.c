@@ -651,27 +651,6 @@ int wav500_load_psdb(struct wav500_priv *priv)
 	return 0;
 }
 
-/*
- * Vendor HW_MODE0/HW_MODE1 ring-depth encoders (FUN_0008368c).  The vendor
- * stores these big-endian on its MIPS host; we reproduce the exact u32 value
- * and store it with put_unaligned_be32.  The input is the descriptor count
- * (resources->num_dma_desc), not a byte count.  pack28 is used for the 16-byte
- * DMA1-TX / CBM-supply rings, pack30 for the CBM-dequeue (tx_in) ring.
- */
-static u32 dcdp_pack28(u32 x)
-{
-	x &= 0x0fffffff;
-	return ((((x >> 0xc) << 0x18) | ((x >> 0x14) << 0x10)) >> 0x10) +
-	       (((x & 0xf) << 0xc) | ((x >> 4) & 0xff)) * 0x10000;
-}
-
-static u32 dcdp_pack30(u32 x)
-{
-	x &= 0x3fffffff;
-	return ((((x >> 0xe) << 0x18) | ((x >> 0x16) << 0x10)) >> 0x10) +
-	       (((x & 0x3f) << 10) | ((x >> 6) & 0xff)) * 0x10000;
-}
-
 int wav500_umi_data_path_init(struct wav500_priv *priv)
 {
 	struct device *dev = &priv->pdev->dev;
@@ -694,7 +673,7 @@ int wav500_umi_data_path_init(struct wav500_priv *priv)
 		 * 2) is the GRX750 ring layout and the GRX350 firmware does
 		 * not populate its DMA1-TX (dev2soc) ring under that mode.
 		 *
-		 * HW_MODE0 payload layout (FUN_0008368c, iVar1==2):
+		 * HW_MODE0 payload layout:
 		 *   [0x00/0x04] = DMA1-TX desc ring (dev2soc rx_out)
 		 *   [0x08/0x0c] = CBM dequeue ring (soc2dev tx_in)
 		 *   [0x10/0x14] = ptr_rtn ring -> ZEROED in HW_MODE0
@@ -705,21 +684,25 @@ int wav500_umi_data_path_init(struct wav500_priv *priv)
 		 * The vendor host is big-endian MIPS and stores each field as
 		 * a native u32.  Ring *addresses* go through a byte-swap
 		 * (bswap32) so the on-wire bytes are little-endian, which our
-		 * put_unaligned_le32 already reproduces.  HW ring *sizes* go
-		 * through a nibble-swizzle (pack28/pack30) stored big-endian;
-		 * the input is the descriptor count (resources->num_dma_desc),
-		 * NOT a byte count.  Feeding the raw byte size here made the
-		 * firmware see a bogus ring depth and post zero DMA1-TX
-		 * descriptors (cdptnrd stuck at cdba).
+		 * put_unaligned_le32 already reproduces.  HW ring *sizes* are
+		 * the ring byte size (descriptor count * descriptor width: 16
+		 * bytes for the DMA1-TX / CBM-supply rings, 4 bytes for the
+		 * CBM-dequeue ring) written little-endian.  The vendor computes
+		 * that on its BE host as bswap32(count << 4) / bswap32(count <<
+		 * 2), which for the power-of-two descriptor counts used here is
+		 * byte-for-byte identical to put_unaligned_le32(count << 4 /
+		 * << 2).  Feeding a foreign byte size (e.g. the CHI ring size)
+		 * here made the firmware see a bogus ring depth and post zero
+		 * DMA1-TX descriptors (cdptnrd stuck at cdba).
 		 */
 		put_unaligned_le32((u32)p->rx_out.phys, &req[0x00]);
-		put_unaligned_be32(dcdp_pack28(p->rx_out.entries), &req[0x04]);
+		put_unaligned_le32(p->rx_out.entries << 4, &req[0x04]);
 		put_unaligned_le32((u32)p->tx_in.phys, &req[0x08]);
-		put_unaligned_be32(dcdp_pack30(p->tx_in.entries), &req[0x0c]);
+		put_unaligned_le32(p->tx_in.entries << 2, &req[0x0c]);
 		/* req[0x10]/[0x14] (ptr_rtn) left zero: HW_MODE0 has no
 		 * ptr_rtn ring; CBM handles buffer return. */
 		put_unaligned_le32((u32)p->buf_free.phys, &req[0x18]);
-		put_unaligned_be32(dcdp_pack28(p->buf_free.entries), &req[0x1c]);
+		put_unaligned_le32(p->buf_free.entries << 4, &req[0x1c]);
 		/* req[0x30..0x3c] (UMT counters) left zero: HW_MODE0 does not
 		 * advertise UMT doorbell counters (HW_MODE1 only). */
 	} else {
@@ -737,8 +720,8 @@ int wav500_umi_data_path_init(struct wav500_priv *priv)
 	put_unaligned_le32(bss_ring_bytes,                 &req[0x24]);
 	put_unaligned_le32((u32)priv->bss_rx_ring.hds_dma, &req[0x28]);
 	put_unaligned_le32(bss_ring_bytes,                 &req[0x2c]);
-	/* Vendor DATA_PATH_INIT mode byte (FUN_0008368c *(__s+0x10),
-	 * derived from param[0x3f3]):
+	/* Vendor DATA_PATH_INIT mode byte (the vendor DATA_PATH_INIT handler's
+	 * field at +0x10, derived from param[0x3f3]):
 	 *   0 = internal SW rings (PCI) or SW_MODE1,
 	 *   1 = HW_MODE0 (GRX350/xRX500 FastPath),
 	 *   2 = HW_MODE1 (GRX750 FastPath).
