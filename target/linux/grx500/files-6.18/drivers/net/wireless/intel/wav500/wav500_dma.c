@@ -7,6 +7,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/bitmap.h>
 #include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
 #include <linux/ieee80211.h>
@@ -154,6 +155,75 @@ module_param_named(sta_link_cooldown_secs, sta_link_cooldown_secs, uint, 0644);
 MODULE_PARM_DESC(sta_link_cooldown_secs,
 		 "Minimum seconds between repeated low-ack notifications for the same station (default 10).");
 
+/* Gated diagnostics (default off). When on, every low-ack notification is
+ * preceded by a dump of the dying station's state, the TX-ring/netdev snapshot,
+ * the last 10s of received management frames (frame-control word incl. the
+ * PwrMgmt bit, plus ADDBA/DELBA), and a deferred firmware POLL_CLIENT (0x0451)
+ * liveness reply. Off => zero cost on the datapath.
+ */
+static bool sta_link_debug;
+module_param_named(sta_link_debug, sta_link_debug, bool, 0644);
+MODULE_PARM_DESC(sta_link_debug,
+		 "Dump per-station link state, TX-ring/netdev snapshot, last 10s of mgmt frames (incl. PwrMgmt bit) and a FW POLL_CLIENT(0x0451) liveness reply before each low-ack notify. Default 0/off.");
+
+static void wav500_poll_client_work(struct work_struct *w)
+{
+	struct wav500_priv *priv = container_of(w, struct wav500_priv, poll_work);
+	u8 alive = 0xff;
+	int ret;
+
+	ret = wav500_umi_poll_client(priv, priv->poll_vap, priv->poll_sid, &alive);
+	dev_info(&priv->pdev->dev,
+		 "POLL_CLIENT(0x0451) sid=%u vap=%u ret=%d alive=%u\n",
+		 priv->poll_sid, priv->poll_vap, ret, alive);
+}
+
+static void wav500_sta_link_debug_dump(struct wav500_priv *priv, const u8 *mac,
+				       u16 sid, u8 vap_id, unsigned long last_tx,
+				       unsigned long last_rx,
+				       unsigned long last_notify,
+				       struct net_device *ndev,
+				       unsigned long now)
+{
+	unsigned long window = msecs_to_jiffies(10000);
+	u64 now64 = get_jiffies_64();
+	int i;
+
+	pr_info("wav500 DBG sta %pM sid=%u vap=%u ago_tx=%lu ago_rx=%lu ago_notify=%lu\n",
+		mac, sid, vap_id,
+		(unsigned long)(jiffies_to_msecs(now >= last_tx ? now - last_tx : 0) / 1000),
+		(unsigned long)(jiffies_to_msecs(now >= last_rx ? now - last_rx : 0) / 1000),
+		(unsigned long)(jiffies_to_msecs(last_notify && now >= last_notify ?
+						 now - last_notify : 0) / 1000));
+	pr_info("wav500 DBG netdev tx_pkts=%lu rx_pkts=%lu tx_drop=%lu rx_drop=%lu | ring tx_data=%u tx_done=%u in_use=%u rx_mgmt=%u rx_data=%u\n",
+		ndev ? (unsigned long)ndev->stats.tx_packets : 0,
+		ndev ? (unsigned long)ndev->stats.rx_packets : 0,
+		ndev ? (unsigned long)ndev->stats.tx_dropped : 0,
+		ndev ? (unsigned long)ndev->stats.rx_dropped : 0,
+		priv->tx_data_count, priv->tx_done_count,
+		bitmap_weight(priv->tx_ring.in_use, WAV500_DP_RING_SIZE),
+		priv->rx_mgmt_count, priv->rx_data_count);
+
+	for (i = 0; i < WAV500_MGMT_LOG_N; i++) {
+		u32 slot = (priv->mgmt_log_head - 1 - i) & (WAV500_MGMT_LOG_N - 1);
+		const struct wav500_mgmt_evt *e = &priv->mgmt_log[slot];
+		unsigned long age_ms;
+
+		if (!e->jiffies || now64 < e->jiffies ||
+		    now64 - e->jiffies > window)
+			continue;
+		age_ms = jiffies_to_msecs((unsigned long)(now64 - e->jiffies));
+		if (e->cat)
+			pr_info("wav500 DBG mgmt -%lums fc=0x%04x%s ACTION cat=%u act=%u da=%pM sa=%pM\n",
+				age_ms, e->fc, (e->fc & 0x1000) ? " PM" : "",
+				e->cat, e->act, e->da, e->sa);
+		else
+			pr_info("wav500 DBG mgmt -%lums fc=0x%04x%s da=%pM sa=%pM\n",
+				age_ms, e->fc, (e->fc & 0x1000) ? " PM" : "",
+				e->da, e->sa);
+	}
+}
+
 /* Lockless datapath stamp updates: a single unsigned long write, and a slightly
  * stale timestamp is harmless, so no sta_lock on the hot path.
  */
@@ -205,6 +275,8 @@ static void wav500_sta_link_timer(struct timer_list *t)
 	struct {
 		u8 mac[ETH_ALEN];
 		u8 vap_id;
+		u16 sid;
+		unsigned long last_tx, last_rx, last_notify;
 	} cand[WAV500_MAX_STAS];
 	int n = 0;
 	int i;
@@ -226,12 +298,16 @@ static void wav500_sta_link_timer(struct timer_list *t)
 			if (s->last_notify &&
 			    !time_after(now, s->last_notify + cooldown))
 				continue;
-			s->last_notify = now;
 			if (n < WAV500_MAX_STAS) {
 				ether_addr_copy(cand[n].mac, s->mac);
 				cand[n].vap_id = s->vap_id;
+				cand[n].sid = s->sid;
+				cand[n].last_tx = s->last_tx;
+				cand[n].last_rx = s->last_rx;
+				cand[n].last_notify = s->last_notify;
 				n++;
 			}
+			s->last_notify = now;
 		}
 		spin_unlock_irqrestore(&priv->sta_lock, flags);
 	}
@@ -248,6 +324,15 @@ static void wav500_sta_link_timer(struct timer_list *t)
 		pr_info_ratelimited("wav500 link watchdog: %pM vap=%u active-TX but no RX >%us -> low-ack notify\n",
 				    cand[i].mac, cand[i].vap_id,
 				    sta_link_idle_secs);
+		if (sta_link_debug) {
+			wav500_sta_link_debug_dump(priv, cand[i].mac, cand[i].sid,
+						   cand[i].vap_id, cand[i].last_tx,
+						   cand[i].last_rx, cand[i].last_notify,
+						   ndev, now);
+			priv->poll_sid = cand[i].sid;
+			priv->poll_vap = cand[i].vap_id;
+			schedule_work(&priv->poll_work);
+		}
 		cfg80211_cqm_pktloss_notify(ndev, cand[i].mac, 0, GFP_ATOMIC);
 	}
 
@@ -353,6 +438,8 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	timer_setup(&priv->sta_link_timer, wav500_sta_link_timer, 0);
 	mod_timer(&priv->sta_link_timer, jiffies + msecs_to_jiffies(1000));
 	priv->sta_link_timer_on = true;
+	spin_lock_init(&priv->mgmt_log_lock);
+	INIT_WORK(&priv->poll_work, wav500_poll_client_work);
 	return 0;
 
 err_free:
@@ -366,6 +453,7 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 		timer_delete_sync(&priv->sta_link_timer);
 		priv->sta_link_timer_on = false;
 	}
+	cancel_work_sync(&priv->poll_work);
 	priv->dp_irq_enabled = false;
 	priv->dp_inited = false;
 	wav500_ring_free_pool(priv, &priv->tx_ring);
@@ -527,6 +615,29 @@ static void wav500_drain_bss_rx(struct wav500_priv *priv)
 					if ((s8)buf[0x50 + a] > rssi)
 						rssi = (s8)buf[0x50 + a];
 				priv->rx_mgmt_count++;
+				if (sta_link_debug) {
+					const u8 *f = buf + WAV500_BSS_RX_HDR_LEN;
+					struct wav500_mgmt_evt *e;
+					unsigned long lf;
+
+					spin_lock_irqsave(&priv->mgmt_log_lock, lf);
+					e = &priv->mgmt_log[priv->mgmt_log_head &
+							    (WAV500_MGMT_LOG_N - 1)];
+					e->jiffies = get_jiffies_64();
+					e->fc = f[0] | ((u16)f[1] << 8);
+					e->vap = vif->vap_id;
+					e->cat = 0;
+					e->act = 0;
+					if (((f[0] >> 4) & 0xf) == 13 &&
+					    len >= WAV500_BSS_RX_HDR_LEN + 26) {
+						e->cat = f[24];
+						e->act = f[25];
+					}
+					ether_addr_copy(e->da, f + 4);
+					ether_addr_copy(e->sa, f + 10);
+					priv->mgmt_log_head++;
+					spin_unlock_irqrestore(&priv->mgmt_log_lock, lf);
+				}
 				cfg80211_rx_mgmt(&vif->wdev,
 						 priv->cur_freq ? priv->cur_freq :
 						 (priv->is_5ghz ? 5180 : 2437),

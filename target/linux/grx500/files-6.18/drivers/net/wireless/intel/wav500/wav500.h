@@ -15,6 +15,7 @@
 #include <linux/spinlock.h>
 #include <linux/interrupt.h>
 #include <linux/timer.h>
+#include <linux/workqueue.h>
 #include <net/cfg80211.h>
 
 #include <linux/grx500-dcdp.h>
@@ -62,6 +63,23 @@ struct wav500_sta_entry {
 	unsigned long last_rx;
 	unsigned long last_tx;
 	unsigned long last_notify;
+};
+
+/* Gated per-station link diagnostics (sta_link_debug=1): a small circular log
+ * of recently received management frames, so the watchdog can dump what was on
+ * the air around a station's death (ADDBA/DELBA churn, deauth, PS-Poll, etc.).
+ * fc carries the full 802.11 frame-control word, including the PwrMgmt bit
+ * (0x1000), so a station flipping power-save is visible.
+ */
+#define WAV500_MGMT_LOG_N	64
+struct wav500_mgmt_evt {
+	u64 jiffies;
+	u16 fc;
+	u8 cat;		/* action category (0 when not an action frame) */
+	u8 act;		/* action code (ADDBA=0, DELBA=6) */
+	u8 da[ETH_ALEN];
+	u8 sa[ETH_ALEN];
+	u8 vap;
 };
 
 struct wav500_priv;
@@ -153,6 +171,13 @@ struct wav500_priv {
 	struct wav500_sta_entry stas[WAV500_MAX_STAS];
 	struct timer_list sta_link_timer;
 	bool sta_link_timer_on;
+	/* Gated diagnostics state (only touched when sta_link_debug=1). */
+	struct wav500_mgmt_evt mgmt_log[WAV500_MGMT_LOG_N];
+	u32 mgmt_log_head;
+	spinlock_t mgmt_log_lock;
+	struct work_struct poll_work;
+	u16 poll_sid;
+	u8 poll_vap;
 	u64 mgmt_cookie;
 	u32 irq_count;
 	u32 chi_magic_seen;
@@ -219,6 +244,8 @@ int wav500_umi_remove_sid(struct wav500_priv *priv, u16 sid);
 int wav500_umi_stop_sid(struct wav500_priv *priv, u16 sid);
 int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		       const u8 *mac, struct station_parameters *params);
+int wav500_umi_poll_client(struct wav500_priv *priv, u8 vap_id, u16 sid,
+			   u8 *alive_out);
 int wav500_umi_remove_sta(struct wav500_priv *priv, u16 sid);
 int wav500_umi_set_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		       u8 key_idx, bool pairwise, struct key_params *params);
