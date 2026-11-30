@@ -818,11 +818,24 @@ static void wav500_drain_data_tx(struct wav500_priv *priv)
 		pr_info_ratelimited("wav500 tx ack gap: fw_hds=%u reclaimed=%u r=%u\n",
 				    fw_hds, consumed, ring->read_idx);
 
-	if (consumed) {
+	if (consumed)
 		wav500_ring_clear_int(priv, ring, consumed);
-		if (priv->primary_vif && priv->primary_vif->ndev)
-			netif_wake_queue(priv->primary_vif->ndev);
-	}
+
+	/* Break the data-TX flow-control lost-wakeup. The reclaim wake above
+	 * only fires when this pass consumed something; a netif_stop_queue()
+	 * from an xmit that hit -EBUSY can race ahead of it and win, leaving
+	 * the queue stopped once the ring later empties. With no HDs left
+	 * in flight the FW raises no further completion IRQ, so nothing
+	 * re-arms the queue and TX stays wedged (observed: ring empty,
+	 * done==sent, qstop=1, never recovers). The tasklet runs on every
+	 * ring IRQ (RX/mgmt/UMI), so re-arming TX whenever the queue is
+	 * stopped and the ring has a free slot closes the window without
+	 * risking an overrun: xmit re-stops the queue the moment it fills.
+	 */
+	if (priv->primary_vif && priv->primary_vif->ndev &&
+	    netif_queue_stopped(priv->primary_vif->ndev) &&
+	    find_first_zero_bit(ring->in_use, ring->count) < ring->count)
+		netif_wake_queue(priv->primary_vif->ndev);
 }
 
 void wav500_dma_tasklet(struct tasklet_struct *t)
