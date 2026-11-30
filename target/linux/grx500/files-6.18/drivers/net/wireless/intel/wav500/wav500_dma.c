@@ -674,12 +674,15 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	slot = find_first_zero_bit(ring->in_use, ring->count);
 	if (slot >= ring->count) {
 		u32 hds = wav500_ring_get_hds(priv, ring);
+		const struct wav500_hd *rh = &ring->hds[ring->read_idx];
+		u32 rh_own = (le32_to_cpu(rh->w[3]) & WAV500_HD_OWN_BIT) ? 1u : 0u;
+		u32 rh_sid = le32_to_cpu(rh->w[0]) & 0xffu;
 
 		spin_unlock_irqrestore(&priv->dp_lock, flags);
-		pr_info_ratelimited("wav500 tx ring full: %d/%u w=%u r=%u hds=%u sent=%u\n",
+		pr_info_ratelimited("wav500 tx ring full: %d/%u w=%u r=%u hds=%u sent=%u head_own=%u head_sid=0x%x\n",
 				    bitmap_weight(ring->in_use, ring->count),
 				    ring->count, ring->write_idx, ring->read_idx,
-				    hds, priv->tx_data_count);
+				    hds, priv->tx_data_count, rh_own, rh_sid);
 		return -EBUSY;
 	}
 	set_bit(slot, ring->in_use);
