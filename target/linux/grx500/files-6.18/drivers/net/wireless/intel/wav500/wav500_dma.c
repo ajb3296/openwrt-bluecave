@@ -342,8 +342,8 @@ static void wav500_sta_link_timer(struct timer_list *t)
 int wav500_dma_init_rings(struct wav500_priv *priv)
 {
 	struct device *dev = &priv->pdev->dev;
-	const u32 ring_cnt = WAV500_DP_RING_SIZE;
-	const u32 ring_bytes = ring_cnt * WAV500_DP_HD_SIZE;
+	const u32 data_bytes = WAV500_DP_RING_SIZE * WAV500_DP_HD_SIZE;
+	const u32 bss_bytes = WAV500_BSS_RING_SIZE * WAV500_DP_HD_SIZE;
 	u32 rd_base, rd_esz, rd_dma_off, rd_idx_off;
 	u32 data_rd_cnt, mgmt_rd_cnt;
 	int ret;
@@ -352,7 +352,7 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 		return 0;
 
 	if (!priv->dp_rings_buf) {
-		priv->dp_rings_len = ALIGN(ring_bytes * 4, PAGE_SIZE);
+		priv->dp_rings_len = ALIGN(data_bytes * 2 + bss_bytes * 2, PAGE_SIZE);
 		priv->dp_rings_buf = dma_alloc_coherent(dev, priv->dp_rings_len,
 							&priv->dp_rings_dma,
 							GFP_KERNEL);
@@ -366,21 +366,21 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	memset(&priv->bss_tx_ring, 0, sizeof(priv->bss_tx_ring));
 	memset(&priv->bss_rx_ring, 0, sizeof(priv->bss_rx_ring));
 
-	priv->tx_ring.count = ring_cnt;
+	priv->tx_ring.count = WAV500_DP_RING_SIZE;
 	priv->tx_ring.hds = priv->dp_rings_buf;
 	priv->tx_ring.hds_dma = priv->dp_rings_dma;
 
-	priv->rx_ring.count = ring_cnt;
-	priv->rx_ring.hds = (void *)((u8 *)priv->dp_rings_buf + ring_bytes);
-	priv->rx_ring.hds_dma = priv->dp_rings_dma + ring_bytes;
+	priv->rx_ring.count = WAV500_DP_RING_SIZE;
+	priv->rx_ring.hds = (void *)((u8 *)priv->dp_rings_buf + data_bytes);
+	priv->rx_ring.hds_dma = priv->dp_rings_dma + data_bytes;
 
-	priv->bss_tx_ring.count = ring_cnt;
-	priv->bss_tx_ring.hds = (void *)((u8 *)priv->dp_rings_buf + ring_bytes * 2);
-	priv->bss_tx_ring.hds_dma = priv->dp_rings_dma + ring_bytes * 2;
+	priv->bss_tx_ring.count = WAV500_BSS_RING_SIZE;
+	priv->bss_tx_ring.hds = (void *)((u8 *)priv->dp_rings_buf + data_bytes * 2);
+	priv->bss_tx_ring.hds_dma = priv->dp_rings_dma + data_bytes * 2;
 
-	priv->bss_rx_ring.count = ring_cnt;
-	priv->bss_rx_ring.hds = (void *)((u8 *)priv->dp_rings_buf + ring_bytes * 3);
-	priv->bss_rx_ring.hds_dma = priv->dp_rings_dma + ring_bytes * 3;
+	priv->bss_rx_ring.count = WAV500_BSS_RING_SIZE;
+	priv->bss_rx_ring.hds = (void *)((u8 *)priv->dp_rings_buf + data_bytes * 2 + bss_bytes);
+	priv->bss_rx_ring.hds_dma = priv->dp_rings_dma + data_bytes * 2 + bss_bytes;
 
 	wav500_ring_parse_chi(priv, &priv->tx_ring, WAV500_CHI_RING_TX_OFF);
 	wav500_ring_parse_chi(priv, &priv->rx_ring, WAV500_CHI_RING_RX_OFF);
@@ -400,17 +400,17 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 		 rd_base, rd_esz, rd_dma_off, rd_idx_off, data_rd_cnt, mgmt_rd_cnt);
 
 	if (!data_rd_cnt || data_rd_cnt > 1024)
-		data_rd_cnt = ring_cnt;
+		data_rd_cnt = WAV500_DP_RING_SIZE;
 	if (!mgmt_rd_cnt || mgmt_rd_cnt > 256)
-		mgmt_rd_cnt = ring_cnt;
+		mgmt_rd_cnt = WAV500_BSS_RING_SIZE;
 
-	ret = wav500_ring_alloc_pool(priv, &priv->tx_ring, WAV500_RX_BUF_SIZE, ring_cnt);
+	ret = wav500_ring_alloc_pool(priv, &priv->tx_ring, WAV500_RX_BUF_SIZE, WAV500_DP_RING_SIZE);
 	if (ret)
 		goto err_free;
 	ret = wav500_ring_alloc_pool(priv, &priv->rx_ring, WAV500_RX_BUF_SIZE, data_rd_cnt);
 	if (ret)
 		goto err_free;
-	ret = wav500_ring_alloc_pool(priv, &priv->bss_tx_ring, WAV500_BSS_BUF_SIZE, ring_cnt);
+	ret = wav500_ring_alloc_pool(priv, &priv->bss_tx_ring, WAV500_BSS_BUF_SIZE, WAV500_BSS_RING_SIZE);
 	if (ret)
 		goto err_free;
 	ret = wav500_ring_alloc_pool(priv, &priv->bss_rx_ring, WAV500_BSS_BUF_SIZE, mgmt_rd_cnt);
@@ -973,7 +973,7 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		 * out-of-order (owned HDs behind an un-owned head) or blocks
 		 * in-order (head un-owned, all after it un-owned).
 		 */
-		for (k = 0; k < ring->count; k++) {
+		for (k = 0; k < 64 && k < ring->count; k++) {
 			u32 j = ring->read_idx + k;
 
 			if (j >= ring->count)

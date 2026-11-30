@@ -676,6 +676,7 @@ int wav500_umi_data_path_init(struct wav500_priv *priv)
 {
 	struct device *dev = &priv->pdev->dev;
 	const u32 ring_bytes = WAV500_DP_RING_SIZE * WAV500_DP_HD_SIZE;
+	const u32 bss_ring_bytes = WAV500_BSS_RING_SIZE * WAV500_DP_HD_SIZE;
 	u8 req[0x48] = { };
 	u8 rsp[0x48] = { };
 	int ret;
@@ -733,9 +734,9 @@ int wav500_umi_data_path_init(struct wav500_priv *priv)
 		put_unaligned_le32(ring_bytes,                     &req[0x1c]);
 	}
 	put_unaligned_le32((u32)priv->bss_tx_ring.hds_dma, &req[0x20]);
-	put_unaligned_le32(ring_bytes,                     &req[0x24]);
+	put_unaligned_le32(bss_ring_bytes,                 &req[0x24]);
 	put_unaligned_le32((u32)priv->bss_rx_ring.hds_dma, &req[0x28]);
-	put_unaligned_le32(ring_bytes,                     &req[0x2c]);
+	put_unaligned_le32(bss_ring_bytes,                 &req[0x2c]);
 	/* Vendor DATA_PATH_INIT mode byte (FUN_0008368c *(__s+0x10),
 	 * derived from param[0x3f3]):
 	 *   0 = internal SW rings (PCI) or SW_MODE1,

@@ -22,7 +22,14 @@
 
 #include "wav500_regs.h"
 
-#define WAV500_DP_RING_SIZE	64
+/* Data-path CHI ring depth.  The vendor host-ring driver runs its data
+ * rings at 4096 entries; ours at 64 wraps thousands of times during a
+ * sustained bulk transfer and the firmware TX scheduler eventually stalls
+ * (own_bm=0, get_hds=0, done frozen).  Deepening the data rings cuts the
+ * wrap-boundary events 16x.  BSS (mgmt) rings stay shallow.
+ */
+#define WAV500_DP_RING_SIZE	1024
+#define WAV500_BSS_RING_SIZE	64
 #define WAV500_DP_HD_SIZE	20
 #define WAV500_RX_BUF_SIZE	2048
 #define WAV500_BSS_BUF_SIZE	2448
