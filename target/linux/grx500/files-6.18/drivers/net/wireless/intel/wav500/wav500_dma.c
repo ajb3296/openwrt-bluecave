@@ -519,6 +519,7 @@ static void wav500_drain_data_tx(struct wav500_priv *priv)
 	 * read_idx. get_hds is still used to ack completions via clear_int.
 	 */
 	u32 budget = ring->count;
+	u32 fw_hds = wav500_ring_get_hds(priv, ring);
 
 	while (consumed < budget) {
 		struct wav500_hd *hd = &ring->hds[ring->read_idx];
@@ -542,6 +543,15 @@ static void wav500_drain_data_tx(struct wav500_priv *priv)
 		priv->tx_done_count++;
 		consumed++;
 	}
+
+	/* If the FW reported completions (fw_hds>0) but the contiguous OWN
+	 * scan reclaimed fewer, the FW completed out-of-order and those
+	 * completions would never be acked via clear_int -> cumulative FW
+	 * TX flow-control stall. Detect that here.
+	 */
+	if (fw_hds && consumed < fw_hds)
+		pr_info_ratelimited("wav500 tx ack gap: fw_hds=%u reclaimed=%u r=%u\n",
+				    fw_hds, consumed, ring->read_idx);
 
 	if (consumed) {
 		wav500_ring_clear_int(priv, ring, consumed);
@@ -677,12 +687,29 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		const struct wav500_hd *rh = &ring->hds[ring->read_idx];
 		u32 rh_own = (le32_to_cpu(rh->w[3]) & WAV500_HD_OWN_BIT) ? 1u : 0u;
 		u32 rh_sid = le32_to_cpu(rh->w[0]) & 0xffu;
+		u64 own_bm = 0;
+		u32 k;
+
+		/* OWN bit of every HD relative to read_idx (bit k = OWN of
+		 * hds[(read_idx+k)%count]). Reveals whether the FW completes
+		 * out-of-order (owned HDs behind an un-owned head) or blocks
+		 * in-order (head un-owned, all after it un-owned).
+		 */
+		for (k = 0; k < ring->count; k++) {
+			u32 j = ring->read_idx + k;
+
+			if (j >= ring->count)
+				j -= ring->count;
+			if (le32_to_cpu(ring->hds[j].w[3]) & WAV500_HD_OWN_BIT)
+				own_bm |= BIT_ULL(k);
+		}
 
 		spin_unlock_irqrestore(&priv->dp_lock, flags);
-		pr_info_ratelimited("wav500 tx ring full: %d/%u w=%u r=%u hds=%u sent=%u head_own=%u head_sid=0x%x\n",
+		pr_info_ratelimited("wav500 tx ring full: %d/%u w=%u r=%u hds=%u sent=%u head_own=%u head_sid=0x%x own_bm=%#llx\n",
 				    bitmap_weight(ring->in_use, ring->count),
 				    ring->count, ring->write_idx, ring->read_idx,
-				    hds, priv->tx_data_count, rh_own, rh_sid);
+				    hds, priv->tx_data_count, rh_own, rh_sid,
+				    own_bm);
 		return -EBUSY;
 	}
 	set_bit(slot, ring->in_use);
