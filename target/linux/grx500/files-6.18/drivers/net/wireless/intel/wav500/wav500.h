@@ -171,6 +171,7 @@ struct wav500_priv {
 	struct wav500_sta_entry stas[WAV500_MAX_STAS];
 	struct timer_list sta_link_timer;
 	bool sta_link_timer_on;
+	bool poll_work_on;
 	/* Gated diagnostics state (only touched when sta_link_debug=1). */
 	struct wav500_mgmt_evt mgmt_log[WAV500_MGMT_LOG_N];
 	u32 mgmt_log_head;

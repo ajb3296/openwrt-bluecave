@@ -440,6 +440,7 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	priv->sta_link_timer_on = true;
 	spin_lock_init(&priv->mgmt_log_lock);
 	INIT_WORK(&priv->poll_work, wav500_poll_client_work);
+	priv->poll_work_on = true;
 	return 0;
 
 err_free:
@@ -453,7 +454,10 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 		timer_delete_sync(&priv->sta_link_timer);
 		priv->sta_link_timer_on = false;
 	}
-	cancel_work_sync(&priv->poll_work);
+	if (priv->poll_work_on) {
+		cancel_work_sync(&priv->poll_work);
+		priv->poll_work_on = false;
+	}
 	priv->dp_irq_enabled = false;
 	priv->dp_inited = false;
 	wav500_ring_free_pool(priv, &priv->tx_ring);
