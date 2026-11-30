@@ -453,9 +453,14 @@ static void wav500_drain_bss_tx(struct wav500_priv *priv)
 static void wav500_drain_data_rx(struct wav500_priv *priv)
 {
 	struct wav500_dp_ring *ring = &priv->rx_ring;
-	u32 pending = wav500_ring_get_hds(priv, ring);
 	u32 consumed = 0;
-	u32 budget = min_t(u32, pending, ring->count);
+	/* Same full-ring hazard as the data TX ring: get_hds is a pointer
+	 * difference that reads 0 when the RX ring is completely filled, so
+	 * gating the budget on it would wedge inbound delivery under load.
+	 * The OWN bit (guard below) is the authoritative per-HD completion
+	 * flag, so scan the whole ring and stop at the first un-owned HD.
+	 */
+	u32 budget = ring->count;
 
 	while (consumed < budget) {
 		struct wav500_hd *hd = &ring->hds[ring->read_idx];
@@ -500,9 +505,20 @@ static void wav500_drain_data_rx(struct wav500_priv *priv)
 static void wav500_drain_data_tx(struct wav500_priv *priv)
 {
 	struct wav500_dp_ring *ring = &priv->tx_ring;
-	u32 pending = wav500_ring_get_hds(priv, ring);
 	u32 consumed = 0;
-	u32 budget = min_t(u32, pending, ring->count);
+	/* The FW marks each completed TX HD by setting OWN_BIT (proven:
+	 * tx_done_count only ever advances while OWN is observed set, and
+	 * push_hd clears OWN on every submit, so a set OWN is never stale).
+	 * The get_hds completion counter is a FW/driver pointer difference
+	 * that reads 0 exactly when the ring is full (write_idx == read_idx);
+	 * gating the reclaim budget on it wedges the ring at full, leaving
+	 * every completed HD unreclaimed and stalling all TX until the client
+	 * times out. Drive the loop off the authoritative OWN bit instead:
+	 * scan up to the whole ring and stop at the first HD the FW has not
+	 * completed, so this never consumes an un-completed HD nor desyncs
+	 * read_idx. get_hds is still used to ack completions via clear_int.
+	 */
+	u32 budget = ring->count;
 
 	while (consumed < budget) {
 		struct wav500_hd *hd = &ring->hds[ring->read_idx];
