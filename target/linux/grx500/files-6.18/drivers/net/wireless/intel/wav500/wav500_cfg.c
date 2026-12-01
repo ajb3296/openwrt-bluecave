@@ -219,12 +219,51 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 	return NETDEV_TX_OK;
 }
 
+/* Software flow-table (nft_flow_offload) forward path for the AP netdev.
+ *
+ * phy1-ap0 is a br-lan bridge port, so when the kernel flow table builds the
+ * egress path for a LAN->Wi-Fi flow, br_fill_forward_path() records the bridge
+ * hop, drops ctx->dev to this netdev and calls us with ctx->daddr set to the
+ * client MAC. We confirm the destination is an associated station; if it is,
+ * the Wi-Fi leg is this netdev itself, so we emit a DEV_PATH_IEEE80211 hop for
+ * it and set ctx->dev to NULL to end the walk (dev_fill_forward_path() loops
+ * while ctx->dev advances, and WARNs if a handler leaves it unchanged). The
+ * flow table then caches the bridge hop and forwards straight to our TX queue
+ * (ndo_start_xmit / PCI rings). An unassociated or unknown destination returns
+ * -ENOENT so the flow is left to the normal path rather than being forwarded to
+ * a station that is not present.
+ *
+ * We deliberately do NOT implement ndo_setup_tc(TC_SETUP_FT): a Wi-Fi flow
+ * cannot be injected into the PCI radio by the PAE fabric without DCDP, and a
+ * stub block callback returning success would make the flow table mark the flow
+ * as hardware-offloaded and poll stats for a session that never runs. Software
+ * flow offload works with only this ndo in place.
+ */
+static int wav500_ndo_fill_forward_path(struct net_device_path_ctx *ctx,
+					struct net_device_path *path)
+{
+	struct wav500_vif *vif = netdev_priv(ctx->dev);
+	u16 sid;
+
+	if (!vif->ap_started)
+		return -ENOENT;
+
+	if (wav500_sta_find_sid(vif->priv, ctx->daddr, &sid) != 0)
+		return -ENOENT;
+
+	path->type = DEV_PATH_IEEE80211;
+	path->dev = ctx->dev;
+	ctx->dev = NULL;
+	return 0;
+}
+
 static const struct net_device_ops wav500_netdev_ops = {
 	.ndo_open = wav500_ndo_open,
 	.ndo_stop = wav500_ndo_stop,
 	.ndo_start_xmit = wav500_ndo_start_xmit,
 	.ndo_set_mac_address = eth_mac_addr,
 	.ndo_validate_addr = eth_validate_addr,
+	.ndo_fill_forward_path = wav500_ndo_fill_forward_path,
 };
 
 static u8 wav500_nl_width_to_umi(enum nl80211_chan_width w)
