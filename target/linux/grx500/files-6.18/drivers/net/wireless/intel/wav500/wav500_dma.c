@@ -1103,8 +1103,7 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	wav500_drain_data_tx(priv, budget);
 	rx_work = wav500_drain_data_rx(priv, budget);
 
-	if (rx_work < budget) {
-		napi_complete_done(napi, rx_work);
+	if (rx_work < budget && napi_complete_done(napi, rx_work)) {
 		if (priv->dp_irq_enabled)
 			wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
 	}

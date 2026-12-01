@@ -159,6 +159,8 @@ static int wav500_ndo_open(struct net_device *ndev)
 	struct wav500_vif *vif = netdev_priv(ndev);
 
 	napi_enable(&vif->priv->napi);
+	if (vif->priv->dp_irq_enabled)
+		napi_schedule(&vif->priv->napi);
 	netif_start_queue(ndev);
 	return 0;
 }
@@ -833,16 +835,20 @@ static void wav500_cac_work(struct work_struct *work)
 						cac_work);
 	struct net_device *ndev;
 	struct cfg80211_chan_def chandef;
+	unsigned long flags;
 	unsigned int link_id;
 
-	if (!priv->cac_active)
+	spin_lock_irqsave(&priv->ind_lock, flags);
+	if (!priv->cac_active) {
+		spin_unlock_irqrestore(&priv->ind_lock, flags);
 		return;
-
+	}
 	priv->cac_active = false;
 	ndev = priv->cac_ndev;
 	chandef = priv->cac_chandef;
 	link_id = priv->cac_link_id;
 	priv->cac_ndev = NULL;
+	spin_unlock_irqrestore(&priv->ind_lock, flags);
 
 	if (!ndev || !chandef.chan)
 		return;
@@ -859,16 +865,19 @@ static void wav500_cac_abort(struct wav500_priv *priv, bool notify)
 {
 	struct net_device *ndev;
 	struct cfg80211_chan_def chandef;
+	unsigned long flags;
 	unsigned int link_id;
 	bool was_active;
 
 	cancel_delayed_work_sync(&priv->cac_work);
+	spin_lock_irqsave(&priv->ind_lock, flags);
 	was_active = priv->cac_active;
 	priv->cac_active = false;
 	ndev = priv->cac_ndev;
 	chandef = priv->cac_chandef;
 	link_id = priv->cac_link_id;
 	priv->cac_ndev = NULL;
+	spin_unlock_irqrestore(&priv->ind_lock, flags);
 
 	if (was_active && notify && ndev && chandef.chan) {
 		dev_info(&priv->pdev->dev,
@@ -959,10 +968,16 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	if (ret)
 		return ret;
 
-	priv->cac_chandef = *chandef;
-	priv->cac_ndev = dev;
-	priv->cac_link_id = link_id;
-	priv->cac_active = true;
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&priv->ind_lock, flags);
+		priv->cac_chandef = *chandef;
+		priv->cac_ndev = dev;
+		priv->cac_link_id = link_id;
+		priv->cac_active = true;
+		spin_unlock_irqrestore(&priv->ind_lock, flags);
+	}
 
 	dev_info(&priv->pdev->dev,
 		 "DFS CAC started: freq=%uMHz width=%d cf1=%uMHz time=%ums\n",
