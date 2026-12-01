@@ -31,7 +31,7 @@
 		led-boot = &led_blue;
 		led-failsafe = &led_red;
 		led-running = &led_blue;
-		led-upgrade = &led_green;
+		led-upgrade = &led_red;
 	};
 
 	chosen {
@@ -157,6 +157,42 @@
 			label = "wps";
 			linux,code = <KEY_WPS_BUTTON>;
 			gpios = <&gpio0 30 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_red: led-red {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led_blue: led-blue {
+			color = <LED_COLOR_ID_BLUE>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+		};
+
+		led_central_low: led-central-low {
+			label = "blue:central-low";
+			gpios = <&gpio1 10 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led_central_mid: led-central-mid {
+			label = "blue:central-mid";
+			gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+		};
+
+		led_central_high: led-central-high {
+			label = "blue:central-high";
+			gpios = <&gpio0 1 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
 		};
 	};
 
@@ -600,49 +636,14 @@
 			lantiq,bank = <1>;
 		};
 
+		/* ASUS Blue Cave drives its front LED via direct SoC GPIOs, not SSO */
 		sso: sso@d00000 {
 			compatible = "lantiq,gpio-sso-xrx500";
 			reg = <0xd00000 0x1000>;
 			lantiq,groups = <0x3>;
 			#address-cells = <1>;
 			#size-cells = <0>;
-
-			led_wifi5g: led@6 {
-				color = <LED_COLOR_ID_WHITE>;
-				function = LED_FUNCTION_WLAN_5GHZ;
-				reg = <0x6>;
-			};
-
-			led_wifi2g: led@a {
-				color = <LED_COLOR_ID_WHITE>;
-				function = LED_FUNCTION_WLAN_2GHZ;
-				reg = <0xa>;
-			};
-
-			led_wan: led@b {
-				color = <LED_COLOR_ID_WHITE>;
-				function = LED_FUNCTION_WAN;
-				reg = <0xb>;
-			};
-
-			led_red: led@d {
-				color = <LED_COLOR_ID_RED>;
-				function = LED_FUNCTION_STATUS;
-				reg = <0xd>;
-			};
-
-			led_blue: led@e {
-				color = <LED_COLOR_ID_BLUE>;
-				function = LED_FUNCTION_STATUS;
-				reg = <0xe>;
-				default-state = "on";
-			};
-
-			led_green: led@f {
-				color = <LED_COLOR_ID_GREEN>;
-				function = LED_FUNCTION_STATUS;
-				reg = <0xf>;
-			};
+			status = "disabled";
 		};
 
 		nand@1c00000 {
