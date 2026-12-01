@@ -223,9 +223,12 @@ static void wav500_sta_link_debug_dump(struct wav500_priv *priv, const u8 *mac,
 
 	pr_info("wav500 DBG sta %pM sid=%u vap=%u ago_tx=%lu ago_rx=%lu ago_notify=%lu\n",
 		mac, sid, vap_id,
-		(unsigned long)(jiffies_to_msecs(now >= last_tx ? now - last_tx : 0) / 1000),
-		(unsigned long)(jiffies_to_msecs(now >= last_rx ? now - last_rx : 0) / 1000),
-		(unsigned long)(jiffies_to_msecs(last_notify && now >= last_notify ?
+		(unsigned long)(jiffies_to_msecs(time_after_eq(now, last_tx) ?
+						 now - last_tx : 0) / 1000),
+		(unsigned long)(jiffies_to_msecs(time_after_eq(now, last_rx) ?
+						 now - last_rx : 0) / 1000),
+		(unsigned long)(jiffies_to_msecs(last_notify &&
+						 time_after_eq(now, last_notify) ?
 						 now - last_notify : 0) / 1000));
 	pr_info("wav500 DBG netdev tx_pkts=%lu rx_pkts=%lu tx_drop=%lu rx_drop=%lu | ring tx_data=%u tx_done=%u in_use=%u rx_mgmt=%u rx_data=%u\n",
 		ndev ? (unsigned long)ndev->stats.tx_packets : 0,
@@ -256,7 +259,10 @@ static void wav500_sta_link_debug_dump(struct wav500_priv *priv, const u8 *mac,
 	}
 }
 
-/* Lockless datapath stamp & traffic counter updates: no sta_lock on hot path. */
+/* Lockless datapath stamp & traffic counter updates: no sta_lock on hot path.
+ * TX is serialized by the netdev TX queue lock; RX is serialized by NAPI poll;
+ * each direction uses its own u64_stats_sync to avoid 32-bit MIPS u64 tearing.
+ */
 static void wav500_sta_touch_tx(struct wav500_priv *priv, u16 sid, u32 len)
 {
 	int i;
@@ -264,9 +270,13 @@ static void wav500_sta_touch_tx(struct wav500_priv *priv, u16 sid, u32 len)
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		if (smp_load_acquire(&priv->stas[i].used) &&
 		    priv->stas[i].sid == sid) {
-			WRITE_ONCE(priv->stas[i].last_tx, jiffies);
-			priv->stas[i].tx_packets++;
-			priv->stas[i].tx_bytes += len;
+			struct wav500_sta_entry *s = &priv->stas[i];
+
+			WRITE_ONCE(s->last_tx, jiffies);
+			u64_stats_update_begin(&s->tx_syncp);
+			s->tx_packets++;
+			u64_stats_add(&s->tx_bytes, len);
+			u64_stats_update_end(&s->tx_syncp);
 			return;
 		}
 	}
@@ -279,9 +289,13 @@ static void wav500_sta_touch_rx(struct wav500_priv *priv, const u8 *mac, u32 len
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		if (smp_load_acquire(&priv->stas[i].used) &&
 		    ether_addr_equal(priv->stas[i].mac, mac)) {
-			WRITE_ONCE(priv->stas[i].last_rx, jiffies);
-			priv->stas[i].rx_packets++;
-			priv->stas[i].rx_bytes += len;
+			struct wav500_sta_entry *s = &priv->stas[i];
+
+			WRITE_ONCE(s->last_rx, jiffies);
+			u64_stats_update_begin(&s->rx_syncp);
+			s->rx_packets++;
+			u64_stats_add(&s->rx_bytes, len);
+			u64_stats_update_end(&s->rx_syncp);
 			return;
 		}
 	}
@@ -577,8 +591,8 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid, u8 vap
 			priv->stas[i].last_rx = jiffies;
 			priv->stas[i].last_tx = jiffies;
 			priv->stas[i].last_notify = 0;
-			priv->stas[i].rx_bytes = 0;
-			priv->stas[i].tx_bytes = 0;
+			u64_stats_set(&priv->stas[i].rx_bytes, 0);
+			u64_stats_set(&priv->stas[i].tx_bytes, 0);
 			priv->stas[i].rx_packets = 0;
 			priv->stas[i].tx_packets = 0;
 			priv->stas[i].last_rssi = 0;
@@ -599,8 +613,10 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid, u8 vap
 	priv->stas[free_idx].last_rx = jiffies;
 	priv->stas[free_idx].last_tx = jiffies;
 	priv->stas[free_idx].last_notify = 0;
-	priv->stas[free_idx].rx_bytes = 0;
-	priv->stas[free_idx].tx_bytes = 0;
+	u64_stats_init(&priv->stas[free_idx].rx_syncp);
+	u64_stats_init(&priv->stas[free_idx].tx_syncp);
+	u64_stats_set(&priv->stas[free_idx].rx_bytes, 0);
+	u64_stats_set(&priv->stas[free_idx].tx_bytes, 0);
 	priv->stas[free_idx].rx_packets = 0;
 	priv->stas[free_idx].tx_packets = 0;
 	priv->stas[free_idx].last_rssi = 0;
@@ -648,6 +664,7 @@ static void wav500_sta_populate_sinfo(const struct wav500_sta_entry *s,
 	unsigned long now = jiffies;
 	unsigned long last_rx = READ_ONCE(s->last_rx);
 	s8 rssi = READ_ONCE(s->last_rssi);
+	unsigned int start;
 
 	sinfo->filled = BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME) |
 			BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
@@ -655,13 +672,20 @@ static void wav500_sta_populate_sinfo(const struct wav500_sta_entry *s,
 			BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
 			BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
 			BIT_ULL(NL80211_STA_INFO_TX_BYTES64);
-	sinfo->inactive_time = jiffies_to_msecs(now >= last_rx ? now - last_rx : 0);
-	sinfo->connected_time = (u32)((now >= s->connected_jiffies ?
+	sinfo->inactive_time = jiffies_to_msecs(time_after_eq(now, last_rx) ?
+						now - last_rx : 0);
+	sinfo->connected_time = (u32)((time_after_eq(now, s->connected_jiffies) ?
 				       now - s->connected_jiffies : 0) / HZ);
-	sinfo->rx_packets = READ_ONCE(s->rx_packets);
-	sinfo->tx_packets = READ_ONCE(s->tx_packets);
-	sinfo->rx_bytes = READ_ONCE(s->rx_bytes);
-	sinfo->tx_bytes = READ_ONCE(s->tx_bytes);
+	do {
+		start = u64_stats_fetch_begin(&s->rx_syncp);
+		sinfo->rx_packets = READ_ONCE(s->rx_packets);
+		sinfo->rx_bytes = u64_stats_read(&s->rx_bytes);
+	} while (u64_stats_fetch_retry(&s->rx_syncp, start));
+	do {
+		start = u64_stats_fetch_begin(&s->tx_syncp);
+		sinfo->tx_packets = READ_ONCE(s->tx_packets);
+		sinfo->tx_bytes = u64_stats_read(&s->tx_bytes);
+	} while (u64_stats_fetch_retry(&s->tx_syncp, start));
 	if (rssi) {
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
 		sinfo->signal = rssi;
@@ -959,8 +983,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			wav500_deliver_eth_frame(priv, buf, len, true);
 			if (ring->buf_pool_streaming)
 				dma_sync_single_for_device(&priv->pdev->dev,
-							   b_dma,
-							   ring->buf_stride,
+							   b_dma + off, len,
 							   DMA_FROM_DEVICE);
 		}
 

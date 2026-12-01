@@ -9,6 +9,7 @@
 #include <linux/etherdevice.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
+#include <linux/u64_stats_sync.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/pci.h>
@@ -76,8 +77,10 @@ struct wav500_sta_entry {
 	unsigned long last_rx;
 	unsigned long last_tx;
 	unsigned long last_notify;
-	u64 rx_bytes;
-	u64 tx_bytes;
+	struct u64_stats_sync rx_syncp;
+	struct u64_stats_sync tx_syncp;
+	u64_stats_t rx_bytes;
+	u64_stats_t tx_bytes;
 	u32 rx_packets;
 	u32 tx_packets;
 };
