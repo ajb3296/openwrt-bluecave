@@ -166,6 +166,12 @@ struct wav500_priv {
 	u32 op_freq;
 	u8 op_width;
 	u32 op_cf1;
+	/* Radio is powered/activated by start_ap and cleared by stop_ap.
+	 * A scan sweep only makes sense while the radio is on: the firmware
+	 * does not complete UMI SET_CHAN when the radio is off, so scanning
+	 * before bring-up or after stop_ap must not sweep.
+	 */
+	bool radio_on;
 	/* cfg80211 scan: FW SET_CHAN sweep, results routed via inform_bss. */
 	struct cfg80211_scan_request *scan_req;
 	struct delayed_work scan_work;

@@ -327,6 +327,8 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		msleep(200);
 	}
 
+	priv->radio_on = true;
+
 	ret = wav500_umi_set_chan(priv, freq, width, center_freq);
 	if (ret)
 		return ret;
@@ -392,6 +394,7 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	netif_carrier_off(dev);
 	if (priv->fw_ready)
 		wav500_umi_set_radio_mode(priv, false);
+	priv->radio_on = false;
 	return 0;
 }
 
@@ -592,12 +595,15 @@ static void wav500_scan_finish(struct wav500_priv *priv, bool aborted)
 	priv->scan_aborted = false;
 	priv->scan_req = NULL;
 
+	dev_info(&priv->pdev->dev,
+		 "scan: done aborted=%d informs=%u last=%uMHz op_freq=%u\n",
+		 info.aborted, priv->scan_inform_count, priv->cur_freq,
+		 priv->op_freq);
+
 	if (priv->op_freq)
 		wav500_umi_set_chan(priv, priv->op_freq, priv->op_width,
 				    priv->op_cf1);
 
-	dev_info(&priv->pdev->dev, "scan: done aborted=%d informs=%u\n",
-		 info.aborted, priv->scan_inform_count);
 	cfg80211_scan_done(req, &info);
 }
 
@@ -625,8 +631,9 @@ static void wav500_scan_work(struct work_struct *work)
 	}
 
 	ch = req->channels[priv->scan_chan_idx];
-	dev_info(&priv->pdev->dev, "scan: adv idx=%u freq=%uMHz\n",
-		 priv->scan_chan_idx, ch->center_freq);
+	dev_info(&priv->pdev->dev,
+		 "scan: adv idx=%u freq=%uMHz flags=0x%x\n",
+		 priv->scan_chan_idx, ch->center_freq, ch->flags);
 	ret = wav500_umi_set_chan(priv, ch->center_freq, 0, ch->center_freq);
 	if (ret) {
 		wav500_scan_finish(priv, true);
@@ -654,6 +661,22 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 		return -EBUSY;
 	if (!request || !request->n_channels)
 		return -EINVAL;
+
+	/* The radio is not powered/activated right now: the scan was requested
+	 * before the AP was brought up, or after stop_ap took the radio down
+	 * (hostapd's startup/reload scan with noscan=0). The firmware only
+	 * services UMI SET_CHAN while the radio is on, so a channel sweep here
+	 * would stall until the SET_CHAN times out and tear the interface down.
+	 * Report an empty scan immediately so hostapd proceeds to AP bring-up.
+	 */
+	if (!priv->radio_on) {
+		struct cfg80211_scan_info info = { .aborted = false };
+
+		dev_info(&priv->pdev->dev,
+			 "scan: no operating channel yet, completing empty scan\n");
+		cfg80211_scan_done(request, &info);
+		return 0;
+	}
 
 	priv->scan_req = request;
 	priv->scan_chan_idx = 0;

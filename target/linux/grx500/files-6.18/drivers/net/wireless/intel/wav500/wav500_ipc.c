@@ -345,6 +345,9 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	if (priv->man_pending) {
 		priv->man_pending = false;
 		ret = -ETIMEDOUT;
+		dev_info(&priv->pdev->dev,
+			 "UMI TIMEOUT id=0x%04x vap=%u after %ums\n",
+			 msg_id, vap_idx, timeout_ms);
 	} else if (rsp && rsp_len) {
 		memcpy(rsp, priv->man_cfm_buf, rsp_len);
 	}
