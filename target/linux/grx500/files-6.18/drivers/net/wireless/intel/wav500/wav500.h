@@ -62,6 +62,16 @@ struct wav500_dp_ring {
 	u16 tx_lens[WAV500_DP_RING_SIZE];
 };
 
+#define WAV500_MAX_SURVEY_CHANS	32
+
+struct wav500_chan_survey {
+	u32 freq;
+	u64 time_ms;
+	u64 busy_ms;
+	s8 noise_dbm;
+	bool valid;
+};
+
 struct wav500_sta_entry {
 	bool used;
 	u8 mac[ETH_ALEN];
@@ -178,7 +188,19 @@ struct wav500_priv {
 	u32 op_freq;
 	u8 op_width;
 	u32 op_cf1;
+	u16 beacon_interval;
 	int cur_txpower_dbm;
+	/* Channel Switch Announcement (CSA) state (ops->channel_switch). */
+	struct wiphy_delayed_work csa_work;
+	struct cfg80211_chan_def csa_chandef;
+	struct net_device *csa_ndev;
+	unsigned int csa_link_id;
+	u8 csa_vap_id;
+	u8 *csa_after_head;
+	size_t csa_after_head_len;
+	u8 *csa_after_tail;
+	size_t csa_after_tail_len;
+	bool csa_active;
 	/* Radio is powered/activated by start_ap and cleared by stop_ap.
 	 * A scan sweep only makes sense while the radio is on: the firmware
 	 * does not complete UMI SET_CHAN when the radio is off, so scanning
@@ -199,6 +221,7 @@ struct wav500_priv {
 	bool scan_aborted;
 	u32 scan_chan_idx;
 	u32 scan_inform_count;
+	struct wav500_chan_survey survey[WAV500_MAX_SURVEY_CHANS];
 	struct wav500_dp_ring tx_ring;
 	struct wav500_dp_ring rx_ring;
 	struct wav500_dp_ring bss_tx_ring;
@@ -328,5 +351,6 @@ extern const struct cfg80211_ops wav500_cfg80211_ops;
 int wav500_cfg_init_wiphy(struct wav500_priv *priv);
 int wav500_cfg_register_primary_vif(struct wav500_priv *priv);
 void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv);
+void wav500_survey_record_rx(struct wav500_priv *priv, u32 freq, int rssi_dbm);
 
 #endif /* _WAV500_H_ */

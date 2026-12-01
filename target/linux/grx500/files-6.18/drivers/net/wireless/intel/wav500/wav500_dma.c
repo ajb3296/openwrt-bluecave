@@ -864,7 +864,12 @@ static void wav500_drain_bss_rx(struct wav500_priv *priv)
 							((int)rssi - 65) * 100, GFP_ATOMIC);
 					}
 					if (bss) {
+						struct ieee80211_channel *sch =
+							priv->scan_req->channels[priv->scan_chan_idx];
+
 						priv->scan_inform_count++;
+						wav500_survey_record_rx(priv, sch->center_freq,
+									(int)rssi - 65);
 						cfg80211_put_bss(priv->wiphy, bss);
 					}
 				} else {
