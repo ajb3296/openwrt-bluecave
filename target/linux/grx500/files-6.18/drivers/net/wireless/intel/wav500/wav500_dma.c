@@ -642,12 +642,37 @@ static void wav500_drain_bss_rx(struct wav500_priv *priv)
 					priv->mgmt_log_head++;
 					spin_unlock_irqrestore(&priv->mgmt_log_lock, lf);
 				}
-				cfg80211_rx_mgmt(&vif->wdev,
-						 priv->cur_freq ? priv->cur_freq :
-						 (priv->is_5ghz ? 5180 : 2437),
-						 ((int)rssi - 65) * 100,
-						 buf + WAV500_BSS_RX_HDR_LEN,
-						 len - WAV500_BSS_RX_HDR_LEN, 0);
+				if (priv->scanning && priv->scan_req &&
+				    priv->scan_chan_idx < priv->scan_req->n_channels) {
+					const struct ieee80211_mgmt *mgmt =
+						(const struct ieee80211_mgmt *)
+						(buf + WAV500_BSS_RX_HDR_LEN);
+					u16 fc = le16_to_cpu(mgmt->frame_control);
+					u16 stype = fc & IEEE80211_FCTL_STYPE;
+					struct cfg80211_bss *bss = NULL;
+
+					if (stype == IEEE80211_STYPE_BEACON ||
+					    stype == IEEE80211_STYPE_PROBE_RESP) {
+						struct ieee80211_channel *ch =
+							priv->scan_req->channels[priv->scan_chan_idx];
+
+						bss = cfg80211_inform_bss_frame(priv->wiphy, ch,
+							(struct ieee80211_mgmt *)mgmt,
+							len - WAV500_BSS_RX_HDR_LEN,
+							((int)rssi - 65) * 100, GFP_ATOMIC);
+					}
+					if (bss) {
+						priv->scan_inform_count++;
+						cfg80211_put_bss(priv->wiphy, bss);
+					}
+				} else {
+					cfg80211_rx_mgmt(&vif->wdev,
+							 priv->cur_freq ? priv->cur_freq :
+							 (priv->is_5ghz ? 5180 : 2437),
+							 ((int)rssi - 65) * 100,
+							 buf + WAV500_BSS_RX_HDR_LEN,
+							 len - WAV500_BSS_RX_HDR_LEN, 0);
+				}
 			}
 		}
 

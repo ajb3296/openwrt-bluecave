@@ -133,8 +133,12 @@
 #define WAV500_UMI_MAN_PSDB_TABLE_REQ	0x0458
 #define WAV500_UMI_MAN_SET_RSSI_CAL_REQ	0x045b
 #define WAV500_UMI_MAN_RADIO_MODE_REQ	0x045c
+#define WAV500_UMI_ENABLE_RADAR_IND_REQ	0x045d
 #define WAV500_UMI_MAN_SET_TX_PWR_LIM	0x045f
 #define WAV500_UMI_MAN_GET_STATS_DATA	0x0460
+
+/* FW -> host indication: radar detected (payload: channel, radar_type) */
+#define WAV500_UMI_IND_RADAR_DETECTED	0x332b
 
 /* SHRAM scratch offset for ProgModel chunked download */
 #define WAV500_PM_SHRAM_OFF		0x00000014

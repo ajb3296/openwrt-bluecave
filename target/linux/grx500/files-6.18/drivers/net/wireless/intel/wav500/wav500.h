@@ -162,6 +162,17 @@ struct wav500_priv {
 	bool dp_inited;
 	bool dp_irq_enabled;
 	u32 cur_freq;
+	/* Operating channel kept so a scan sweep can restore the AP width. */
+	u32 op_freq;
+	u8 op_width;
+	u32 op_cf1;
+	/* cfg80211 scan: FW SET_CHAN sweep, results routed via inform_bss. */
+	struct cfg80211_scan_request *scan_req;
+	struct delayed_work scan_work;
+	bool scanning;
+	bool scan_aborted;
+	u32 scan_chan_idx;
+	u32 scan_inform_count;
 	struct wav500_dp_ring tx_ring;
 	struct wav500_dp_ring rx_ring;
 	struct wav500_dp_ring bss_tx_ring;
@@ -231,6 +242,7 @@ int wav500_umi_hdk_config(struct wav500_priv *priv, u8 ch_mode,
 			  u32 offline_mask, u32 online_mask);
 int wav500_umi_set_radio_mode(struct wav500_priv *priv, bool enable);
 int wav500_umi_vap_db_op(struct wav500_priv *priv, u8 vap_id, bool add);
+int wav500_umi_enable_radar(struct wav500_priv *priv, bool enable);
 int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 			u32 center_freq);
 int wav500_umi_activate_ap(struct wav500_priv *priv, u8 vap_id,

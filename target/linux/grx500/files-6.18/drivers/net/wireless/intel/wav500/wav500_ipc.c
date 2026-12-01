@@ -255,6 +255,26 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					priv->man_pending = false;
 					complete(&priv->man_cfm);
 				}
+			} else if (ind_id == WAV500_UMI_IND_RADAR_DETECTED) {
+				u8 chan = p0 & 0xff;
+				u8 rtype = (p0 >> 8) & 0xff;
+				struct cfg80211_chan_def chandef = { };
+				struct ieee80211_channel *ch =
+					ieee80211_get_channel(priv->wiphy,
+								priv->op_freq);
+
+				dev_info(dev, "RADAR detected ch=%u type=%u\n",
+					 chan, rtype);
+				if (ch) {
+					chandef.chan = ch;
+					chandef.width =
+						priv->op_width == 2 ? NL80211_CHAN_WIDTH_80 :
+						priv->op_width == 1 ? NL80211_CHAN_WIDTH_40 :
+								      NL80211_CHAN_WIDTH_20;
+					chandef.center_freq1 = priv->op_cf1;
+					cfg80211_radar_event(priv->wiphy,
+							       &chandef, GFP_ATOMIC);
+				}
 			} else if (ind_id != 0x332a) {
 				dev_dbg(dev, "MAN_IND rx: idx=%u msg_id=0x%04x p0=0x%08x p1=0x%08x\n",
 					idx, ind_id, p0, p1);
@@ -978,6 +998,25 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 	priv->cur_freq = freq;
 	dev_info(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u) cfm: status=%02x %02x\n",
 		 freq, pri_ch, low_ch, width, rsp[1], rsp[10]);
+	return 0;
+}
+
+int wav500_umi_enable_radar(struct wav500_priv *priv, bool enable)
+{
+	struct device *dev = &priv->pdev->dev;
+	u8 req[4] = { };
+	u8 rsp[8] = { };
+	int ret;
+
+	req[0] = enable ? 1 : 0;
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_ENABLE_RADAR_IND_REQ, 0,
+				      req, sizeof(req), rsp, sizeof(rsp), 5000);
+	if (ret) {
+		dev_err(dev, "UMI ENABLE_RADAR(%d) failed: %d\n", enable, ret);
+		return ret;
+	}
+	dev_info(dev, "UMI ENABLE_RADAR(%d) cfm: status=%02x %02x\n",
+		 enable, rsp[1], rsp[10]);
 	return 0;
 }
 

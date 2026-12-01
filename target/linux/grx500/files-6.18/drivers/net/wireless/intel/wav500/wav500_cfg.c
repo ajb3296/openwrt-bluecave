@@ -13,6 +13,13 @@
 
 #include "wav500.h"
 
+/* Per-channel dwell for the FW SET_CHAN scan sweep.  Covers the active
+ * probe-response wait; 5 GHz (25 chans) finishes in ~3 s.
+ */
+#define WAV500_SCAN_DWELL_MS	120
+
+static void wav500_scan_finish(struct wav500_priv *priv, bool aborted);
+
 #define CHAN2G(_ch, _freq) { \
 	.band = NL80211_BAND_2GHZ, \
 	.center_freq = (_freq), \
@@ -27,6 +34,18 @@
 	.max_power = 23, \
 }
 
+/* DFS (radar) channels require CAC before use; hostapd/cfg80211 enforce
+ * this once the channel carries IEEE80211_CHAN_RADAR and the wiphy declares
+ * radar_detect_widths in its interface combinations.
+ */
+#define CHAN5G_DFS(_ch, _freq) { \
+	.band = NL80211_BAND_5GHZ, \
+	.center_freq = (_freq), \
+	.hw_value = (_ch), \
+	.max_power = 23, \
+	.flags = IEEE80211_CHAN_RADAR, \
+}
+
 static struct ieee80211_channel wav500_2ghz_channels[] = {
 	CHAN2G(1, 2412),  CHAN2G(2, 2417),  CHAN2G(3, 2422),  CHAN2G(4, 2427),
 	CHAN2G(5, 2432),  CHAN2G(6, 2437),  CHAN2G(7, 2442),  CHAN2G(8, 2447),
@@ -35,11 +54,11 @@ static struct ieee80211_channel wav500_2ghz_channels[] = {
 };
 
 static struct ieee80211_channel wav500_5ghz_channels[] = {
-	CHAN5G(36, 5180),  CHAN5G(40, 5200),  CHAN5G(44, 5220),  CHAN5G(48, 5240),
-	CHAN5G(52, 5260),  CHAN5G(56, 5280),  CHAN5G(60, 5300),  CHAN5G(64, 5320),
-	CHAN5G(100, 5500), CHAN5G(104, 5520), CHAN5G(108, 5540), CHAN5G(112, 5560),
-	CHAN5G(116, 5580), CHAN5G(120, 5600), CHAN5G(124, 5620), CHAN5G(128, 5640),
-	CHAN5G(132, 5660), CHAN5G(136, 5680), CHAN5G(140, 5700), CHAN5G(144, 5720),
+	CHAN5G(36, 5180),  CHAN5G(40, 5200),  CHAN5G(44, 5220), CHAN5G(48, 5240),
+	CHAN5G_DFS(52, 5260),  CHAN5G_DFS(56, 5280),  CHAN5G_DFS(60, 5300),  CHAN5G_DFS(64, 5320),
+	CHAN5G_DFS(100, 5500), CHAN5G_DFS(104, 5520), CHAN5G_DFS(108, 5540), CHAN5G_DFS(112, 5560),
+	CHAN5G_DFS(116, 5580), CHAN5G_DFS(120, 5600), CHAN5G_DFS(124, 5620), CHAN5G_DFS(128, 5640),
+	CHAN5G_DFS(132, 5660), CHAN5G_DFS(136, 5680), CHAN5G_DFS(140, 5700), CHAN5G_DFS(144, 5720),
 	CHAN5G(149, 5745), CHAN5G(153, 5765), CHAN5G(157, 5785), CHAN5G(161, 5805),
 	CHAN5G(165, 5825),
 };
@@ -248,6 +267,15 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	u8 ch;
 	int ret;
 
+	/* Serialize against an in-flight scan (hostapd's HT40/VHT OBSS scan
+	 * at startup): finish it before we touch SET_CHAN / activate, so the
+	 * channel sweep and AP bring-up never race on the man-req ring.
+	 */
+	if (priv->scanning) {
+		cancel_delayed_work_sync(&priv->scan_work);
+		wav500_scan_finish(priv, true);
+	}
+
 	if (!priv->fw_ready) {
 		ret = wav500_boot_fw(priv);
 		if (ret)
@@ -303,6 +331,18 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	if (ret)
 		return ret;
 
+	priv->op_freq = freq;
+	priv->op_width = width;
+	priv->op_cf1 = center_freq;
+
+	{
+		struct ieee80211_channel *ch_obj =
+			ieee80211_get_channel(priv->wiphy, freq);
+
+		if (ch_obj && (ch_obj->flags & IEEE80211_CHAN_RADAR))
+			wav500_umi_enable_radar(priv, true);
+	}
+
 	if (settings->beacon.head && settings->beacon.head_len) {
 		ret = wav500_umi_set_beacon(priv, vif->vap_id,
 					    settings->beacon.head,
@@ -343,6 +383,10 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 {
 	struct wav500_vif *vif = netdev_priv(dev);
 	struct wav500_priv *priv = vif->priv;
+
+	cancel_delayed_work_sync(&priv->scan_work);
+	if (priv->scanning)
+		wav500_scan_finish(priv, true);
 
 	vif->ap_started = false;
 	netif_carrier_off(dev);
@@ -530,6 +574,121 @@ static void wav500_cfg_update_mgmt_frame_reg(struct wiphy *wiphy,
 {
 }
 
+/* FullMAC scan: there is no mac80211 software scan for this driver.  We
+ * sweep the requested channels with UMI SET_CHAN and let the firmware
+ * deliver Beacon/Probe-Response frames on the BSS-RX ring; wav500_dma.c
+ * routes those to cfg80211_inform_bss_frame() while priv->scanning is set,
+ * then we restore the operating channel and report cfg80211_scan_done().
+ */
+static void wav500_scan_finish(struct wav500_priv *priv, bool aborted)
+{
+	struct cfg80211_scan_request *req = priv->scan_req;
+	struct cfg80211_scan_info info = { .aborted = aborted };
+
+	if (!priv->scanning)
+		return;
+
+	priv->scanning = false;
+	priv->scan_aborted = false;
+	priv->scan_req = NULL;
+
+	if (priv->op_freq)
+		wav500_umi_set_chan(priv, priv->op_freq, priv->op_width,
+				    priv->op_cf1);
+
+	dev_info(&priv->pdev->dev, "scan: done aborted=%d informs=%u\n",
+		 info.aborted, priv->scan_inform_count);
+	cfg80211_scan_done(req, &info);
+}
+
+static void wav500_scan_work(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct wav500_priv *priv = container_of(dwork, struct wav500_priv,
+						scan_work);
+	struct cfg80211_scan_request *req = priv->scan_req;
+	const struct ieee80211_channel *ch;
+	int ret;
+
+	if (!priv->scanning || !req)
+		return;
+
+	if (priv->scan_aborted) {
+		wav500_scan_finish(priv, true);
+		return;
+	}
+
+	priv->scan_chan_idx++;
+	if (priv->scan_chan_idx >= req->n_channels) {
+		wav500_scan_finish(priv, false);
+		return;
+	}
+
+	ch = req->channels[priv->scan_chan_idx];
+	dev_info(&priv->pdev->dev, "scan: adv idx=%u freq=%uMHz\n",
+		 priv->scan_chan_idx, ch->center_freq);
+	ret = wav500_umi_set_chan(priv, ch->center_freq, 0, ch->center_freq);
+	if (ret) {
+		wav500_scan_finish(priv, true);
+		return;
+	}
+	priv->cur_freq = ch->center_freq;
+	schedule_delayed_work(&priv->scan_work,
+			      msecs_to_jiffies(WAV500_SCAN_DWELL_MS));
+}
+
+static int wav500_cfg_scan(struct wiphy *wiphy,
+			   struct cfg80211_scan_request *request)
+{
+	struct wav500_priv *priv = wiphy_priv(wiphy);
+	const struct ieee80211_channel *ch;
+	int ret;
+
+	dev_info(&priv->pdev->dev,
+		 "scan op: enter fw_ready=%d scanning=%d n_ch=%u\n",
+		 priv->fw_ready, priv->scanning,
+		 request ? request->n_channels : 0);
+	if (!priv->fw_ready)
+		return -EBUSY;
+	if (priv->scanning)
+		return -EBUSY;
+	if (!request || !request->n_channels)
+		return -EINVAL;
+
+	priv->scan_req = request;
+	priv->scan_chan_idx = 0;
+	priv->scan_aborted = false;
+	priv->scanning = true;
+	priv->scan_inform_count = 0;
+
+	ch = request->channels[0];
+	dev_info(&priv->pdev->dev,
+		 "scan: start n_ch=%u ch0=%uMHz\n",
+		 request->n_channels, ch->center_freq);
+	ret = wav500_umi_set_chan(priv, ch->center_freq, 0, ch->center_freq);
+	if (ret) {
+		priv->scanning = false;
+		priv->scan_req = NULL;
+		return ret;
+	}
+	priv->cur_freq = ch->center_freq;
+	schedule_delayed_work(&priv->scan_work,
+			      msecs_to_jiffies(WAV500_SCAN_DWELL_MS));
+	return 0;
+}
+
+static void wav500_cfg_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev)
+{
+	struct wav500_priv *priv = wiphy_priv(wiphy);
+
+	if (!priv->scanning)
+		return;
+
+	priv->scan_aborted = true;
+	cancel_delayed_work_sync(&priv->scan_work);
+	wav500_scan_finish(priv, true);
+}
+
 static const struct ieee80211_txrx_stypes
 wav500_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 	[NL80211_IFTYPE_AP] = {
@@ -540,6 +699,8 @@ wav500_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 
 const struct cfg80211_ops wav500_cfg80211_ops = {
 	.change_virtual_intf = wav500_cfg_change_virtual_intf,
+	.scan = wav500_cfg_scan,
+	.abort_scan = wav500_cfg_abort_scan,
 	.start_ap = wav500_cfg_start_ap,
 	.change_beacon = wav500_cfg_change_beacon,
 	.stop_ap = wav500_cfg_stop_ap,
@@ -567,11 +728,34 @@ static const struct ieee80211_regdomain wav500_regdom = {
 	},
 };
 
+/* AP-only interface combination. radar_detect_widths tells cfg80211 that
+ * this wiphy can run CAC on DFS channels; without it hostapd refuses to
+ * bring up an AP on a channel carrying IEEE80211_CHAN_RADAR.
+ */
+static const struct ieee80211_iface_limit wav500_if_limits[] = {
+	{ .max = 1, .types = BIT(NL80211_IFTYPE_AP) },
+};
+
+static const struct ieee80211_iface_combination wav500_if_comb[] = {
+	{
+		.limits = wav500_if_limits,
+		.n_limits = ARRAY_SIZE(wav500_if_limits),
+		.max_interfaces = 1,
+		.num_different_channels = 1,
+		.radar_detect_widths = BIT(NL80211_CHAN_WIDTH_20_NOHT) |
+				       BIT(NL80211_CHAN_WIDTH_20) |
+				       BIT(NL80211_CHAN_WIDTH_40) |
+				       BIT(NL80211_CHAN_WIDTH_80),
+	},
+};
+
 int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 {
 	struct wiphy *wiphy = priv->wiphy;
 
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_AP);
+	wiphy->iface_combinations = wav500_if_comb;
+	wiphy->n_iface_combinations = ARRAY_SIZE(wav500_if_comb);
 	wiphy->flags |= WIPHY_FLAG_REPORTS_OBSS;
 	wiphy->regulatory_flags = REGULATORY_CUSTOM_REG;
 	wiphy->available_antennas_tx = 0x0f;
@@ -581,6 +765,7 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 	wiphy->n_cipher_suites = ARRAY_SIZE(wav500_cipher_suites);
 	wiphy->max_scan_ssids = 4;
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
+	INIT_DELAYED_WORK(&priv->scan_work, wav500_scan_work);
 
 	if (priv->is_5ghz)
 		wiphy->bands[NL80211_BAND_5GHZ] = &wav500_band_5ghz;
@@ -633,6 +818,9 @@ int wav500_cfg_register_primary_vif(struct wav500_priv *priv)
 
 void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv)
 {
+	cancel_delayed_work_sync(&priv->scan_work);
+	if (priv->scanning)
+		wav500_scan_finish(priv, true);
 	if (priv->primary_vif && priv->primary_vif->ndev) {
 		struct net_device *ndev = priv->primary_vif->ndev;
 
