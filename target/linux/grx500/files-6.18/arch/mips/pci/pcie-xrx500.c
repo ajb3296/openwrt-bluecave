@@ -292,6 +292,7 @@ struct grx500_pcie_port;
 struct grx500_intx_parent {
 	struct grx500_pcie_port *lpp;
 	unsigned int hwirq;
+	int irq;
 };
 
 struct grx500_pcie_port {
@@ -974,11 +975,34 @@ static void grx500_intx_irq_eoi(struct irq_data *d)
 	ltq_w32_mask(0, PCIE_INTX_BIT(d->hwirq), lpp->app_base + PCIE_IRNCR);
 }
 
+#ifdef CONFIG_SMP
+static int grx500_intx_irq_set_affinity(struct irq_data *d,
+					const struct cpumask *mask, bool force)
+{
+	struct grx500_pcie_port *lpp = irq_data_get_irq_chip_data(d);
+	struct irq_data *parent_d;
+	int parent_irq;
+
+	if (d->hwirq >= PCI_NUM_INTX)
+		return -EINVAL;
+	parent_irq = lpp->intx_parent[d->hwirq].irq;
+	if (parent_irq <= 0)
+		return -EINVAL;
+	parent_d = irq_get_irq_data(parent_irq);
+	if (!parent_d || !parent_d->chip || !parent_d->chip->irq_set_affinity)
+		return -EINVAL;
+	return parent_d->chip->irq_set_affinity(parent_d, mask, force);
+}
+#endif
+
 static struct irq_chip grx500_intx_irq_chip = {
 	.name = "GRX500-INTx",
 	.irq_mask = grx500_intx_irq_mask,
 	.irq_unmask = grx500_intx_irq_unmask,
 	.irq_eoi = grx500_intx_irq_eoi,
+#ifdef CONFIG_SMP
+	.irq_set_affinity = grx500_intx_irq_set_affinity,
+#endif
 };
 
 static int grx500_intx_domain_map(struct irq_domain *domain, unsigned int virq,
@@ -1040,6 +1064,7 @@ static int grx500_pcie_init_intx(struct platform_device *pdev,
 
 		lpp->intx_parent[i].lpp = lpp;
 		lpp->intx_parent[i].hwirq = i;
+		lpp->intx_parent[i].irq = irq;
 		irq_set_chained_handler_and_data(irq, grx500_intx_parent_handler,
 						 &lpp->intx_parent[i]);
 		dev_info(dev, "INTx line %s chained on parent IRQ %d\n",

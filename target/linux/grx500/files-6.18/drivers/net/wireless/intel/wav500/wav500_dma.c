@@ -405,9 +405,10 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	if (!mgmt_rd_cnt || mgmt_rd_cnt > 256)
 		mgmt_rd_cnt = WAV500_BSS_RING_SIZE;
 
-	ret = wav500_ring_alloc_pool(priv, &priv->tx_ring, WAV500_RX_BUF_SIZE, WAV500_DP_RING_SIZE);
-	if (ret)
-		goto err_free;
+	/* Data TX uses zero-copy streaming DMA (dma_map_single per skb), so
+	 * no 2 MiB coherent buf_pool is needed for tx_ring.
+	 */
+	priv->tx_ring.buf_stride = WAV500_RX_BUF_SIZE;
 	ret = wav500_ring_alloc_pool(priv, &priv->rx_ring, WAV500_RX_BUF_SIZE, data_rd_cnt);
 	if (ret)
 		goto err_free;
@@ -460,6 +461,26 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 	}
 	priv->dp_irq_enabled = false;
 	priv->dp_inited = false;
+	{
+		u32 i;
+
+		for (i = 0; i < WAV500_DP_RING_SIZE; i++) {
+			struct sk_buff *skb = priv->tx_ring.tx_skbs[i];
+
+			if (skb) {
+				dma_unmap_single(&priv->pdev->dev,
+						 priv->tx_ring.tx_dmas[i],
+						 priv->tx_ring.tx_lens[i],
+						 DMA_TO_DEVICE);
+				dev_kfree_skb_any(skb);
+				priv->tx_ring.tx_skbs[i] = NULL;
+				priv->tx_ring.tx_dmas[i] = 0;
+				priv->tx_ring.tx_lens[i] = 0;
+			}
+		}
+		priv->tx_ring.in_use_cnt = 0;
+		priv->tx_ring.alloc_hint = 0;
+	}
 	wav500_ring_free_pool(priv, &priv->tx_ring);
 	wav500_ring_free_pool(priv, &priv->rx_ring);
 	wav500_ring_free_pool(priv, &priv->bss_tx_ring);
@@ -559,7 +580,8 @@ int wav500_sta_snapshot_vap(struct wav500_priv *priv, u8 vap_id,
 }
 
 static void wav500_deliver_eth_frame(struct wav500_priv *priv,
-				     const u8 *data, size_t len)
+				     const u8 *data, size_t len,
+				     bool use_gro)
 {
 	struct wav500_vif *vif = priv->primary_vif;
 	struct net_device *ndev;
@@ -569,7 +591,8 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 		return;
 	ndev = vif->ndev;
 
-	skb = netdev_alloc_skb_ip_align(ndev, len);
+	skb = use_gro ? napi_alloc_skb(&priv->napi, len) :
+			netdev_alloc_skb_ip_align(ndev, len);
 	if (!skb) {
 		ndev->stats.rx_dropped++;
 		return;
@@ -581,7 +604,10 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 	priv->rx_data_count++;
 	if (sta_link_watchdog_enable && len >= 2 * ETH_ALEN)
 		wav500_sta_touch_rx(priv, data + ETH_ALEN);
-	netif_rx(skb);
+	if (use_gro)
+		napi_gro_receive(&priv->napi, skb);
+	else
+		netif_rx(skb);
 }
 
 static void wav500_drain_bss_rx(struct wav500_priv *priv)
@@ -629,7 +655,7 @@ static void wav500_drain_bss_rx(struct wav500_priv *priv)
 
 			if (((w0 >> 15) & 3) == 3 && ((w0 >> 24) & 3) == 2) {
 				/* EAPOL 802.3 frame */
-				wav500_deliver_eth_frame(priv, buf, len);
+				wav500_deliver_eth_frame(priv, buf, len, false);
 			} else if (len > WAV500_BSS_RX_HDR_LEN && vif) {
 				size_t flen = len - WAV500_BSS_RX_HDR_LEN;
 				s8 rssi = (s8)buf[0x50];
@@ -759,19 +785,18 @@ static void wav500_drain_bss_tx(struct wav500_priv *priv)
 		wav500_ring_clear_int(priv, ring, consumed);
 }
 
-static void wav500_drain_data_rx(struct wav500_priv *priv)
+static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 {
 	struct wav500_dp_ring *ring = &priv->rx_ring;
 	u32 consumed = 0;
-	/* Same full-ring hazard as the data TX ring: get_hds is a pointer
-	 * difference that reads 0 when the RX ring is completely filled, so
-	 * gating the budget on it would wedge inbound delivery under load.
-	 * The OWN bit (guard below) is the authoritative per-HD completion
-	 * flag, so scan the whole ring and stop at the first un-owned HD.
-	 */
-	u32 budget = ring->count;
+	u32 limit = min_t(u32, budget, ring->count);
 
-	while (consumed < budget) {
+	/* NAPI poll is strictly serialized and only this path touches rx_ring,
+	 * so no dp_lock is needed here. That lets napi_gro_receive() run
+	 * synchronously into the bridge/flowtable without risking self-deadlock
+	 * if forwarding re-enters ndo_start_xmit().
+	 */
+	while (consumed < limit) {
 		struct wav500_hd *hd = &ring->hds[ring->read_idx];
 		u32 w0, w3, idx, off, len;
 		u8 pkt_type;
@@ -792,7 +817,7 @@ static void wav500_drain_data_rx(struct wav500_priv *priv)
 			const u8 *buf = (const u8 *)ring->buf_pool +
 					idx * ring->buf_stride + off;
 
-			wav500_deliver_eth_frame(priv, buf, len);
+			wav500_deliver_eth_frame(priv, buf, len, true);
 		}
 
 		/* Return the exact same RX HD to FW with OWN_BIT cleared */
@@ -809,95 +834,114 @@ static void wav500_drain_data_rx(struct wav500_priv *priv)
 
 	if (consumed)
 		wav500_ring_clear_int(priv, ring, consumed);
+	return (int)consumed;
 }
 
-static void wav500_drain_data_tx(struct wav500_priv *priv)
+static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 {
 	struct wav500_dp_ring *ring = &priv->tx_ring;
-	u32 consumed = 0;
-	/* The FW marks each completed TX HD by setting OWN_BIT (proven:
-	 * tx_done_count only ever advances while OWN is observed set, and
-	 * push_hd clears OWN on every submit, so a set OWN is never stale).
-	 * The get_hds completion counter is a FW/driver pointer difference
-	 * that reads 0 exactly when the ring is full (write_idx == read_idx);
-	 * gating the reclaim budget on it wedges the ring at full, leaving
-	 * every completed HD unreclaimed and stalling all TX until the client
-	 * times out. Drive the loop off the authoritative OWN bit instead:
-	 * scan up to the whole ring and stop at the first HD the FW has not
-	 * completed, so this never consumes an un-completed HD nor desyncs
-	 * read_idx. get_hds is still used to ack completions via clear_int.
-	 */
-	u32 budget = ring->count;
+	struct device *dev = &priv->pdev->dev;
+	struct sk_buff *done_skbs[64];
+	dma_addr_t done_dmas[64];
+	u16 done_lens[64];
+	u32 total_consumed = 0;
 	u32 fw_hds = wav500_ring_get_hds(priv, ring);
+	unsigned long flags;
+	bool done = false;
 
-	while (consumed < budget) {
-		struct wav500_hd *hd = &ring->hds[ring->read_idx];
-		u32 idx;
+	/* Reclaim completed HDs in batches of up to 64 under dp_lock, then
+	 * unmap and napi_consume_skb() outside the lock so TX submitters on
+	 * other CPUs are never blocked behind DMA unmap / skb free.
+	 */
+	while (!done && total_consumed < ring->count) {
+		u32 batch = 0, i;
 
-		rmb();
-		/* Only consume HDs the FW has actually completed (OWN set);
-		 * consuming un-completed HDs desyncs read_idx from the FW
-		 * pointer and permanently wedges the TX ring.
-		 */
-		if (!(le32_to_cpu(hd->w[3]) & WAV500_HD_OWN_BIT))
+		spin_lock_irqsave(&priv->dp_lock, flags);
+		while (batch < ARRAY_SIZE(done_skbs) &&
+		       total_consumed + batch < ring->count) {
+			struct wav500_hd *hd = &ring->hds[ring->read_idx];
+			u32 idx;
+
+			rmb();
+			if (!(le32_to_cpu(hd->w[3]) & WAV500_HD_OWN_BIT)) {
+				done = true;
+				break;
+			}
+			idx = le32_to_cpu(hd->w[4]);
+			hd->w[3] = cpu_to_le32(le32_to_cpu(hd->w[3]) &
+					       ~WAV500_HD_OWN_BIT);
+			ring->read_idx++;
+			if (ring->read_idx >= ring->count)
+				ring->read_idx = 0;
+
+			if (idx < ring->count) {
+				done_skbs[batch] = ring->tx_skbs[idx];
+				done_dmas[batch] = ring->tx_dmas[idx];
+				done_lens[batch] = ring->tx_lens[idx];
+				ring->tx_skbs[idx] = NULL;
+				ring->tx_dmas[idx] = 0;
+				ring->tx_lens[idx] = 0;
+				if (test_and_clear_bit(idx, ring->in_use) &&
+				    ring->in_use_cnt)
+					ring->in_use_cnt--;
+			} else {
+				done_skbs[batch] = NULL;
+			}
+			priv->tx_done_count++;
+			batch++;
+		}
+		total_consumed += batch;
+		if (batch)
+			wav500_ring_clear_int(priv, ring, batch);
+		spin_unlock_irqrestore(&priv->dp_lock, flags);
+
+		for (i = 0; i < batch; i++) {
+			if (done_skbs[i]) {
+				dma_unmap_single(dev, done_dmas[i],
+						 done_lens[i], DMA_TO_DEVICE);
+				napi_consume_skb(done_skbs[i], napi_budget);
+			}
+		}
+		if (!batch)
 			break;
-		idx = le32_to_cpu(hd->w[4]);
-		hd->w[3] = cpu_to_le32(le32_to_cpu(hd->w[3]) &
-				      ~WAV500_HD_OWN_BIT);
-		ring->read_idx++;
-		if (ring->read_idx >= ring->count)
-			ring->read_idx = 0;
-		if (idx < ring->count)
-			clear_bit(idx, ring->in_use);
-		priv->tx_done_count++;
-		consumed++;
 	}
 
-	/* If the FW reported completions (fw_hds>0) but the contiguous OWN
-	 * scan reclaimed fewer, the FW completed out-of-order and those
-	 * completions would never be acked via clear_int -> cumulative FW
-	 * TX flow-control stall. Detect that here.
-	 */
-	if (fw_hds && consumed < fw_hds)
+	if (fw_hds && total_consumed < fw_hds)
 		pr_info_ratelimited("wav500 tx ack gap: fw_hds=%u reclaimed=%u r=%u\n",
-				    fw_hds, consumed, ring->read_idx);
+				    fw_hds, total_consumed, ring->read_idx);
 
-	if (consumed)
-		wav500_ring_clear_int(priv, ring, consumed);
-
-	/* Break the data-TX flow-control lost-wakeup. The reclaim wake above
-	 * only fires when this pass consumed something; a netif_stop_queue()
-	 * from an xmit that hit -EBUSY can race ahead of it and win, leaving
-	 * the queue stopped once the ring later empties. With no HDs left
-	 * in flight the FW raises no further completion IRQ, so nothing
-	 * re-arms the queue and TX stays wedged (observed: ring empty,
-	 * done==sent, qstop=1, never recovers). The tasklet runs on every
-	 * ring IRQ (RX/mgmt/UMI), so re-arming TX whenever the queue is
-	 * stopped and the ring has a free slot closes the window without
-	 * risking an overrun: xmit re-stops the queue the moment it fills.
-	 */
+	/* Break the data-TX flow-control lost-wakeup (O(1) via in_use_cnt). */
 	if (priv->primary_vif && priv->primary_vif->ndev &&
 	    netif_queue_stopped(priv->primary_vif->ndev) &&
-	    find_first_zero_bit(ring->in_use, ring->count) < ring->count)
+	    READ_ONCE(ring->in_use_cnt) < ring->count)
 		netif_wake_queue(priv->primary_vif->ndev);
 }
 
-void wav500_dma_tasklet(struct tasklet_struct *t)
+int wav500_napi_poll(struct napi_struct *napi, int budget)
 {
-	struct wav500_priv *priv = from_tasklet(priv, t, dp_tasklet);
+	struct wav500_priv *priv = container_of(napi, struct wav500_priv, napi);
 	unsigned long flags;
+	int rx_work = 0;
 
-	if (!priv->dp_inited)
-		return;
+	if (!priv->dp_inited) {
+		napi_complete_done(napi, 0);
+		return 0;
+	}
 
 	spin_lock_irqsave(&priv->dp_lock, flags);
 	wav500_drain_bss_rx(priv);
 	wav500_drain_bss_tx(priv);
-	wav500_drain_data_rx(priv);
-	wav500_drain_data_tx(priv);
-	if (priv->dp_irq_enabled)
-		wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
 	spin_unlock_irqrestore(&priv->dp_lock, flags);
+
+	wav500_drain_data_tx(priv, budget);
+	rx_work = wav500_drain_data_rx(priv, budget);
+
+	if (rx_work < budget) {
+		napi_complete_done(napi, rx_work);
+		if (priv->dp_irq_enabled)
+			wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
+	}
+	return rx_work;
 }
 
 static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
@@ -991,8 +1035,13 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		return -EINVAL;
 
 	/* Route 802.1X EAPOL frames over BSS_TX for reliable control delivery */
-	if (skb->protocol == htons(ETH_P_PAE))
-		return wav500_dma_tx_eapol(priv, vap_id, skb->data, skb->len);
+	if (skb->protocol == htons(ETH_P_PAE)) {
+		int eret = wav500_dma_tx_eapol(priv, vap_id, skb->data, skb->len);
+
+		if (!eret)
+			dev_consume_skb_any(skb);
+		return eret;
+	}
 
 	is_mcast = is_multicast_ether_addr(skb->data);
 	if (!is_mcast && wav500_sta_find_sid(priv, skb->data, &sid)) {
@@ -1002,8 +1051,18 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		return -ENOENT;
 	}
 
+	if (skb_is_nonlinear(skb) && skb_linearize(skb))
+		return -ENOMEM;
+
+	dma = dma_map_single(&priv->pdev->dev, skb->data, skb->len,
+			     DMA_TO_DEVICE);
+	if (dma_mapping_error(&priv->pdev->dev, dma))
+		return -ENOMEM;
+
 	spin_lock_irqsave(&priv->dp_lock, flags);
-	slot = find_first_zero_bit(ring->in_use, ring->count);
+	slot = find_next_zero_bit(ring->in_use, ring->count, ring->alloc_hint);
+	if (slot >= ring->count)
+		slot = find_first_zero_bit(ring->in_use, ring->alloc_hint);
 	if (slot >= ring->count) {
 		u32 hds = wav500_ring_get_hds(priv, ring);
 		const struct wav500_hd *rh = &ring->hds[ring->read_idx];
@@ -1012,11 +1071,6 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		u64 own_bm = 0;
 		u32 k;
 
-		/* OWN bit of every HD relative to read_idx (bit k = OWN of
-		 * hds[(read_idx+k)%count]). Reveals whether the FW completes
-		 * out-of-order (owned HDs behind an un-owned head) or blocks
-		 * in-order (head un-owned, all after it un-owned).
-		 */
 		for (k = 0; k < 64 && k < ring->count; k++) {
 			u32 j = ring->read_idx + k;
 
@@ -1027,17 +1081,20 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		}
 
 		spin_unlock_irqrestore(&priv->dp_lock, flags);
-		pr_info_ratelimited("wav500 tx ring full: %d/%u w=%u r=%u hds=%u sent=%u head_own=%u head_sid=0x%x own_bm=%#llx\n",
-				    bitmap_weight(ring->in_use, ring->count),
-				    ring->count, ring->write_idx, ring->read_idx,
+		dma_unmap_single(&priv->pdev->dev, dma, skb->len, DMA_TO_DEVICE);
+		pr_info_ratelimited("wav500 tx ring full: %u/%u w=%u r=%u hds=%u sent=%u head_own=%u head_sid=0x%x own_bm=%#llx\n",
+				    ring->in_use_cnt, ring->count,
+				    ring->write_idx, ring->read_idx,
 				    hds, priv->tx_data_count, rh_own, rh_sid,
 				    own_bm);
 		return -EBUSY;
 	}
 	set_bit(slot, ring->in_use);
-
-	memcpy((u8 *)ring->buf_pool + slot * ring->buf_stride, skb->data, skb->len);
-	dma = ring->buf_pool_dma + slot * ring->buf_stride;
+	ring->in_use_cnt++;
+	ring->alloc_hint = (slot + 1) < ring->count ? (slot + 1) : 0;
+	ring->tx_skbs[slot] = skb;
+	ring->tx_dmas[slot] = dma;
+	ring->tx_lens[slot] = (u16)skb->len;
 
 	/* Vendor data-TX HD layout (the HD builder feeding
 	 * _mtlk_mmb_put_hd_to_ring): w[0] carries the vap id in bits 8-11 and

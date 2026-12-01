@@ -54,6 +54,10 @@ struct wav500_dp_ring {
 	size_t buf_stride;
 	size_t buf_pool_len;
 	unsigned long in_use[BITS_TO_LONGS(WAV500_DP_RING_SIZE)];
+	u32 alloc_hint;
+	u32 in_use_cnt;
+	struct sk_buff *tx_skbs[WAV500_DP_RING_SIZE];
+	dma_addr_t tx_dmas[WAV500_DP_RING_SIZE];
 	u64 cookies[WAV500_DP_RING_SIZE];
 	u16 tx_lens[WAV500_DP_RING_SIZE];
 };
@@ -192,7 +196,7 @@ struct wav500_priv {
 	struct wav500_dp_ring bss_tx_ring;
 	struct wav500_dp_ring bss_rx_ring;
 	spinlock_t dp_lock;
-	struct tasklet_struct dp_tasklet;
+	struct napi_struct napi;
 	u32 rx_mgmt_count;
 	u32 tx_mgmt_count;
 	u32 rx_data_count;
@@ -297,7 +301,7 @@ int wav500_boot_fw(struct wav500_priv *priv);
 int wav500_dma_init_rings(struct wav500_priv *priv);
 void wav500_dma_cleanup_rings(struct wav500_priv *priv);
 void wav500_dma_enable_irqs(struct wav500_priv *priv);
-void wav500_dma_tasklet(struct tasklet_struct *t);
+int wav500_napi_poll(struct napi_struct *napi, int budget);
 int wav500_dma_tx_mgmt(struct wav500_priv *priv, u8 vap_id,
 		       const u8 *buf, size_t len, u64 cookie);
 int wav500_dma_tx_eapol(struct wav500_priv *priv, u8 vap_id,

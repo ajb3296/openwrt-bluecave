@@ -92,10 +92,10 @@ static irqreturn_t wav500_irq_handler(int irq, void *data)
 		wav500_ipc_poll_rx(priv);
 	}
 
-	/* Mask data-path ring IRQs until tasklet drains & clears them */
+	/* Mask data-path ring IRQs until NAPI poll drains & clears them */
 	if (priv->dp_irq_enabled && (stat & 0x0f)) {
 		wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
-		tasklet_schedule(&priv->dp_tasklet);
+		napi_schedule(&priv->napi);
 	}
 	return IRQ_HANDLED;
 }
@@ -500,7 +500,6 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	spin_lock_init(&priv->dp_lock);
 	spin_lock_init(&priv->sta_lock);
 	spin_lock_init(&priv->mgmt_log_lock);
-	tasklet_setup(&priv->dp_tasklet, wav500_dma_tasklet);
 	mutex_init(&priv->man_lock);
 	init_completion(&priv->man_cfm);
 
@@ -567,10 +566,9 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 		devm_free_irq(&pdev->dev, pdev->irq, priv);
 		priv->irq_requested = false;
 	}
-	tasklet_kill(&priv->dp_tasklet);
 	wav500_dcdp_teardown(priv);
-	wav500_dma_cleanup_rings(priv);
 	wav500_cfg_unregister_primary_vif(priv);
+	wav500_dma_cleanup_rings(priv);
 	wav500_put_cpus_to_reset(priv);
 	if (priv->dp_rings_buf) {
 		dma_free_coherent(&pdev->dev, priv->dp_rings_len,

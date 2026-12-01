@@ -156,13 +156,19 @@ static const u32 wav500_cipher_suites[] = {
 
 static int wav500_ndo_open(struct net_device *ndev)
 {
+	struct wav500_vif *vif = netdev_priv(ndev);
+
+	napi_enable(&vif->priv->napi);
 	netif_start_queue(ndev);
 	return 0;
 }
 
 static int wav500_ndo_stop(struct net_device *ndev)
 {
+	struct wav500_vif *vif = netdev_priv(ndev);
+
 	netif_stop_queue(ndev);
+	napi_disable(&vif->priv->napi);
 	return 0;
 }
 
@@ -202,21 +208,25 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 		return NETDEV_TX_OK;
 	}
 
-	ret = wav500_dma_tx_data(priv, vif->vap_id, skb);
-	if (ret) {
-		ndev->stats.tx_dropped++;
-		if (ret == -EBUSY) {
-			/* Ring full: kick completions and pause the queue so
-			 * a lost completion IRQ cannot wedge TX permanently.
-			 */
-			tasklet_schedule(&priv->dp_tasklet);
-			netif_stop_queue(ndev);
+	{
+		u32 len = skb->len;
+
+		ret = wav500_dma_tx_data(priv, vif->vap_id, skb);
+		if (ret) {
+			ndev->stats.tx_dropped++;
+			if (ret == -EBUSY) {
+				/* Ring full: kick completions and pause the queue so
+				 * a lost completion IRQ cannot wedge TX permanently.
+				 */
+				napi_schedule(&priv->napi);
+				netif_stop_queue(ndev);
+			}
+			dev_kfree_skb_any(skb);
+		} else {
+			ndev->stats.tx_packets++;
+			ndev->stats.tx_bytes += len;
 		}
-	} else {
-		ndev->stats.tx_packets++;
-		ndev->stats.tx_bytes += skb->len;
 	}
-	dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
 }
 
@@ -1093,9 +1103,11 @@ int wav500_cfg_register_primary_vif(struct wav500_priv *priv)
 	SET_NETDEV_DEV(ndev, &priv->pdev->dev);
 	eth_hw_addr_set(ndev, priv->mac_addr);
 	netif_carrier_off(ndev);
+	netif_napi_add(ndev, &priv->napi, wav500_napi_poll);
 
 	ret = register_netdev(ndev);
 	if (ret) {
+		netif_napi_del(&priv->napi);
 		free_netdev(ndev);
 		return ret;
 	}
@@ -1115,6 +1127,7 @@ void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv)
 		struct net_device *ndev = priv->primary_vif->ndev;
 
 		unregister_netdev(ndev);
+		netif_napi_del(&priv->napi);
 		free_netdev(ndev);
 		priv->primary_vif = NULL;
 	}
