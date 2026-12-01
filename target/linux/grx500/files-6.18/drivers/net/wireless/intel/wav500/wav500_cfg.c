@@ -665,9 +665,13 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 	/* The radio is not powered/activated right now: the scan was requested
 	 * before the AP was brought up, or after stop_ap took the radio down
 	 * (hostapd's startup/reload scan with noscan=0). The firmware only
-	 * services UMI SET_CHAN while the radio is on, so a channel sweep here
-	 * would stall until the SET_CHAN times out and tear the interface down.
-	 * Report an empty scan immediately so hostapd proceeds to AP bring-up.
+	 * services UMI SET_CHAN once start_ap has run the full radio/VAP
+	 * bring-up (pre_activate, vap_db add, activate, calibrate); merely
+	 * powering the radio on with set_radio_mode is not enough, so a sweep
+	 * here would stall until SET_CHAN times out and tear the interface
+	 * down. Report an empty scan immediately so hostapd proceeds to bring
+	 * up the AP. A real pre-AP OBSS/ACS scan would require driving that
+	 * bring-up before start_ap, which we deliberately do not fake.
 	 */
 	if (!priv->radio_on) {
 		struct cfg80211_scan_info info = { .aborted = false };
