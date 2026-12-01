@@ -477,17 +477,13 @@ static int wav500_cfg_del_key(struct wiphy *wiphy, struct net_device *netdev,
 			      int link_id, u8 key_index, bool pairwise,
 			      const u8 *mac_addr)
 {
-	struct wav500_vif *vif = netdev_priv(netdev);
-	struct wav500_priv *priv = vif->priv;
-	u16 sid = 0x3ffa;
-
-	if (!priv->fw_ready || !priv->vap_added)
-		return 0;
-	if (pairwise) {
-		if (!mac_addr || wav500_sta_find_sid(priv, mac_addr, &sid))
-			return 0;
-	}
-	return wav500_umi_del_key(priv, vif->vap_id, sid, key_index, pairwise);
+	/* WAV500 UMI_SET_KEY (0x0405) has no CIPHER_NONE value: cipher=0 is
+	 * TKIP, not NONE. Sending cipher=0 installs an all-zero TKIP key on
+	 * the STA right before the 4-way handshake (hostapd clears stale keys
+	 * after add_station), breaking WPA2-PSK. FW clears pairwise keys on
+	 * STA_REMOVE and overwrites them on SET_KEY.
+	 */
+	return 0;
 }
 
 static int wav500_cfg_set_default_key(struct wiphy *wiphy,
@@ -633,12 +629,17 @@ static int wav500_cfg_get_station(struct wiphy *wiphy, struct net_device *dev,
 				  const u8 *mac, struct station_info *sinfo)
 {
 	struct wav500_vif *vif = netdev_priv(dev);
-	u16 sid;
 
-	if (wav500_sta_find_sid(vif->priv, mac, &sid))
-		return -ENOENT;
-	sinfo->filled = 0;
-	return 0;
+	return wav500_sta_fill_sinfo(vif->priv, mac, sinfo);
+}
+
+static int wav500_cfg_dump_station(struct wiphy *wiphy, struct net_device *dev,
+				   int idx, u8 *mac,
+				   struct station_info *sinfo)
+{
+	struct wav500_vif *vif = netdev_priv(dev);
+
+	return wav500_sta_dump_idx(vif->priv, vif->vap_id, idx, mac, sinfo);
 }
 
 static int wav500_cfg_set_wiphy_params(struct wiphy *wiphy, int radio_idx,
@@ -1004,6 +1005,7 @@ const struct cfg80211_ops wav500_cfg80211_ops = {
 	.change_station = wav500_cfg_change_station,
 	.del_station = wav500_cfg_del_station,
 	.get_station = wav500_cfg_get_station,
+	.dump_station = wav500_cfg_dump_station,
 	.add_key = wav500_cfg_add_key,
 	.del_key = wav500_cfg_del_key,
 	.set_default_key = wav500_cfg_set_default_key,

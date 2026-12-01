@@ -53,6 +53,7 @@ struct wav500_dp_ring {
 	u32 buf_count;
 	size_t buf_stride;
 	size_t buf_pool_len;
+	bool buf_pool_streaming;
 	unsigned long in_use[BITS_TO_LONGS(WAV500_DP_RING_SIZE)];
 	u32 alloc_hint;
 	u32 in_use_cnt;
@@ -67,13 +68,18 @@ struct wav500_sta_entry {
 	u8 mac[ETH_ALEN];
 	u16 sid;
 	u8 vap_id;
-	/* Per-station link liveness (see the link watchdog in wav500_dma.c).
-	 * last_rx/last_tx are jiffies stamps maintained locklessly on the
-	 * datapath; last_notify gates the low-ack notification cooldown.
+	s8 last_rssi;
+	/* Per-station link liveness & traffic counters (maintained locklessly
+	 * on the datapath; last_notify gates the low-ack notification cooldown).
 	 */
+	unsigned long connected_jiffies;
 	unsigned long last_rx;
 	unsigned long last_tx;
 	unsigned long last_notify;
+	u64 rx_bytes;
+	u64 tx_bytes;
+	u32 rx_packets;
+	u32 tx_packets;
 };
 
 /* Gated per-station link diagnostics (sta_link_debug=1): a small circular log
@@ -288,8 +294,6 @@ int wav500_umi_poll_client(struct wav500_priv *priv, u8 vap_id, u16 sid,
 int wav500_umi_remove_sta(struct wav500_priv *priv, u16 sid);
 int wav500_umi_set_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		       u8 key_idx, bool pairwise, struct key_params *params);
-int wav500_umi_del_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
-		       u8 key_idx, bool pairwise);
 int wav500_umi_set_default_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 			       bool is_group, u8 key_idx);
 int wav500_start_test_ap(struct wav500_priv *priv, int mode);
@@ -314,6 +318,10 @@ int wav500_dcdp_get_subif(struct net_device *dev, const u8 *mac, u16 *subif_id);
 void wav500_sta_unregister(struct wav500_priv *priv, const u8 *mac);
 int wav500_sta_snapshot_vap(struct wav500_priv *priv, u8 vap_id,
 			    u8 (*macs)[ETH_ALEN], u16 *sids, int max_count);
+int wav500_sta_fill_sinfo(struct wav500_priv *priv, const u8 *mac,
+			  struct station_info *sinfo);
+int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
+			u8 *mac_out, struct station_info *sinfo);
 
 /* wav500_cfg.c */
 extern const struct cfg80211_ops wav500_cfg80211_ops;

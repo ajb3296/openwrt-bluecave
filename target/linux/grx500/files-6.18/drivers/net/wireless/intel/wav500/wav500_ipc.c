@@ -1922,26 +1922,6 @@ int wav500_umi_set_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	}
 }
 
-int wav500_umi_del_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
-		       u8 key_idx, bool pairwise)
-{
-	u8 req[0x3a] = { };
-	u8 rsp[0x3a] = { };
-	u16 use_sid = pairwise ? sid : 0x3ffa;
-	int ret;
-
-	put_unaligned_le16(use_sid, &req[2]);
-	put_unaligned_le16(pairwise ? 0 : 1, &req[4]);
-	put_unaligned_le16(0, &req[6]); /* cipher = NONE (clear key) */
-	put_unaligned_le16(key_idx, &req[8]);
-
-	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_KEY_REQ, vap_id,
-				      req, sizeof(req), rsp, sizeof(rsp), 5000);
-	if (ret)
-		return ret;
-	return get_unaligned_le16(&rsp[0]) ? -EIO : 0;
-}
-
 int wav500_umi_set_default_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 			       bool is_group, u8 key_idx)
 {

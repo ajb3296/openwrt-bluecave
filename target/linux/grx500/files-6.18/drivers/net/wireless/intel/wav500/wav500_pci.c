@@ -390,16 +390,13 @@ static ssize_t fw_boot_store(struct device *dev, struct device_attribute *attr,
 		val = 1;
 	/*
 	 * Re-running the full boot sequence (PLL, FW image, CHI rings,
-	 * datapath setup, calibration) underneath a live interface leaves
-	 * host/FW state inconsistent and faults in the calibration loader
-	 * (observed MIPS address-error livelock). Require a full reboot to
-	 * change datapath mode while an interface is up.
+	 * datapath setup, calibration) after the firmware is already running
+	 * faults in the calibration loader (observed MIPS do_ade livelock even
+	 * when the netdev is down). Require a full reboot once booted.
 	 */
-	if (priv->fw_ready && priv->primary_vif && priv->primary_vif->ndev &&
-	    netif_running(priv->primary_vif->ndev)) {
+	if (priv->fw_ready) {
 		dev_err(dev,
-			"fw_boot: refusing runtime re-boot while %s is up; reboot the device to change datapath mode\n",
-			priv->primary_vif->ndev->name);
+			"fw_boot: refusing runtime re-boot while firmware is already running; reboot the device instead\n");
 		return -EBUSY;
 	}
 	ret = wav500_boot_firmware(priv, val != 2);
