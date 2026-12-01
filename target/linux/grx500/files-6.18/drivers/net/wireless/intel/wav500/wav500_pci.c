@@ -496,8 +496,10 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	priv->radio_idx = pci_domain_nr(pdev->bus) ? 1 : 0;
 	priv->is_5ghz = (priv->radio_idx == 1);
 	spin_lock_init(&priv->ring_lock);
+	spin_lock_init(&priv->ind_lock);
 	spin_lock_init(&priv->dp_lock);
 	spin_lock_init(&priv->sta_lock);
+	spin_lock_init(&priv->mgmt_log_lock);
 	tasklet_setup(&priv->dp_tasklet, wav500_dma_tasklet);
 	mutex_init(&priv->man_lock);
 	init_completion(&priv->man_cfm);
@@ -522,6 +524,8 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 		if (ret)
 			dev_warn(&pdev->dev, "request_irq(%d) failed: %d\n",
 				 pdev->irq, ret);
+		else
+			priv->irq_requested = true;
 	}
 
 	set_wiphy_dev(wiphy, &pdev->dev);
@@ -556,13 +560,23 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 		return;
 	device_remove_file(&pdev->dev, &dev_attr_test_ap);
 	device_remove_file(&pdev->dev, &dev_attr_fw_boot);
+	priv->radio_on = false;
 	priv->dp_irq_enabled = false;
 	wav500_w32(priv, WAV500_IRQ_MASK, 0);
+	if (priv->irq_requested) {
+		devm_free_irq(&pdev->dev, pdev->irq, priv);
+		priv->irq_requested = false;
+	}
 	tasklet_kill(&priv->dp_tasklet);
 	wav500_dcdp_teardown(priv);
 	wav500_dma_cleanup_rings(priv);
 	wav500_cfg_unregister_primary_vif(priv);
 	wav500_put_cpus_to_reset(priv);
+	if (priv->dp_rings_buf) {
+		dma_free_coherent(&pdev->dev, priv->dp_rings_len,
+				  priv->dp_rings_buf, priv->dp_rings_dma);
+		priv->dp_rings_buf = NULL;
+	}
 	if (priv->beacon_buf)
 		dma_free_coherent(&pdev->dev, priv->beacon_alloc_len,
 				  priv->beacon_buf, priv->beacon_dma);

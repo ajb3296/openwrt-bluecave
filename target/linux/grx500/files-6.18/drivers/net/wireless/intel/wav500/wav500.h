@@ -148,6 +148,7 @@ struct wav500_priv {
 	} tpc_entries[48];
 	u8 mac_addr[ETH_ALEN];
 	bool fw_ready;
+	bool irq_requested;
 	bool pre_activated;
 	bool vap_added;
 	void *beacon_buf;
@@ -172,6 +173,13 @@ struct wav500_priv {
 	 * before bring-up or after stop_ap must not sweep.
 	 */
 	bool radio_on;
+	bool radar_enabled;
+	/* DFS CAC state (driven by ops->start_radar_detection / end_cac). */
+	struct delayed_work cac_work;
+	struct cfg80211_chan_def cac_chandef;
+	struct net_device *cac_ndev;
+	unsigned int cac_link_id;
+	bool cac_active;
 	/* cfg80211 scan: FW SET_CHAN sweep, results routed via inform_bss. */
 	struct cfg80211_scan_request *scan_req;
 	struct delayed_work scan_work;
@@ -210,6 +218,7 @@ struct wav500_priv {
 
 	struct wav500_chi chi;
 	spinlock_t ring_lock;
+	spinlock_t ind_lock;
 	struct mutex man_lock;
 	struct completion man_cfm;
 	bool man_pending;
@@ -299,6 +308,8 @@ int wav500_sta_find_sid(struct wav500_priv *priv, const u8 *mac, u16 *sid_out);
 int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid, u8 vap_id);
 int wav500_dcdp_get_subif(struct net_device *dev, const u8 *mac, u16 *subif_id);
 void wav500_sta_unregister(struct wav500_priv *priv, const u8 *mac);
+int wav500_sta_snapshot_vap(struct wav500_priv *priv, u8 vap_id,
+			    u8 (*macs)[ETH_ALEN], u16 *sids, int max_count);
 
 /* wav500_cfg.c */
 extern const struct cfg80211_ops wav500_cfg80211_ops;
