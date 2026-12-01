@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Wi-Fi AP interfaces (especially 5 GHz after ACS or 60s DFS CAC) can join
+# br-lan after fw4 has already built its nft flowtable, leaving them out of
+# software flow offloading. Reload fw4 once when a phy*-ap* interface comes
+# up if flow_offloading is enabled and the interface is missing from ft.
+
+case "$ACTION" in
+add|move) ;;
+*) exit 0 ;;
+esac
+case "$INTERFACE" in
+phy*-ap*) ;;
+*) exit 0 ;;
+esac
+
+[ "$(uci -q get firewall.@defaults[0].flow_offloading)" = "1" ] || exit 0
+command -v nft >/dev/null 2>&1 || exit 0
+nft list flowtables 2>/dev/null | grep -q "\"$INTERFACE\"" && exit 0
+
+( sleep 2; /etc/init.d/firewall reload ) >/dev/null 2>&1 &

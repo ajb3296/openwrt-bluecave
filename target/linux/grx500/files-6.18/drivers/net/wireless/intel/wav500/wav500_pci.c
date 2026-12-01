@@ -435,6 +435,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	spin_lock_init(&priv->ring_lock);
 	spin_lock_init(&priv->ind_lock);
 	spin_lock_init(&priv->dp_lock);
+	spin_lock_init(&priv->tx_lock);
 	spin_lock_init(&priv->sta_lock);
 	spin_lock_init(&priv->mgmt_log_lock);
 	mutex_init(&priv->man_lock);

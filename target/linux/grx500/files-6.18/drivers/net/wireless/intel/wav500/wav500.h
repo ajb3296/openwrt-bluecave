@@ -227,6 +227,7 @@ struct wav500_priv {
 	struct wav500_dp_ring bss_tx_ring;
 	struct wav500_dp_ring bss_rx_ring;
 	spinlock_t dp_lock;
+	spinlock_t tx_lock;
 	struct napi_struct napi;
 	u32 rx_mgmt_count;
 	u32 tx_mgmt_count;

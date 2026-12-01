@@ -1021,14 +1021,14 @@ static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 	unsigned long flags;
 	bool done = false;
 
-	/* Reclaim completed HDs in batches of up to 64 under dp_lock, then
+	/* Reclaim completed HDs in batches of up to 64 under tx_lock, then
 	 * unmap and napi_consume_skb() outside the lock so TX submitters on
 	 * other CPUs are never blocked behind DMA unmap / skb free.
 	 */
 	while (!done && total_consumed < ring->count) {
 		u32 batch = 0, i;
 
-		spin_lock_irqsave(&priv->dp_lock, flags);
+		spin_lock_irqsave(&priv->tx_lock, flags);
 		while (batch < ARRAY_SIZE(done_skbs) &&
 		       total_consumed + batch < ring->count) {
 			struct wav500_hd *hd = &ring->hds[ring->read_idx];
@@ -1065,7 +1065,7 @@ static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 		total_consumed += batch;
 		if (batch)
 			wav500_ring_clear_int(priv, ring, batch);
-		spin_unlock_irqrestore(&priv->dp_lock, flags);
+		spin_unlock_irqrestore(&priv->tx_lock, flags);
 
 		for (i = 0; i < batch; i++) {
 			if (done_skbs[i]) {
@@ -1231,7 +1231,7 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	if (dma_mapping_error(&priv->pdev->dev, dma))
 		return -ENOMEM;
 
-	spin_lock_irqsave(&priv->dp_lock, flags);
+	spin_lock_irqsave(&priv->tx_lock, flags);
 	slot = find_next_zero_bit(ring->in_use, ring->count, ring->alloc_hint);
 	if (slot >= ring->count)
 		slot = find_first_zero_bit(ring->in_use, ring->alloc_hint);
@@ -1252,7 +1252,7 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 				own_bm |= BIT_ULL(k);
 		}
 
-		spin_unlock_irqrestore(&priv->dp_lock, flags);
+		spin_unlock_irqrestore(&priv->tx_lock, flags);
 		dma_unmap_single(&priv->pdev->dev, dma, skb->len, DMA_TO_DEVICE);
 		pr_info_ratelimited("wav500 tx ring full: %u/%u w=%u r=%u hds=%u sent=%u head_own=%u head_sid=0x%x own_bm=%#llx\n",
 				    ring->in_use_cnt, ring->count,
@@ -1290,7 +1290,7 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 
 	priv->tx_data_count++;
 	wav500_ring_push_hd(priv, ring, &hd);
-	spin_unlock_irqrestore(&priv->dp_lock, flags);
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
 	if (!is_mcast)
 		wav500_sta_touch_tx(priv, sid, skb_len);
 	return 0;

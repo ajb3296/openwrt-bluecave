@@ -11,7 +11,15 @@ CPU_TYPE:=24kc
 KERNEL_PATCHVER:=6.18
 
 DEFAULT_PACKAGES += \
+	block-mount \
 	iw \
+	kmod-button-hotplug \
+	kmod-fs-exfat \
+	kmod-fs-ext4 \
+	kmod-fs-vfat \
+	kmod-nls-cp437 \
+	kmod-nls-iso8859-1 \
+	kmod-nls-utf8 \
 	uboot-envtools \
 	wifi-scripts \
 	wireless-regdb \

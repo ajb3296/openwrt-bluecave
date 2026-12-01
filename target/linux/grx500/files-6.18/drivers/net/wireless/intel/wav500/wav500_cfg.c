@@ -99,7 +99,8 @@ static struct ieee80211_supported_band wav500_band_2ghz = {
 	.n_bitrates = ARRAY_SIZE(wav500_2ghz_rates),
 	.ht_cap = {
 		.ht_supported = true,
-		.cap = IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
+		.cap = IEEE80211_HT_CAP_LDPC_CODING |
+		       IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
 		       IEEE80211_HT_CAP_SM_PS |
 		       IEEE80211_HT_CAP_SGI_20 |
 		       IEEE80211_HT_CAP_SGI_40 |
@@ -122,7 +123,8 @@ static struct ieee80211_supported_band wav500_band_5ghz = {
 	.n_bitrates = ARRAY_SIZE(wav500_5ghz_rates),
 	.ht_cap = {
 		.ht_supported = true,
-		.cap = IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
+		.cap = IEEE80211_HT_CAP_LDPC_CODING |
+		       IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
 		       IEEE80211_HT_CAP_SM_PS |
 		       IEEE80211_HT_CAP_SGI_20 |
 		       IEEE80211_HT_CAP_SGI_40 |
@@ -138,6 +140,7 @@ static struct ieee80211_supported_band wav500_band_5ghz = {
 	.vht_cap = {
 		.vht_supported = true,
 		.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454 |
+		       IEEE80211_VHT_CAP_RXLDPC |
 		       IEEE80211_VHT_CAP_SHORT_GI_80 |
 		       IEEE80211_VHT_CAP_TXSTBC |
 		       IEEE80211_VHT_CAP_RXSTBC_1 |
