@@ -24,7 +24,7 @@ Subject: [PATCH] usb: dwc3: add GRX500/GRX350 USB 3.0 glue driver
 +obj-$(CONFIG_USB_DWC3_GRX500)		+= dwc3-grx500.o
 --- /dev/null
 +++ b/drivers/usb/dwc3/dwc3-grx500.c
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,124 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * DesignWare USB3 Glue Layer for Intel/Lantiq GRX350/GRX500
@@ -32,6 +32,7 @@ Subject: [PATCH] usb: dwc3: add GRX500/GRX350 USB 3.0 glue driver
 +
 +#include <linux/bitops.h>
 +#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
 +#include <linux/io.h>
 +#include <linux/mfd/syscon.h>
 +#include <linux/module.h>
@@ -59,12 +60,18 @@ Subject: [PATCH] usb: dwc3: add GRX500/GRX350 USB 3.0 glue driver
 +	struct device *dev = &pdev->dev;
 +	struct device_node *node = dev->of_node;
 +	struct regmap *rcu, *cgu;
++	struct gpio_desc *vbus_gpio;
 +	void __iomem *probe_reg;
 +	u32 port_id = 0;
 +	u32 cfg_off, phy_bit, clk_bit;
 +	u32 sr1 = 0, rst2 = 0, ucfg = 0;
 +	phys_addr_t usb_phys;
 +	int ret;
++
++	vbus_gpio = devm_gpiod_get_optional(dev, "vbus", GPIOD_OUT_HIGH);
++	if (IS_ERR(vbus_gpio))
++		return dev_err_probe(dev, PTR_ERR(vbus_gpio),
++				     "failed to acquire vbus gpio\n");
 +
 +	rcu = syscon_regmap_lookup_by_phandle(node, "intel,rcu");
 +	if (IS_ERR(rcu)) {

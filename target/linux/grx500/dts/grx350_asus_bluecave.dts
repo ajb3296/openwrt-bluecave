@@ -546,6 +546,7 @@
 			intel,rcu = <&rcu0>;
 			intel,cgu = <&cgu0>;
 			intel,usb-port = <0>;
+			vbus-gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
 
 			usb0: usb@300000 {
 				compatible = "snps,dwc3";
@@ -566,6 +567,7 @@
 			intel,rcu = <&rcu0>;
 			intel,cgu = <&cgu0>;
 			intel,usb-port = <1>;
+			vbus-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
 
 			usb1: usb@500000 {
 				compatible = "snps,dwc3";
