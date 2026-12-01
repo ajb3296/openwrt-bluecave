@@ -25,7 +25,7 @@ static void wav500_cac_abort(struct wav500_priv *priv, bool notify);
 	.band = NL80211_BAND_2GHZ, \
 	.center_freq = (_freq), \
 	.hw_value = (_ch), \
-	.max_power = 20, \
+	.max_power = 23, \
 }
 
 #define CHAN5G(_ch, _freq) { \
@@ -347,8 +347,6 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 
 		wav500_umi_set_antennas(priv, 0x0f, 0x0f);
 		wav500_umi_set_tx_power_offset(priv, 0);
-		wav500_umi_set_tpc_config(priv);
-		wav500_umi_set_tpc_gen5(priv, ch);
 	} else {
 		ret = wav500_umi_set_radio_mode(priv, true);
 		if (ret)
@@ -357,6 +355,16 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	}
 
 	priv->radio_on = true;
+
+	{
+		struct ieee80211_channel *ch_obj =
+			ieee80211_get_channel(priv->wiphy, freq);
+		int pwr_dbm = (ch_obj && ch_obj->max_power > 0) ?
+			      ch_obj->max_power : 20;
+
+		wav500_umi_set_tpc_config(priv, pwr_dbm);
+		wav500_umi_set_tpc_gen5(priv, ch);
+	}
 
 	ret = wav500_umi_set_chan(priv, freq, width, center_freq);
 	if (ret)
@@ -927,7 +935,7 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 			return ret;
 		wav500_umi_set_antennas(priv, 0x0f, 0x0f);
 		wav500_umi_set_tx_power_offset(priv, 0);
-		wav500_umi_set_tpc_config(priv);
+		wav500_umi_set_tpc_config(priv, chandef->chan->max_power ?: 20);
 		wav500_umi_set_tpc_gen5(priv, ch);
 		priv->radio_on = true;
 	}
@@ -975,6 +983,43 @@ static void wav500_cfg_end_cac(struct wiphy *wiphy, struct net_device *dev,
 	wav500_cac_abort(vif->priv, true);
 }
 
+static int wav500_cfg_get_tx_power(struct wiphy *wiphy,
+				   struct wireless_dev *wdev,
+				   int radio_idx, unsigned int link_id,
+				   int *dbm)
+{
+	struct wav500_priv *priv = wiphy_priv(wiphy);
+
+	if (!priv->cur_txpower_dbm)
+		return -ENODATA;
+	*dbm = priv->cur_txpower_dbm;
+	return 0;
+}
+
+static int wav500_cfg_get_channel(struct wiphy *wiphy,
+				  struct wireless_dev *wdev,
+				  unsigned int link_id,
+				  struct cfg80211_chan_def *chandef)
+{
+	struct wav500_priv *priv = wiphy_priv(wiphy);
+	struct ieee80211_channel *ch;
+
+	if (!priv->radio_on || !priv->op_freq)
+		return -ENODATA;
+
+	ch = ieee80211_get_channel(wiphy, priv->op_freq);
+	if (!ch)
+		return -ENODATA;
+
+	chandef->chan = ch;
+	chandef->width = priv->op_width == 2 ? NL80211_CHAN_WIDTH_80 :
+			 priv->op_width == 1 ? NL80211_CHAN_WIDTH_40 :
+					       NL80211_CHAN_WIDTH_20;
+	chandef->center_freq1 = priv->op_cf1 ?: priv->op_freq;
+	chandef->center_freq2 = 0;
+	return 0;
+}
+
 static const struct ieee80211_txrx_stypes
 wav500_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 	[NL80211_IFTYPE_AP] = {
@@ -1004,6 +1049,8 @@ const struct cfg80211_ops wav500_cfg80211_ops = {
 	.set_wiphy_params = wav500_cfg_set_wiphy_params,
 	.connect = wav500_cfg_connect,
 	.disconnect = wav500_cfg_disconnect,
+	.get_tx_power = wav500_cfg_get_tx_power,
+	.get_channel = wav500_cfg_get_channel,
 	.mgmt_tx = wav500_cfg_mgmt_tx,
 	.update_mgmt_frame_registrations = wav500_cfg_update_mgmt_frame_reg,
 };
@@ -1013,7 +1060,7 @@ static const struct ieee80211_regdomain wav500_regdom = {
 	.alpha2 = "99",
 	.dfs_region = NL80211_DFS_FCC,
 	.reg_rules = {
-		REG_RULE(2402 - 10, 2472 + 10, 40, 0, 20, 0),
+		REG_RULE(2402 - 10, 2472 + 10, 40, 0, 23, 0),
 		REG_RULE(5170, 5250, 80, 0, 23, 0),
 		REG_RULE(5250, 5330, 80, 0, 23, NL80211_RRF_DFS),
 		REG_RULE(5490, 5730, 80, 0, 23, NL80211_RRF_DFS),

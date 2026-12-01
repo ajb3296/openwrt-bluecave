@@ -1064,16 +1064,20 @@ int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id)
 	return 0;
 }
 
-int wav500_umi_set_tpc_config(struct wav500_priv *priv)
+int wav500_umi_set_tpc_config(struct wav500_priv *priv, int max_pwr_dbm)
 {
 	struct device *dev = &priv->pdev->dev;
 	u8 req[0x18] = { };
 	u8 rsp[0x18] = { };
+	u16 lim;
 	int i, ret;
 
-	/* 10 power limit entries in 1/8 dBm (160 = 20.0 dBm) */
+	max_pwr_dbm = clamp(max_pwr_dbm, 1, 23);
+	lim = (u16)(max_pwr_dbm * 8);
+
+	/* 10 power limit entries in 1/8 dBm (e.g. 160 = 20 dBm, 184 = 23 dBm) */
 	for (i = 0; i < 10; i++)
-		put_unaligned_le16(160, &req[i * 2]);
+		put_unaligned_le16(lim, &req[i * 2]);
 	req[20] = 0;    /* gen5b (0x0810) */
 	req[21] = 1;    /* closed-loop TPC ON (PDB 0xe = 1) */
 	req[22] = 0xff;
@@ -1084,7 +1088,8 @@ int wav500_umi_set_tpc_config(struct wav500_priv *priv)
 		dev_err(dev, "UMI SET_TPC_CFG (0x044f) failed: %d\n", ret);
 		return ret;
 	}
-	dev_info(dev, "UMI SET_TPC_CFG (0x044f, 20dBm) cfm: ok\n");
+	priv->cur_txpower_dbm = max_pwr_dbm;
+	dev_info(dev, "UMI SET_TPC_CFG (0x044f, %ddBm) cfm: ok\n", max_pwr_dbm);
 	return 0;
 }
 
@@ -1518,7 +1523,7 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 
 	wav500_umi_set_antennas(priv, 0x0f, 0x0f);
 	wav500_umi_set_tx_power_offset(priv, 0);
-	wav500_umi_set_tpc_config(priv);
+	wav500_umi_set_tpc_config(priv, 20);
 	wav500_umi_set_tpc_gen5(priv, ch);
 
 	ret = wav500_umi_set_chan(priv, freq, 0, freq);

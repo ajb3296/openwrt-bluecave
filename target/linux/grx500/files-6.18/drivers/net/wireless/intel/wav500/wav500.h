@@ -178,6 +178,7 @@ struct wav500_priv {
 	u32 op_freq;
 	u8 op_width;
 	u32 op_cf1;
+	int cur_txpower_dbm;
 	/* Radio is powered/activated by start_ap and cleared by stop_ap.
 	 * A scan sweep only makes sense while the radio is on: the firmware
 	 * does not complete UMI SET_CHAN when the radio is off, so scanning
@@ -281,7 +282,7 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 int wav500_umi_calibrate(struct wav500_priv *priv, u8 ch, u8 width);
 int wav500_umi_set_antennas(struct wav500_priv *priv, u8 tx_mask, u8 rx_mask);
 int wav500_umi_set_tx_power_offset(struct wav500_priv *priv, u8 offset);
-int wav500_umi_set_tpc_config(struct wav500_priv *priv);
+int wav500_umi_set_tpc_config(struct wav500_priv *priv, int max_pwr_dbm);
 int wav500_umi_set_tpc_gen5(struct wav500_priv *priv, u8 target_ch);
 int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id);
 int wav500_umi_request_sid(struct wav500_priv *priv, const u8 *mac, u16 *sid_out);
