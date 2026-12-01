@@ -143,6 +143,28 @@
 		mask = <0x40000000>;
 	};
 
+	thermal-zones {
+		cpu-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&thermal>;
+
+			trips {
+				cpu-alert {
+					temperature = <105000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				cpu-crit {
+					temperature = <120000>;
+					hysteresis = <5000>;
+					type = "critical";
+				};
+			};
+		};
+	};
+
 	keys {
 		compatible = "gpio-keys-polled";
 		poll-interval = <100>;
@@ -592,6 +614,13 @@
 		rcu0: syscon@0 {
 			compatible = "lantiq,grx500-rcu", "syscon";
 			reg = <0x000000 0x100000>;
+		};
+
+		/* On-die CHIPTOP thermal sensor (0x16080100) */
+		thermal: thermal@80100 {
+			compatible = "lantiq,ts-xrx500";
+			intel,rcu = <&rcu0>;
+			#thermal-sensor-cells = <0>;
 		};
 
 		/* CGU (0x16200000) */

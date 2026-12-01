@@ -1,0 +1,24 @@
+From: Blue Cave OpenWrt Bringup
+Subject: [PATCH] thermal: wire Intel/Lantiq GRX500 SoC thermal sensor driver
+
+--- a/drivers/thermal/Kconfig
++++ b/drivers/thermal/Kconfig
+@@ -517,4 +517,11 @@
+ 	  is higher than the high temperature threshold or lower than the low
+ 	  temperature threshold, the interrupt will occur.
+ 
++config GRX500_THERMAL
++	tristate "Intel/Lantiq GRX350/GRX500 SoC thermal driver"
++	depends on OF && MFD_SYSCON
++	help
++	  Support for the on-die CHIPTOP thermal sensor found on Intel/Lantiq
++	  GRX350/GRX500 (xRX500) SoCs.
++
+ endif
+--- a/drivers/thermal/Makefile
++++ b/drivers/thermal/Makefile
+@@ -68,3 +68,4 @@
+ obj-$(CONFIG_KHADAS_MCU_FAN_THERMAL)	+= khadas_mcu_fan.o
+ obj-$(CONFIG_LOONGSON2_THERMAL)	+= loongson2_thermal.o
+ obj-$(CONFIG_THERMAL_CORE_TESTING)	+= testing/
++obj-$(CONFIG_GRX500_THERMAL)		+= grx500_thermal.o
