@@ -400,6 +400,42 @@ static DEVICE_ATTR_WO(test_ap);
 
 static DEVICE_ATTR_RW(fw_boot);
 
+static ssize_t coc_enable_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct wav500_priv *priv = pci_get_drvdata(to_pci_dev(dev));
+
+	return sysfs_emit(buf, "%u\n", priv->coc_enabled ? 1 : 0);
+}
+
+static ssize_t coc_enable_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct wav500_priv *priv = pci_get_drvdata(to_pci_dev(dev));
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+	ret = wav500_coc_set_enabled(priv, val);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(coc_enable);
+
+static ssize_t coc_state_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct wav500_priv *priv = pci_get_drvdata(to_pci_dev(dev));
+
+	return sysfs_emit(buf, "enabled=%u ant=0x%02x/0x%02x pps=%u idle_s=%u\n",
+			  priv->coc_enabled ? 1 : 0,
+			  priv->cur_tx_ant, priv->cur_rx_ant,
+			  priv->coc_last_pps, priv->coc_idle_ticks);
+}
+static DEVICE_ATTR_RO(coc_state);
+
 static int wav500_pci_probe(struct pci_dev *pdev,
 			    const struct pci_device_id *id)
 {
@@ -484,6 +520,8 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	pci_set_drvdata(pdev, priv);
 	device_create_file(&pdev->dev, &dev_attr_fw_boot);
 	device_create_file(&pdev->dev, &dev_attr_test_ap);
+	device_create_file(&pdev->dev, &dev_attr_coc_enable);
+	device_create_file(&pdev->dev, &dev_attr_coc_state);
 	dev_info(&pdev->dev, "registered cfg80211 wiphy %s (trigger FW boot via sysfs fw_boot)\n",
 		 wiphy_name(wiphy));
 	return 0;
@@ -495,8 +533,11 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 
 	if (!priv)
 		return;
+	device_remove_file(&pdev->dev, &dev_attr_coc_state);
+	device_remove_file(&pdev->dev, &dev_attr_coc_enable);
 	device_remove_file(&pdev->dev, &dev_attr_test_ap);
 	device_remove_file(&pdev->dev, &dev_attr_fw_boot);
+	wav500_coc_stop(priv);
 	priv->radio_on = false;
 	priv->dp_irq_enabled = false;
 	wav500_w32(priv, WAV500_IRQ_MASK, 0);

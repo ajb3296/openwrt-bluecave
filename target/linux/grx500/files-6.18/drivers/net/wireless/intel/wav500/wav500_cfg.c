@@ -410,6 +410,7 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	wav500_dma_enable_irqs(priv);
 	vif->ap_started = true;
 	netif_carrier_on(dev);
+	wav500_coc_start(priv);
 	return 0;
 }
 
@@ -435,6 +436,7 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 
 	priv->radio_on = false;
 	vif->ap_started = false;
+	wav500_coc_stop(priv);
 	cancel_delayed_work_sync(&priv->scan_work);
 	wav500_scan_finish(priv, true);
 	wav500_cac_abort(priv, true);
@@ -1334,6 +1336,115 @@ wav500_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 	},
 };
 
+#define WAV500_COC_POLL_INTERVAL	HZ
+#define WAV500_COC_IDLE_PPS_THRESH	20
+#define WAV500_COC_WAKE_PPS_THRESH	50
+#define WAV500_COC_IDLE_TICKS		10
+
+static void wav500_coc_work(struct work_struct *work)
+{
+	struct wav500_priv *priv =
+		container_of(work, struct wav500_priv, coc_work.work);
+	struct device *dev = &priv->pdev->dev;
+	u32 pkts, pps;
+
+	if (!priv->fw_ready || !priv->radio_on || !priv->coc_enabled)
+		return;
+
+	pkts = priv->tx_data_count + priv->rx_data_count;
+	pps = pkts - priv->coc_last_pkts;
+	priv->coc_last_pkts = pkts;
+	priv->coc_last_pps = pps;
+
+	/* Hold full 4x4 during scan, CSA, or DFS CAC */
+	if (priv->scanning || priv->csa_active || priv->cac_active) {
+		priv->coc_idle_ticks = 0;
+		if (priv->cur_tx_ant != 0x0f || priv->cur_rx_ant != 0x0f)
+			wav500_umi_set_antennas(priv, 0x0f, 0x0f);
+		schedule_delayed_work(&priv->coc_work, WAV500_COC_POLL_INTERVAL);
+		return;
+	}
+
+	if (priv->cur_tx_ant == 0x0f && priv->cur_rx_ant == 0x0f) {
+		if (pps < WAV500_COC_IDLE_PPS_THRESH) {
+			if (++priv->coc_idle_ticks >= WAV500_COC_IDLE_TICKS) {
+				if (wav500_umi_set_antennas(priv, 0x01, 0x01) == 0)
+					dev_info(dev, "CoC: idle (%u pps) -> 1x1 power-save (0x01/0x01)\n",
+						 pps);
+			}
+		} else {
+			priv->coc_idle_ticks = 0;
+		}
+	} else {
+		if (pps >= WAV500_COC_WAKE_PPS_THRESH) {
+			priv->coc_idle_ticks = 0;
+			if (wav500_umi_set_antennas(priv, 0x0f, 0x0f) == 0)
+				dev_info(dev, "CoC: active (%u pps) -> 4x4 full-power (0x0f/0x0f)\n",
+					 pps);
+		}
+	}
+
+	schedule_delayed_work(&priv->coc_work, WAV500_COC_POLL_INTERVAL);
+}
+
+void wav500_coc_start(struct wav500_priv *priv)
+{
+	priv->coc_last_pkts = priv->tx_data_count + priv->rx_data_count;
+	priv->coc_last_pps = 0;
+	priv->coc_idle_ticks = 0;
+	if (priv->coc_enabled && priv->fw_ready && priv->radio_on)
+		schedule_delayed_work(&priv->coc_work, WAV500_COC_POLL_INTERVAL);
+}
+
+void wav500_coc_stop(struct wav500_priv *priv)
+{
+	cancel_delayed_work_sync(&priv->coc_work);
+	priv->coc_idle_ticks = 0;
+	priv->coc_last_pps = 0;
+}
+
+int wav500_coc_set_enabled(struct wav500_priv *priv, bool enable)
+{
+	int ret = 0;
+
+	priv->coc_enabled = enable;
+	if (!enable) {
+		wav500_coc_stop(priv);
+		if (priv->fw_ready && priv->radio_on &&
+		    (priv->cur_tx_ant != 0x0f || priv->cur_rx_ant != 0x0f)) {
+			ret = wav500_umi_set_antennas(priv, 0x0f, 0x0f);
+			if (!ret)
+				dev_info(&priv->pdev->dev,
+					 "CoC: disabled -> 4x4 full-power (0x0f/0x0f)\n");
+		}
+	} else {
+		wav500_coc_start(priv);
+	}
+	return ret;
+}
+
+static int wav500_cfg_set_antenna(struct wiphy *wiphy, int radio_idx,
+				  u32 tx_ant, u32 rx_ant)
+{
+	struct wav500_priv *priv = wiphy_priv(wiphy);
+
+	if (!tx_ant || !rx_ant || (tx_ant & ~0x0f) || (rx_ant & ~0x0f))
+		return -EINVAL;
+	if (!priv->fw_ready || !priv->radio_on)
+		return -ENETDOWN;
+	return wav500_umi_set_antennas(priv, (u8)tx_ant, (u8)rx_ant);
+}
+
+static int wav500_cfg_get_antenna(struct wiphy *wiphy, int radio_idx,
+				  u32 *tx_ant, u32 *rx_ant)
+{
+	struct wav500_priv *priv = wiphy_priv(wiphy);
+
+	*tx_ant = priv->cur_tx_ant ?: 0x0f;
+	*rx_ant = priv->cur_rx_ant ?: 0x0f;
+	return 0;
+}
+
 const struct cfg80211_ops wav500_cfg80211_ops = {
 	.change_virtual_intf = wav500_cfg_change_virtual_intf,
 	.scan = wav500_cfg_scan,
@@ -1359,6 +1470,8 @@ const struct cfg80211_ops wav500_cfg80211_ops = {
 	.get_channel = wav500_cfg_get_channel,
 	.dump_survey = wav500_cfg_dump_survey,
 	.channel_switch = wav500_cfg_channel_switch,
+	.set_antenna = wav500_cfg_set_antenna,
+	.get_antenna = wav500_cfg_get_antenna,
 	.mgmt_tx = wav500_cfg_mgmt_tx,
 	.update_mgmt_frame_registrations = wav500_cfg_update_mgmt_frame_reg,
 };
@@ -1416,6 +1529,10 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 	INIT_DELAYED_WORK(&priv->scan_work, wav500_scan_work);
 	INIT_DELAYED_WORK(&priv->cac_work, wav500_cac_work);
+	INIT_DELAYED_WORK(&priv->coc_work, wav500_coc_work);
+	priv->coc_enabled = true;
+	priv->cur_tx_ant = 0x0f;
+	priv->cur_rx_ant = 0x0f;
 	wiphy_delayed_work_init(&priv->csa_work, wav500_csa_work);
 
 	if (priv->is_5ghz)

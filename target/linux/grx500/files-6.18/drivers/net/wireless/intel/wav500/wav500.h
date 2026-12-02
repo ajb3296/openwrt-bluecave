@@ -222,6 +222,15 @@ struct wav500_priv {
 	u32 scan_chan_idx;
 	u32 scan_inform_count;
 	struct wav500_chan_survey survey[WAV500_MAX_SURVEY_CHANS];
+	/* CoC (Code of Conduct) dynamic antenna power-save (4x4 <-> 1x1) */
+	struct delayed_work coc_work;
+	bool coc_enabled;
+	u8 cur_tx_ant;
+	u8 cur_rx_ant;
+	u32 coc_last_pkts;
+	u32 coc_last_pps;
+	u8 coc_idle_ticks;
+
 	struct wav500_dp_ring tx_ring;
 	struct wav500_dp_ring rx_ring;
 	struct wav500_dp_ring bss_tx_ring;
@@ -305,6 +314,9 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 			  const u8 *tail, size_t tail_len);
 int wav500_umi_calibrate(struct wav500_priv *priv, u8 ch, u8 width);
 int wav500_umi_set_antennas(struct wav500_priv *priv, u8 tx_mask, u8 rx_mask);
+void wav500_coc_start(struct wav500_priv *priv);
+void wav500_coc_stop(struct wav500_priv *priv);
+int wav500_coc_set_enabled(struct wav500_priv *priv, bool enable);
 int wav500_umi_set_tx_power_offset(struct wav500_priv *priv, u8 offset);
 int wav500_umi_set_tpc_config(struct wav500_priv *priv, int max_pwr_dbm);
 int wav500_umi_set_tpc_gen5(struct wav500_priv *priv, u8 target_ch);

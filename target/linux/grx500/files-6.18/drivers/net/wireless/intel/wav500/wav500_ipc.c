@@ -1107,8 +1107,10 @@ int wav500_umi_set_antennas(struct wav500_priv *priv, u8 tx_mask, u8 rx_mask)
 			 tx_mask, rx_mask, ret);
 		return ret;
 	}
-	dev_info(dev, "UMI SET_ANTENNAS(tx=0x%02x rx=0x%02x) cfm: st=%u\n",
-		 tx_mask, rx_mask, rsp[2]);
+	priv->cur_tx_ant = tx_mask;
+	priv->cur_rx_ant = rx_mask;
+	dev_dbg(dev, "UMI SET_ANTENNAS(tx=0x%02x rx=0x%02x) cfm: st=%u\n",
+		tx_mask, rx_mask, rsp[2]);
 	return 0;
 }
 
