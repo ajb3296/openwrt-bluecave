@@ -1,0 +1,10 @@
+{
+	"luci-mod-status-bluecave-sensors": {
+		"description": "Grant read access to ASUS Blue Cave CPU usage and thermal sensors",
+		"read": {
+			"ubus": {
+				"luci.bluecave_sensors": [ "get" ]
+			}
+		}
+	}
+}
