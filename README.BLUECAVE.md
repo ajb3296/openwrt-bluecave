@@ -63,7 +63,52 @@ make -j$(nproc)
 
 ---
 
-## 3. Flashing to NAND (First-Time Install via U-Boot)
+## 3. Flashing to NAND
+
+### Option A: No-UART Install (via Stock ASUSWRT SSH)
+
+You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUSWRT over SSH without opening the case (keeping your stock firmware in the other bank as an automatic fallback):
+
+1. In the stock ASUSWRT web UI, enable SSH (`Administration → System → Enable SSH` → LAN only) and log in (`ssh admin@192.168.50.1`).
+2. Copy `openwrt-grx500-asus_blue-cave-squashfs-sysupgrade.bin` to `/tmp/sysupgrade.bin` via `scp` and extract it:
+   ```sh
+   mkdir -p /tmp/owrt && tar -xf /tmp/sysupgrade.bin -C /tmp/owrt
+   ```
+3. Check the currently active bank (`grep -o 'active_bank=[AB]' /proc/cmdline`) and verify `fw_setenv` is available.
+   - Below assumes `active_bank=A` (flashing OpenWrt to inactive **Bank B**; if `active_bank=B`, swap `kernelB`/`rootfsB` → `kernelA`/`rootfsA` and use `update_chk=3` instead of `1`):
+   ```sh
+   # Free inactive Bank B volumes (leaves Bank A stock firmware untouched)
+   ubirmvol /dev/ubi0 -N rootfsB 2>/dev/null || true
+   ubirmvol /dev/ubi0 -N rootfs 2>/dev/null || true
+   ubirmvol /dev/ubi0 -N rootfs_data 2>/dev/null || true
+   ubirmvol /dev/ubi0 -N kernelB 2>/dev/null || true
+
+   KFILE=/tmp/owrt/sysupgrade-asus_blue-cave/kernel
+   RFILE=/tmp/owrt/sysupgrade-asus_blue-cave/root
+
+   ubimkvol /dev/ubi0 -N kernelB -s "$(wc -c < "$KFILE")"
+   KDEV=$(grep -l '^kernelB$' /sys/class/ubi/ubi0_*/name | sed 's|.*/\(ubi0_[0-9]*\)/name|\1|')
+   ubiupdatevol "/dev/$KDEV" "$KFILE"
+
+   ubimkvol /dev/ubi0 -N rootfs -s "$(wc -c < "$RFILE")"
+   RDEV=$(grep -l '^rootfs$' /sys/class/ubi/ubi0_*/name | sed 's|.*/\(ubi0_[0-9]*\)/name|\1|')
+   ubiupdatevol "/dev/$RDEV" "$RFILE"
+
+   ubimkvol /dev/ubi0 -N rootfs_data -m
+   ```
+4. Set U-Boot `loadaddr=0x82000000` (required because the uncompressed Linux 6.18 kernel exceeds the 8 MiB gap from stock `0x80800000`) and arm a **one-shot trial boot** of Bank B:
+   ```sh
+   fw_setenv loadaddr 0x82000000
+   fw_setenv update_chk 1
+   reboot
+   ```
+   > **Safety note**: `update_chk=1` tries Bank B once and automatically resets to Bank A on failure. If your stock ASUSWRT lacks `fw_setenv`, use **Option B (UART + TFTP)** below to set `loadaddr=0x82000000`.
+5. Once OpenWrt boots on `192.168.1.1`, lock Bank B permanently:
+   ```sh
+   ssh root@192.168.1.1 'fw_setenv update_chk 2'
+   ```
+
+### Option B: First-Time Install / Recovery via U-Boot TFTP + UART
 
 1. Boot the initramfs image via U-Boot TFTP:
    ```sh
@@ -71,7 +116,7 @@ make -j$(nproc)
    bootm 0x82000000
    ```
 2. Upload `openwrt-grx500--asus_blue-cave-squashfs-sysupgrade.bin` to `/tmp/sysupgrade.bin` on the router (`192.168.1.1`).
-3. Update U-Boot `loadaddr` (required because the uncompressed Linux 6.18 kernel exceeds the 8 MiB gap from stock `0x80800000`):
+3. Update U-Boot `loadaddr` and `bootcmd`:
    ```sh
    fw_setenv loadaddr 0x82000000
    fw_setenv bootcmd "run flash_flash"
@@ -83,3 +128,7 @@ make -j$(nproc)
 5. After standalone NAND boot succeeds, lock the active bank permanently:
    - If `fw_printenv active_bank` is `B`: `fw_setenv update_chk 2`
    - If `fw_printenv active_bank` is `A`: `fw_setenv update_chk 0`
+
+### Upgrading from an Existing OpenWrt Install
+
+Upload `openwrt-grx500-asus_blue-cave-squashfs-sysupgrade.bin` via LuCI (`System → Backup / Flash Firmware`) or SSH (`sysupgrade /tmp/sysupgrade.bin`).
