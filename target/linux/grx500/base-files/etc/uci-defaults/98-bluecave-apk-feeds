@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Configure APK feeds for ASUS Blue Cave:
+#   - Comment out custom targets/grx500/ URL (not hosted on downloads.openwrt.org)
+#   - Enable standard mips_24kc feeds (base, luci, packages, routing)
+
+[ -f /etc/apk/repositories.d/distfeeds.list ] || exit 0
+
+cat > /etc/apk/repositories.d/distfeeds.list << 'EOF'
+# Custom grx500 target is not hosted on downloads.openwrt.org
+# https://downloads.openwrt.org/snapshots/targets/grx500/generic/packages/packages.adb
+https://downloads.openwrt.org/snapshots/packages/mips_24kc/base/packages.adb
+https://downloads.openwrt.org/snapshots/packages/mips_24kc/luci/packages.adb
+https://downloads.openwrt.org/snapshots/packages/mips_24kc/packages/packages.adb
+https://downloads.openwrt.org/snapshots/packages/mips_24kc/routing/packages.adb
+EOF
+
+exit 0
