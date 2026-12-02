@@ -45,8 +45,8 @@ apply() {
 		dev=${q#/sys/class/net/}
 		dev=${dev%%/*}
 		case "$dev" in
-			phy1*|wlan1*) echo b > "$q/rps_cpus" 2>/dev/null ;; # offload off CPU2
-			phy0*|wlan0*) echo d > "$q/rps_cpus" 2>/dev/null ;; # offload off CPU1
+			phy1*|wlan1*) echo 3 > "$q/rps_cpus" 2>/dev/null ;; # Core 0 (off Core 1 5G IRQ)
+			phy0*|wlan0*) echo c > "$q/rps_cpus" 2>/dev/null ;; # Core 1 (off Core 0 2.4G IRQ)
 			*)            echo "$mask" > "$q/rps_cpus" 2>/dev/null ;;
 		esac
 	done
