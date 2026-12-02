@@ -1,7 +1,9 @@
 #!/bin/sh /etc/rc.common
-# Tune ondemand CPUfreq governor on GRX350/GRX500 to reduce unnecessary
-# 800 MHz frequency spikes on light packet bursts while keeping full
-# turbo responsiveness under sustained load.
+# Tune ondemand CPUfreq governor on GRX350/GRX500:
+# - Idle stays at 150 MHz (1-2% load) to minimize fanless heat.
+# - Under RPS-balanced Wi-Fi/NAT transfers (65-85% per-VPE load), ramp to
+#   800 MHz promptly (up_threshold=60) and hold turbo across short inter-burst
+#   gaps (sampling_down_factor=4) instead of dropping to 600 MHz mid-transfer.
 
 START=20
 
@@ -9,6 +11,7 @@ start() {
 	local od="/sys/devices/system/cpu/cpufreq/ondemand"
 
 	[ -d "$od" ] || return 0
-	[ -w "$od/up_threshold" ] && echo 88 > "$od/up_threshold" 2>/dev/null
-	[ -w "$od/sampling_rate" ] && echo 50000 > "$od/sampling_rate" 2>/dev/null
+	[ -w "$od/up_threshold" ] && echo 60 > "$od/up_threshold" 2>/dev/null
+	[ -w "$od/sampling_rate" ] && echo 25000 > "$od/sampling_rate" 2>/dev/null
+	[ -w "$od/sampling_down_factor" ] && echo 4 > "$od/sampling_down_factor" 2>/dev/null
 }
