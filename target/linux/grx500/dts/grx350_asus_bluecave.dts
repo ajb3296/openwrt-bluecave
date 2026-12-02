@@ -10,6 +10,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/mips-gic.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	compatible = "asus,blue-cave", "intel,grx500", "lantiq,xrx500";
@@ -75,11 +76,14 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
-		cpu@0 {
+		cpu0: cpu@0 {
 			device_type = "cpu";
 			compatible = "mips,interAptiv";
 			reg = <0>;
 			clocks = <&cpu_clk>;
+			clock-latency = <100000>;
+			operating-points-v2 = <&cpu_opp_table>;
+			#cooling-cells = <2>;
 		};
 
 		cpu@1 {
@@ -87,6 +91,8 @@
 			compatible = "mips,interAptiv";
 			reg = <1>;
 			clocks = <&cpu_clk>;
+			clock-latency = <100000>;
+			operating-points-v2 = <&cpu_opp_table>;
 		};
 
 		cpu@2 {
@@ -94,6 +100,8 @@
 			compatible = "mips,interAptiv";
 			reg = <2>;
 			clocks = <&cpu_clk>;
+			clock-latency = <100000>;
+			operating-points-v2 = <&cpu_opp_table>;
 		};
 
 		cpu@3 {
@@ -101,13 +109,36 @@
 			compatible = "mips,interAptiv";
 			reg = <3>;
 			clocks = <&cpu_clk>;
+			clock-latency = <100000>;
+			operating-points-v2 = <&cpu_opp_table>;
 		};
 	};
 
-	cpu_clk: cpu-clk {
-		compatible = "fixed-clock";
+	cpu_opp_table: opp-table {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-150000000 {
+			opp-hz = /bits/ 64 <150000000>;
+		};
+
+		opp-300000000 {
+			opp-hz = /bits/ 64 <300000000>;
+		};
+
+		opp-600000000 {
+			opp-hz = /bits/ 64 <600000000>;
+		};
+
+		opp-800000000 {
+			opp-hz = /bits/ 64 <800000000>;
+		};
+	};
+
+	cpu_clk: cpu-clk@16200008 {
+		compatible = "lantiq,grx500-cpu-clk";
+		reg = <0x16200008 0x4>;
 		#clock-cells = <0>;
-		clock-frequency = <800000000>;
 	};
 
 	fpi_clk: fpi-clk {
@@ -150,7 +181,7 @@
 			thermal-sensors = <&thermal>;
 
 			trips {
-				cpu-alert {
+				cpu_alert: cpu-alert {
 					temperature = <105000>;
 					hysteresis = <5000>;
 					type = "passive";
@@ -160,6 +191,13 @@
 					temperature = <120000>;
 					hysteresis = <5000>;
 					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
