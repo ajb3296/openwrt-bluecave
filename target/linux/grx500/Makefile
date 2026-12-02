@@ -21,6 +21,8 @@ DEFAULT_PACKAGES += \
 	kmod-nls-cp437 \
 	kmod-nls-iso8859-1 \
 	kmod-nls-utf8 \
+	luci-app-cpu-status \
+	luci-app-temp-status \
 	uboot-envtools \
 	wifi-scripts \
 	wireless-regdb \
