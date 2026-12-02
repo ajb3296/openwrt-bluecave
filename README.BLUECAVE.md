@@ -8,7 +8,7 @@ This branch (`asus-bluecave`) adds clean-room GPL-2.0 Linux 6.18 support for **A
 
 Proprietary Wi-Fi firmware blobs are intentionally excluded from Git (`.gitignore`d under `target/linux/grx500/base-files/lib/firmware/wav500/`).
 
-Extract the following **12 files** from your ASUS Blue Cave stock firmware (`/lib/firmware/` inside stock squashfs `rootfsA`/`rootfsB` or official ASUS `.trx` image) and place them into:
+Extract the following **12 files** from your ASUS Blue Cave stock firmware (`/lib/firmware/` inside stock squashfs `rootfsA`/`rootfsB` or official ASUS `.trx` image downloadable from the [ASUS Blue Cave Support Page](https://www.asus.com/kr/networking-iot-servers/whole-home-mesh-systems/aimesh-wifi-routers-and-systems/blue-cave/helpdesk_download?model2Name=Blue-Cave)) and place them into:
 
 ```text
 target/linux/grx500/base-files/lib/firmware/wav500/
