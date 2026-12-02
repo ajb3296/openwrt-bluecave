@@ -1,0 +1,47 @@
+From: Blue Cave OpenWrt Bringup
+Subject: [PATCH] rfkill: gpio: drive GPIOs low at probe when default-blocked is set
+
+When the "default-blocked" DT property is present, rfkill_init_sw_state()
+marks the rfkill switch as persistent-blocked so rfkill_register() does not
+invoke .set_block(true). Because rfkill_gpio_probe() unconditionally called
+gpiod_direction_output(..., true), the hardware stayed powered on despite
+reporting state=0 (blocked) until toggled off manually.
+
+Initialize the reset/shutdown GPIOs to !default_blocked so the hardware
+matches the initial rfkill state at boot.
+
+--- a/net/rfkill/rfkill-gpio.c
++++ b/net/rfkill/rfkill-gpio.c
+@@ -98,6 +98,7 @@ static int rfkill_gpio_probe(struct platform_device *pdev)
+ 	const char *type_property;
+ 	const char *type_name;
+ 	struct gpio_desc *gpio;
++	bool default_blocked;
+ 	int ret;
+ 
+ 	if (dmi_check_system(rfkill_gpio_deny_table))
+@@ -148,11 +149,13 @@ static int rfkill_gpio_probe(struct platform_device *pdev)
+ 		return -EINVAL;
+ 	}
+ 
+-	ret = gpiod_direction_output(rfkill->reset_gpio, true);
++	default_blocked = device_property_present(&pdev->dev, "default-blocked");
++
++	ret = gpiod_direction_output(rfkill->reset_gpio, !default_blocked);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = gpiod_direction_output(rfkill->shutdown_gpio, true);
++	ret = gpiod_direction_output(rfkill->shutdown_gpio, !default_blocked);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -162,7 +165,7 @@ static int rfkill_gpio_probe(struct platform_device *pdev)
+ 	if (!rfkill->rfkill_dev)
+ 		return -ENOMEM;
+ 
+-	if (device_property_present(&pdev->dev, "default-blocked"))
++	if (default_blocked)
+ 		rfkill_init_sw_state(rfkill->rfkill_dev, true);
+ 
+ 	ret = rfkill_register(rfkill->rfkill_dev);
