@@ -24,7 +24,7 @@ Subject: [PATCH] usb: dwc3: add GRX500/GRX350 USB 3.0 glue driver
 +obj-$(CONFIG_USB_DWC3_GRX500)		+= dwc3-grx500.o
 --- /dev/null
 +++ b/drivers/usb/dwc3/dwc3-grx500.c
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,153 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * DesignWare USB3 Glue Layer for Intel/Lantiq GRX350/GRX500
@@ -55,10 +55,17 @@ Subject: [PATCH] usb: dwc3: add GRX500/GRX350 USB 3.0 glue driver
 +#define CHIPTOP_AXI_DEV_END		BIT(9)
 +#define CHIPTOP_AXI_HOST_END		BIT(10)
 +
++struct dwc3_grx500 {
++	struct regmap *rcu;
++	struct gpio_desc *vbus_gpio;
++	u32 phy_bit;
++};
++
 +static int dwc3_grx500_probe(struct platform_device *pdev)
 +{
 +	struct device *dev = &pdev->dev;
 +	struct device_node *node = dev->of_node;
++	struct dwc3_grx500 *priv;
 +	struct regmap *rcu, *cgu;
 +	struct gpio_desc *vbus_gpio;
 +	void __iomem *probe_reg;
@@ -68,7 +75,11 @@ Subject: [PATCH] usb: dwc3: add GRX500/GRX350 USB 3.0 glue driver
 +	phys_addr_t usb_phys;
 +	int ret;
 +
-+	vbus_gpio = devm_gpiod_get_optional(dev, "vbus", GPIOD_OUT_HIGH);
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	vbus_gpio = devm_gpiod_get_optional(dev, "vbus", GPIOD_OUT_LOW);
 +	if (IS_ERR(vbus_gpio))
 +		return dev_err_probe(dev, PTR_ERR(vbus_gpio),
 +				     "failed to acquire vbus gpio\n");
@@ -91,6 +102,11 @@ Subject: [PATCH] usb: dwc3: add GRX500/GRX350 USB 3.0 glue driver
 +	clk_bit = (port_id == 0) ? CGU_USB0_BIT : CGU_USB1_BIT;
 +	usb_phys = (port_id == 0) ? 0x1a300000 : 0x1a500000;
 +
++	priv->rcu = rcu;
++	priv->vbus_gpio = vbus_gpio;
++	priv->phy_bit = phy_bit;
++	platform_set_drvdata(pdev, priv);
++
 +	/* 1. Enable USB clock gate in CGU */
 +	regmap_write(cgu, CGU_CLK_CR1_A, clk_bit);
 +	msleep(50);
@@ -101,9 +117,17 @@ Subject: [PATCH] usb: dwc3: add GRX500/GRX350 USB 3.0 glue driver
 +			   CHIPTOP_AXI_HOST_END);
 +	msleep(50);
 +
-+	/* 3. Release USB PHY from reset (0 = no reset) */
++	/* 3. Pulse USB PHY reset (1 = assert, 0 = release) */
++	regmap_update_bits(rcu, RCU_RST_REQ2, phy_bit, phy_bit);
++	msleep(20);
 +	regmap_update_bits(rcu, RCU_RST_REQ2, phy_bit, 0);
-+	msleep(50);
++	msleep(100);
++
++	/* 4. Enable VBUS power GPIO after PHY clock and reset release */
++	if (vbus_gpio) {
++		gpiod_set_value_cansleep(vbus_gpio, 1);
++		msleep(100);
++	}
 +
 +	regmap_read(cgu, CGU_CLK_SR1, &sr1);
 +	regmap_read(rcu, RCU_RST_REQ2, &rst2);
@@ -127,7 +151,12 @@ Subject: [PATCH] usb: dwc3: add GRX500/GRX350 USB 3.0 glue driver
 +
 +static void dwc3_grx500_remove(struct platform_device *pdev)
 +{
++	struct dwc3_grx500 *priv = platform_get_drvdata(pdev);
++
 +	of_platform_depopulate(&pdev->dev);
++	if (priv->vbus_gpio)
++		gpiod_set_value_cansleep(priv->vbus_gpio, 0);
++	regmap_update_bits(priv->rcu, RCU_RST_REQ2, priv->phy_bit, priv->phy_bit);
 +}
 +
 +static const struct of_device_id dwc3_grx500_of_match[] = {

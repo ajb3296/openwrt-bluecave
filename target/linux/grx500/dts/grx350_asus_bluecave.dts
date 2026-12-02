@@ -614,6 +614,7 @@
 				interrupt-parent = <&gic>;
 				interrupts = <GIC_SHARED 54 IRQ_TYPE_LEVEL_HIGH>;
 				dr_mode = "host";
+				snps,dis_rxdet_inp3_quirk;
 				snps,dis_u2_susphy_quirk;
 				snps,dis_u3_susphy_quirk;
 			};
@@ -635,6 +636,7 @@
 				interrupt-parent = <&gic>;
 				interrupts = <GIC_SHARED 83 IRQ_TYPE_LEVEL_HIGH>;
 				dr_mode = "host";
+				snps,dis_rxdet_inp3_quirk;
 				snps,dis_u2_susphy_quirk;
 				snps,dis_u3_susphy_quirk;
 			};
@@ -703,6 +705,13 @@
 			interrupt-parent = <&gic>;
 			interrupts = <GIC_SHARED 173 IRQ_TYPE_LEVEL_HIGH>;
 			lantiq,bank = <1>;
+
+			bluetooth-enable {
+				gpio-hog;
+				gpios = <11 GPIO_ACTIVE_HIGH>;
+				output-high;
+				line-name = "bt-enable";
+			};
 		};
 
 		/* ASUS Blue Cave drives its front LED via direct SoC GPIOs, not SSO */

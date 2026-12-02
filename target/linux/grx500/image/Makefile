@@ -35,6 +35,7 @@ define Device/asus_blue-cave
   DEVICE_VENDOR := ASUS
   DEVICE_MODEL := Blue Cave
   DEVICE_DTS := grx350_asus_bluecave
+  DEVICE_PACKAGES := kmod-ath3k
   BLOCKSIZE := 128k
   PAGESIZE := 2048
   UBINIZE_OPTS := -E 5
