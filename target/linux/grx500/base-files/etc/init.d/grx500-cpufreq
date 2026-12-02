@@ -1,0 +1,14 @@
+#!/bin/sh /etc/rc.common
+# Tune ondemand CPUfreq governor on GRX350/GRX500 to reduce unnecessary
+# 800 MHz frequency spikes on light packet bursts while keeping full
+# turbo responsiveness under sustained load.
+
+START=20
+
+start() {
+	local od="/sys/devices/system/cpu/cpufreq/ondemand"
+
+	[ -d "$od" ] || return 0
+	[ -w "$od/up_threshold" ] && echo 88 > "$od/up_threshold" 2>/dev/null
+	[ -w "$od/sampling_rate" ] && echo 50000 > "$od/sampling_rate" 2>/dev/null
+}
