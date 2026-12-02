@@ -35,7 +35,7 @@
 	};
 
 	chosen {
-		bootargs = "earlycon=lantiq,0x16600000 console=ttyLTQ0,115200 clk_ignore_unused panic=5";
+		bootargs = "earlycon=lantiq,0x16600000 console=ttyLTQ0,115200 clk_ignore_unused ubi.mtd=system_sw,2048 panic=5";
 		stdout-path = "serial0:115200n8";
 	};
 

@@ -53,13 +53,12 @@ platform_do_upgrade() {
 			# Power-loss-safe A/B upgrade: write to the INACTIVE bank,
 			# and arm stock U-Boot to switch ONLY after flashing succeeds.
 			local next_chk
+			CI_ROOTPART="rootfs"
 			if [ "$bank" = "B" ]; then
 				CI_KERNPART="kernelA"
-				CI_ROOTPART="rootfsA"
 				next_chk=3
 			else
 				CI_KERNPART="kernelB"
-				CI_ROOTPART="rootfsB"
 				next_chk=1
 			fi
 
@@ -71,12 +70,11 @@ platform_do_upgrade() {
 			fi
 		else
 			# Fallback when fw_setenv is unavailable: update active bank in-place.
+			CI_ROOTPART="rootfs"
 			if [ "$bank" = "B" ]; then
 				CI_KERNPART="kernelB"
-				CI_ROOTPART="rootfsB"
 			else
 				CI_KERNPART="kernelA"
-				CI_ROOTPART="rootfsA"
 			fi
 
 			nand_do_upgrade "$1"
