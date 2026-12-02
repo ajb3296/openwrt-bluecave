@@ -8,6 +8,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/hwmon.h>
 #include <linux/math64.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
@@ -82,6 +83,58 @@ static const struct thermal_zone_device_ops grx500_thermal_ops = {
 	.get_temp = grx500_thermal_get_temp,
 };
 
+static umode_t grx500_hwmon_is_visible(const void *drvdata,
+				       enum hwmon_sensor_types type,
+				       u32 attr, int channel)
+{
+	if (type == hwmon_temp && channel == 0 &&
+	    (attr == hwmon_temp_input || attr == hwmon_temp_label))
+		return 0444;
+	return 0;
+}
+
+static int grx500_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			     u32 attr, int channel, long *val)
+{
+	struct grx500_thermal *priv = dev_get_drvdata(dev);
+	int temp_mc = 0, ret;
+
+	if (type != hwmon_temp || attr != hwmon_temp_input || channel != 0)
+		return -EOPNOTSUPP;
+
+	ret = grx500_thermal_read_mc(priv, &temp_mc);
+	if (ret)
+		return ret;
+	*val = temp_mc;
+	return 0;
+}
+
+static int grx500_hwmon_read_string(struct device *dev,
+				    enum hwmon_sensor_types type, u32 attr,
+				    int channel, const char **str)
+{
+	if (type != hwmon_temp || attr != hwmon_temp_label || channel != 0)
+		return -EOPNOTSUPP;
+	*str = "GRX350 SoC";
+	return 0;
+}
+
+static const struct hwmon_channel_info * const grx500_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL),
+	NULL
+};
+
+static const struct hwmon_ops grx500_hwmon_ops = {
+	.is_visible = grx500_hwmon_is_visible,
+	.read = grx500_hwmon_read,
+	.read_string = grx500_hwmon_read_string,
+};
+
+static const struct hwmon_chip_info grx500_hwmon_chip_info = {
+	.ops = &grx500_hwmon_ops,
+	.info = grx500_hwmon_info,
+};
+
 static int grx500_thermal_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -105,6 +158,16 @@ static int grx500_thermal_probe(struct platform_device *pdev)
 	if (IS_ERR(tz))
 		return dev_err_probe(dev, PTR_ERR(tz),
 				     "failed to register thermal zone\n");
+
+	if (IS_REACHABLE(CONFIG_HWMON)) {
+		struct device *hwmon_dev;
+
+		hwmon_dev = devm_hwmon_device_register_with_info(
+			dev, "grx500_soc", priv, &grx500_hwmon_chip_info, NULL);
+		if (IS_ERR(hwmon_dev))
+			dev_warn(dev, "hwmon registration failed: %ld\n",
+				 PTR_ERR(hwmon_dev));
+	}
 
 	ret = grx500_thermal_read_mc(priv, &temp_mc);
 	if (!ret)

@@ -8,6 +8,7 @@
 
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/hwmon.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -436,6 +437,78 @@ static ssize_t coc_state_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(coc_state);
 
+static ssize_t temp_raw_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct wav500_priv *priv = pci_get_drvdata(to_pci_dev(dev));
+	s32 t[3] = { 0, 0, 0 };
+	int ret;
+
+	ret = wav500_umi_get_temperature(priv, t);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%d %d %d\n", t[0], t[1], t[2]);
+}
+static DEVICE_ATTR_RO(temp_raw);
+
+static umode_t wav500_hwmon_is_visible(const void *drvdata,
+				       enum hwmon_sensor_types type,
+				       u32 attr, int channel)
+{
+	if (type == hwmon_temp && channel == 0 &&
+	    (attr == hwmon_temp_input || attr == hwmon_temp_label))
+		return 0444;
+	return 0;
+}
+
+static int wav500_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			     u32 attr, int channel, long *val)
+{
+	struct wav500_priv *priv = dev_get_drvdata(dev);
+	s32 t[3] = { 0, 0, 0 };
+	int ret;
+
+	if (type != hwmon_temp || attr != hwmon_temp_input || channel != 0)
+		return -EOPNOTSUPP;
+
+	ret = wav500_umi_get_temperature(priv, t);
+	if (ret)
+		return ret;
+
+	/* WAV500 UMI 0x042c returns temperature in degrees C (scaled below if needed) */
+	*val = (long)t[0] * 1000L;
+	return 0;
+}
+
+static int wav500_hwmon_read_string(struct device *dev,
+				    enum hwmon_sensor_types type, u32 attr,
+				    int channel, const char **str)
+{
+	struct wav500_priv *priv = dev_get_drvdata(dev);
+
+	if (type != hwmon_temp || attr != hwmon_temp_label || channel != 0)
+		return -EOPNOTSUPP;
+
+	*str = priv->is_5ghz ? "WAV524 5GHz" : "WAV514 2.4GHz";
+	return 0;
+}
+
+static const struct hwmon_channel_info * const wav500_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL),
+	NULL
+};
+
+static const struct hwmon_ops wav500_hwmon_ops = {
+	.is_visible = wav500_hwmon_is_visible,
+	.read = wav500_hwmon_read,
+	.read_string = wav500_hwmon_read_string,
+};
+
+static const struct hwmon_chip_info wav500_hwmon_chip_info = {
+	.ops = &wav500_hwmon_ops,
+	.info = wav500_hwmon_info,
+};
+
 static int wav500_pci_probe(struct pci_dev *pdev,
 			    const struct pci_device_id *id)
 {
@@ -522,6 +595,18 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	device_create_file(&pdev->dev, &dev_attr_test_ap);
 	device_create_file(&pdev->dev, &dev_attr_coc_enable);
 	device_create_file(&pdev->dev, &dev_attr_coc_state);
+	device_create_file(&pdev->dev, &dev_attr_temp_raw);
+	if (IS_REACHABLE(CONFIG_HWMON)) {
+		struct device *hwmon_dev;
+
+		hwmon_dev = devm_hwmon_device_register_with_info(
+			&pdev->dev,
+			priv->is_5ghz ? "wav500_5g" : "wav500_2g",
+			priv, &wav500_hwmon_chip_info, NULL);
+		if (IS_ERR(hwmon_dev))
+			dev_warn(&pdev->dev, "hwmon registration failed: %ld\n",
+				 PTR_ERR(hwmon_dev));
+	}
 	dev_info(&pdev->dev, "registered cfg80211 wiphy %s (trigger FW boot via sysfs fw_boot)\n",
 		 wiphy_name(wiphy));
 	return 0;
@@ -533,6 +618,7 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 
 	if (!priv)
 		return;
+	device_remove_file(&pdev->dev, &dev_attr_temp_raw);
 	device_remove_file(&pdev->dev, &dev_attr_coc_state);
 	device_remove_file(&pdev->dev, &dev_attr_coc_enable);
 	device_remove_file(&pdev->dev, &dev_attr_test_ap);

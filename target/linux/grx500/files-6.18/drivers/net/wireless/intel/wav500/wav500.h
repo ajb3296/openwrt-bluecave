@@ -314,6 +314,7 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 			  const u8 *tail, size_t tail_len);
 int wav500_umi_calibrate(struct wav500_priv *priv, u8 ch, u8 width);
 int wav500_umi_set_antennas(struct wav500_priv *priv, u8 tx_mask, u8 rx_mask);
+int wav500_umi_get_temperature(struct wav500_priv *priv, s32 temps[3]);
 void wav500_coc_start(struct wav500_priv *priv);
 void wav500_coc_stop(struct wav500_priv *priv);
 int wav500_coc_set_enabled(struct wav500_priv *priv, bool enable);

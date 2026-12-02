@@ -1114,6 +1114,30 @@ int wav500_umi_set_antennas(struct wav500_priv *priv, u8 tx_mask, u8 rx_mask)
 	return 0;
 }
 
+int wav500_umi_get_temperature(struct wav500_priv *priv, s32 temps[3])
+{
+	__le32 req[4] = { 0, 0, 0, 0 };
+	__le32 rsp[4] = { 0, 0, 0, 0 };
+	int ret;
+
+	/* WAV500 FW requires radio_on (SET_RADIO_MODE=1 + CALIBRATE) before
+	 * UMI 0x042c; querying while radio is off triggers MAC_FATAL.
+	 */
+	if (!priv->fw_ready || !priv->radio_on)
+		return -ENODATA;
+
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_GET_TEMPERATURE_REQ,
+				      0, req, sizeof(req), rsp, sizeof(rsp),
+				      5000);
+	if (ret || !priv->fw_ready)
+		return ret ? ret : -ENODATA;
+
+	temps[0] = (s32)le32_to_cpu(rsp[0]);
+	temps[1] = (s32)le32_to_cpu(rsp[1]);
+	temps[2] = (s32)le32_to_cpu(rsp[2]);
+	return 0;
+}
+
 int wav500_umi_set_tx_power_offset(struct wav500_priv *priv, u8 offset)
 {
 	struct device *dev = &priv->pdev->dev;
