@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Default Wi-Fi setup for ASUS Blue Cave on first boot:
+#   - 2.4 GHz: SSID "OpenWrt_2.4G", channel auto, enabled
+#   - 5 GHz:   SSID "OpenWrt_5G",   channel auto, enabled
+
+[ -s /etc/config/wireless ] || /sbin/wifi config
+
+for r in radio0 radio1; do
+	band="$(uci -q get wireless.$r.band)"
+	[ -n "$band" ] || continue
+
+	uci set wireless.$r.channel='auto'
+	uci set wireless.$r.disabled='0'
+
+	case "$band" in
+	2g)
+		uci set wireless.default_$r.ssid='OpenWrt_2.4G'
+		;;
+	5g)
+		uci set wireless.default_$r.ssid='OpenWrt_5G'
+		;;
+	esac
+	uci set wireless.default_$r.disabled='0'
+done
+
+uci commit wireless
+exit 0

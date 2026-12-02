@@ -20,6 +20,7 @@ DEFAULT_PACKAGES += \
 	kmod-nls-cp437 \
 	kmod-nls-iso8859-1 \
 	kmod-nls-utf8 \
+	opkg \
 	uboot-envtools \
 	wifi-scripts \
 	wireless-regdb \
