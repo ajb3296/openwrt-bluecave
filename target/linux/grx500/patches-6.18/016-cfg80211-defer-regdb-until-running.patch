@@ -1,0 +1,26 @@
+From: Blue Cave OpenWrt Bringup
+Subject: [PATCH] cfg80211: defer regulatory.db firmware request until system is running
+
+When cfg80211 is built into the kernel (CONFIG_CFG80211=y),
+late_initcall(regulatory_init_db) runs before the root filesystem is
+mounted. request_firmware_nowait("regulatory.db") fails with -ENOENT,
+falls back to the sysfs user helper before userspace hotplug is alive,
+and times out 60 seconds later with "cfg80211: failed to load
+regulatory.db" while poisoning regdb with ERR_PTR(-ENODATA).
+
+Skip the pre-rootfs firmware request while system_state < SYSTEM_RUNNING
+so the first regulatory query or "iw reg reload" after rootfs mount loads
+/lib/firmware/regulatory.db cleanly without error or timeout.
+
+--- a/net/wireless/reg.c
++++ b/net/wireless/reg.c
+@@ -1059,6 +1059,9 @@ static int query_regdb_file(const char *alpha2)
+ 	if (regdb)
+ 		return query_regdb(alpha2);
+ 
++	if (system_state < SYSTEM_RUNNING)
++		return -ENODATA;
++
+ 	alpha2 = kmemdup(alpha2, 2, GFP_KERNEL);
+ 	if (!alpha2)
+ 		return -ENOMEM;

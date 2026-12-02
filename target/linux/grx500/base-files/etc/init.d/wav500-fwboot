@@ -4,6 +4,9 @@
 START=19
 
 start() {
+	# Load regulatory.db now that rootfs is mounted (cfg80211 is built-in)
+	[ -f /lib/firmware/regulatory.db ] && iw reg reload 2>/dev/null || true
+
 	# Data path stays on the PCI CHI rings (dc_mode=0, the module default).
 	# The DCDP dev2soc fastpath (dc_mode=1) is left disabled: the xRX500
 	# HW_MODE0 consumer is a closed 3.10-only blob (dc_mode0-xrx500.ko) and
