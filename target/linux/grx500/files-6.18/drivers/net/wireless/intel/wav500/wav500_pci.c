@@ -195,7 +195,13 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 
 	priv->fw_ready = false;
 	priv->pre_activated = false;
-	priv->vap_added = false;
+	priv->calibrated = false;
+	for (i = 0; i < WAV500_MAX_VAPS; i++) {
+		if (priv->vifs[i]) {
+			priv->vifs[i]->vap_added = false;
+			priv->vifs[i]->ap_started = false;
+		}
+	}
 	priv->dp_irq_enabled = false;
 	priv->irq_count = 0;
 
@@ -639,9 +645,6 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 				  priv->dp_rings_buf, priv->dp_rings_dma);
 		priv->dp_rings_buf = NULL;
 	}
-	if (priv->beacon_buf)
-		dma_free_coherent(&pdev->dev, priv->beacon_alloc_len,
-				  priv->beacon_buf, priv->beacon_dma);
 	if (priv->cal_buf)
 		dma_free_coherent(&pdev->dev, priv->cal_alloc_len,
 				  priv->cal_buf, priv->cal_dma);

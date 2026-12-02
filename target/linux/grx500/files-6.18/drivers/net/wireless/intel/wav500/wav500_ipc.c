@@ -249,14 +249,23 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					gid, fid, line, ts, p0, p1);
 				priv->fw_ready = false;
 				priv->radio_on = false;
+				priv->calibrated = false;
 				priv->radar_enabled = false;
 				priv->cac_active = false;
 				priv->dp_irq_enabled = false;
-				priv->vap_added = false;
-				if (priv->primary_vif) {
-					priv->primary_vif->ap_started = false;
-					if (priv->primary_vif->ndev)
-						netif_carrier_off(priv->primary_vif->ndev);
+				{
+					int v;
+
+					for (v = 0; v < WAV500_MAX_VAPS; v++) {
+						struct wav500_vif *vif = READ_ONCE(priv->vifs[v]);
+
+						if (vif) {
+							vif->vap_added = false;
+							vif->ap_started = false;
+							if (vif->ndev)
+								netif_carrier_off(vif->ndev);
+						}
+					}
 				}
 				if (priv->man_pending) {
 					priv->man_pending = false;
@@ -898,8 +907,8 @@ int wav500_umi_vap_db_op(struct wav500_priv *priv, u8 vap_id, bool add)
 	st = rsp[2] | ((u16)rsp[3] << 8);
 	dev_info(dev, "UMI VAP_DB_%s(vap=%u) cfm: status=0x%04x\n",
 		 add ? "ADD" : "DEL", vap_id, st);
-	if (st == 0)
-		priv->vap_added = add;
+	if (st == 0 && vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id])
+		priv->vifs[vap_id]->vap_added = add;
 	return st ? -EIO : 0;
 }
 
@@ -1256,25 +1265,30 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 			  const u8 *tail, size_t tail_len)
 {
 	struct device *dev = &priv->pdev->dev;
+	struct wav500_vif *vif;
 	size_t total = head_len + tail_len;
 	u8 req[16] = { };
 	u8 rsp[16] = { };
 	int ret;
 
-	if (!head || !head_len || total > 1024)
+	if (!head || !head_len || total > 1024 || vap_id >= WAV500_MAX_VAPS)
 		return -EINVAL;
 
-	if (!priv->beacon_buf) {
-		priv->beacon_alloc_len = 1024;
-		priv->beacon_buf = dma_alloc_coherent(dev, priv->beacon_alloc_len,
-						      &priv->beacon_dma, GFP_KERNEL);
-		if (!priv->beacon_buf)
+	vif = priv->vifs[vap_id];
+	if (!vif)
+		return -ENODEV;
+
+	if (!vif->beacon_buf) {
+		vif->beacon_alloc_len = 1024;
+		vif->beacon_buf = dma_alloc_coherent(dev, vif->beacon_alloc_len,
+						     &vif->beacon_dma, GFP_KERNEL);
+		if (!vif->beacon_buf)
 			return -ENOMEM;
 	}
 
-	memcpy(priv->beacon_buf, head, head_len);
+	memcpy(vif->beacon_buf, head, head_len);
 	if (tail && tail_len)
-		memcpy((u8 *)priv->beacon_buf + head_len, tail, tail_len);
+		memcpy((u8 *)vif->beacon_buf + head_len, tail, tail_len);
 	wmb();
 
 	{
@@ -1301,7 +1315,7 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 			}
 			p += elen;
 		}
-		put_unaligned_le32((u32)priv->beacon_dma, &req[0]);
+		put_unaligned_le32((u32)vif->beacon_dma, &req[0]);
 		put_unaligned_le16((u16)head_len, &req[4]);
 		put_unaligned_le16((u16)after_tim1, &req[6]);
 		put_unaligned_le16((u16)after_tim2, &req[8]);
@@ -1319,7 +1333,7 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 	}
 
 	dev_dbg(dev, "UMI SET_BEACON(vap=%u dma=%pad len=%zu+%zu) cfm: status=%u\n",
-		vap_id, &priv->beacon_dma, head_len, tail_len, rsp[13]);
+		vap_id, &vif->beacon_dma, head_len, tail_len, rsp[13]);
 	return rsp[13] ? -EIO : 0;
 }
 
@@ -1510,7 +1524,7 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 	if (ret)
 		return ret;
 
-	if (!priv->vap_added) {
+	if (!priv->vifs[0] || !priv->vifs[0]->vap_added) {
 		ret = wav500_umi_vap_db_op(priv, 0, true);
 		if (ret)
 			return ret;

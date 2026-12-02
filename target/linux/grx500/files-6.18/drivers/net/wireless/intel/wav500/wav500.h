@@ -33,6 +33,7 @@
 #define WAV500_RX_BUF_SIZE	2048
 #define WAV500_BSS_BUF_SIZE	2448
 #define WAV500_MAX_STAS		32
+#define WAV500_MAX_VAPS		4
 
 struct wav500_hd {
 	__le32 w[5];
@@ -60,6 +61,7 @@ struct wav500_dp_ring {
 	dma_addr_t tx_dmas[WAV500_DP_RING_SIZE];
 	u64 cookies[WAV500_DP_RING_SIZE];
 	u16 tx_lens[WAV500_DP_RING_SIZE];
+	u8 tx_vaps[WAV500_BSS_RING_SIZE];
 };
 
 #define WAV500_MAX_SURVEY_CHANS	32
@@ -117,7 +119,11 @@ struct wav500_vif {
 	struct net_device *ndev;
 	struct wav500_priv *priv;
 	u8 vap_id;
+	bool vap_added;
 	bool ap_started;
+	void *beacon_buf;
+	dma_addr_t beacon_dma;
+	size_t beacon_alloc_len;
 };
 
 struct wav500_chi {
@@ -148,7 +154,10 @@ struct wav500_chi {
 struct wav500_priv {
 	struct pci_dev *pdev;
 	struct wiphy *wiphy;
+	struct net_device *napi_dev;
 	struct wav500_vif *primary_vif;
+	struct wav500_vif *vifs[WAV500_MAX_VAPS];
+	u8 open_vifs;
 	void __iomem *bar0;
 	resource_size_t bar0_len;
 	u8 radio_idx;		/* 0 = 2.4GHz (domain 0), 1 = 5GHz (domain 1) */
@@ -171,10 +180,7 @@ struct wav500_priv {
 	bool fw_ready;
 	bool irq_requested;
 	bool pre_activated;
-	bool vap_added;
-	void *beacon_buf;
-	dma_addr_t beacon_dma;
-	size_t beacon_alloc_len;
+	bool calibrated;
 	void *cal_buf;
 	dma_addr_t cal_dma;
 	size_t cal_alloc_len;

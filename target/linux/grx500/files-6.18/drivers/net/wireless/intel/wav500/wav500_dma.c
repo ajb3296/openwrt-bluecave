@@ -282,7 +282,7 @@ static void wav500_sta_touch_tx(struct wav500_priv *priv, u16 sid, u32 len)
 	}
 }
 
-static void wav500_sta_touch_rx(struct wav500_priv *priv, const u8 *mac, u32 len)
+static int wav500_sta_touch_rx(struct wav500_priv *priv, const u8 *mac, u32 len)
 {
 	int i;
 
@@ -296,9 +296,10 @@ static void wav500_sta_touch_rx(struct wav500_priv *priv, const u8 *mac, u32 len
 			s->rx_packets++;
 			u64_stats_add(&s->rx_bytes, len);
 			u64_stats_update_end(&s->rx_syncp);
-			return;
+			return s->vap_id;
 		}
 	}
+	return -1;
 }
 
 static void wav500_sta_touch_rssi(struct wav500_priv *priv, const u8 *mac,
@@ -315,14 +316,24 @@ static void wav500_sta_touch_rssi(struct wav500_priv *priv, const u8 *mac,
 	}
 }
 
-/* Resolve the netdev for a station's vap_id; fall back to the primary vif. */
+/* Resolve the vif/netdev for a vap_id; fall back to the primary vif. */
+static struct wav500_vif *wav500_vif_by_vap(struct wav500_priv *priv, u8 vap_id)
+{
+	struct wav500_vif *vif;
+
+	if (vap_id < WAV500_MAX_VAPS) {
+		vif = READ_ONCE(priv->vifs[vap_id]);
+		if (vif && vif->ndev)
+			return vif;
+	}
+	return READ_ONCE(priv->primary_vif);
+}
+
 static struct net_device *wav500_vif_ndev_by_vap(struct wav500_priv *priv,
 						 u8 vap_id)
 {
-	struct wav500_vif *vif = priv->primary_vif;
+	struct wav500_vif *vif = wav500_vif_by_vap(priv, vap_id);
 
-	if (vif && vif->vap_id == vap_id && vif->ndev)
-		return vif->ndev;
 	return vif ? vif->ndev : NULL;
 }
 
@@ -736,11 +747,18 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 				     const u8 *data, size_t len,
 				     bool use_gro)
 {
-	struct wav500_vif *vif = priv->primary_vif;
+	struct wav500_vif *vif;
 	struct net_device *ndev;
 	struct sk_buff *skb;
+	int vap_id;
 
-	if (!vif || !vif->ndev || len < ETH_HLEN || len > WAV500_RX_BUF_SIZE)
+	if (len < ETH_HLEN || len > WAV500_RX_BUF_SIZE)
+		return;
+
+	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len);
+	vif = (vap_id >= 0) ? wav500_vif_by_vap(priv, (u8)vap_id) :
+			      READ_ONCE(priv->primary_vif);
+	if (!vif || !vif->ndev)
 		return;
 	ndev = vif->ndev;
 
@@ -755,8 +773,6 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 	ndev->stats.rx_packets++;
 	ndev->stats.rx_bytes += len;
 	priv->rx_data_count++;
-	if (len >= 2 * ETH_ALEN)
-		wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len);
 	if (use_gro)
 		napi_gro_receive(&priv->napi, skb);
 	else
@@ -873,12 +889,47 @@ static void wav500_drain_bss_rx(struct wav500_priv *priv)
 						cfg80211_put_bss(priv->wiphy, bss);
 					}
 				} else {
-					cfg80211_rx_mgmt(&vif->wdev,
-							 priv->cur_freq ? priv->cur_freq :
-							 (priv->is_5ghz ? 5180 : 2437),
-							 ((int)rssi - 65) * 100,
-							 buf + WAV500_BSS_RX_HDR_LEN,
-							 flen, 0);
+					const u8 *f = buf + WAV500_BSS_RX_HDR_LEN;
+					u32 freq = priv->cur_freq ? priv->cur_freq :
+						   (priv->is_5ghz ? 5180 : 2437);
+					int sig_mbm = ((int)rssi - 65) * 100;
+
+					if (flen >= 24 && is_broadcast_ether_addr(f + 4)) {
+						int v;
+
+						for (v = 0; v < WAV500_MAX_VAPS; v++) {
+							struct wav500_vif *tv =
+								READ_ONCE(priv->vifs[v]);
+
+							if (tv && tv->ap_started)
+								cfg80211_rx_mgmt(&tv->wdev, freq,
+										 sig_mbm, f, flen, 0);
+						}
+					} else {
+						struct wav500_vif *target = NULL;
+
+						if (flen >= 24) {
+							int v;
+
+							for (v = 0; v < WAV500_MAX_VAPS; v++) {
+								struct wav500_vif *tv =
+									READ_ONCE(priv->vifs[v]);
+
+								if (!tv || !tv->ndev)
+									continue;
+								if (ether_addr_equal(tv->ndev->dev_addr, f + 4) ||
+								    ether_addr_equal(tv->ndev->dev_addr, f + 16)) {
+									target = tv;
+									break;
+								}
+							}
+						}
+						if (!target)
+							target = READ_ONCE(priv->primary_vif);
+						if (target)
+							cfg80211_rx_mgmt(&target->wdev, freq,
+									 sig_mbm, f, flen, 0);
+					}
 				}
 			}
 		}
@@ -902,7 +953,6 @@ static void wav500_drain_bss_rx(struct wav500_priv *priv)
 static void wav500_drain_bss_tx(struct wav500_priv *priv)
 {
 	struct wav500_dp_ring *ring = &priv->bss_tx_ring;
-	struct wav500_vif *vif = priv->primary_vif;
 	u32 pending = wav500_ring_get_hds(priv, ring);
 	u32 consumed = 0;
 	u32 budget = min_t(u32, pending, ring->count);
@@ -929,6 +979,8 @@ static void wav500_drain_bss_tx(struct wav500_priv *priv)
 		if (idx < ring->count) {
 			u64 cookie = ring->cookies[idx];
 			u16 flen = ring->tx_lens[idx];
+			u8 vap_id = ring->tx_vaps[idx];
+			struct wav500_vif *vif = wav500_vif_by_vap(priv, vap_id);
 			const u8 *fbuf = (const u8 *)ring->buf_pool +
 					 idx * ring->buf_stride;
 
@@ -1083,10 +1135,16 @@ static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 				    fw_hds, total_consumed, ring->read_idx);
 
 	/* Break the data-TX flow-control lost-wakeup (O(1) via in_use_cnt). */
-	if (priv->primary_vif && priv->primary_vif->ndev &&
-	    netif_queue_stopped(priv->primary_vif->ndev) &&
-	    READ_ONCE(ring->in_use_cnt) < ring->count)
-		netif_wake_queue(priv->primary_vif->ndev);
+	if (READ_ONCE(ring->in_use_cnt) < ring->count) {
+		int v;
+
+		for (v = 0; v < WAV500_MAX_VAPS; v++) {
+			struct wav500_vif *vif = READ_ONCE(priv->vifs[v]);
+
+			if (vif && vif->ndev && netif_queue_stopped(vif->ndev))
+				netif_wake_queue(vif->ndev);
+		}
+	}
 }
 
 int wav500_napi_poll(struct napi_struct *napi, int budget)
@@ -1153,6 +1211,7 @@ static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
 	set_bit(slot, ring->in_use);
 	ring->cookies[slot] = cookie;
 	ring->tx_lens[slot] = (u16)len;
+	ring->tx_vaps[slot] = vap_id;
 
 	memcpy((u8 *)ring->buf_pool + slot * ring->buf_stride, buf, len);
 	dma = ring->buf_pool_dma + slot * ring->buf_stride;
