@@ -1,0 +1,30 @@
+From: OpenWrt GRX500 bringup <openwrt-devel@lists.openwrt.org>
+Subject: [PATCH] MIPS: intel-mips: do not program the CM REGn window on GRX350
+
+plat_enable_iocoherency() programs the legacy Coherence Manager REG0
+window (base 0xa0000000, target IOCU1) for the MPE. That register only
+exists on the oldest CM implementations; on the GRX350 the vendor boot
+chain leaves it unset and the write takes the core down before earlycon
+is registered (the board resets ~5 s after "Starting kernel ..." with no
+further output, consistent with the U-Boot watchdog).
+
+The MPE window is not needed for Ethernet bringup; drop the two writes
+and keep IOCU detection.
+
+
+--- a/arch/mips/intel-mips/prom.c
++++ b/arch/mips/intel-mips/prom.c
+@@ -78,9 +78,10 @@
+ 
+ 	/* Nothing special needs to be done to enable coherency */
+ 	pr_info("Coherence Manager IOCU detected\n");
+-	/* Second IOCU for MPE or other master access register */
+-	write_gcr_reg0_base(0xa0000000);
+-	write_gcr_reg0_mask(0xf8000000 | CM_GCR_REGn_MASK_CMTGT_IOCU1);
++	/*
++	 * The legacy REGn window does not exist on this SoC's CM; writing
++	 * it faults.  The vendor boot chain never programs it either.
++	 */
+ 	return 1;
+ }
+ 

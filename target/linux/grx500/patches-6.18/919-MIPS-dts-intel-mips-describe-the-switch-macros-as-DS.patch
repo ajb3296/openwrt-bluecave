@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Grische <github@grische.xyz>
+Date: Mon, 10 Aug 2026 09:08:49 +0000
+Subject: MIPS: dts: intel-mips: describe the switch macros as DSA switches
+
+Describe the hardware. Each macro is a DSA switch: a port per
+front-panel socket carrying its label, a CPU port pointing at the conduit
+the die wires it to, the MDIO bus and the firmware loader as children with
+no window of their own, and one child per integrated PHY holding the
+offset of its firmware address register pair and the reset line the loader
+holds it on. The two macros are two trees, because a conduit carries
+exactly one CPU port and nothing forwards between the macros in hardware,
+so a bridge spanning both would blackhole. The manager names its eleven
+windows, its interrupts and its pools, and the two conduits are children
+of it: a conduit owns no register of its own, and there is one per macro.
+The DMA controllers keep a window and an interrupt, and nothing else,
+because nothing else about them is board data.
+
+The window the vendor device tree calls sbim is not carried over. Nothing
+maps it, nothing reads it, and no register description for its address
+exists in the vendor sources, so it cannot be named; the binding says the
+same.
+
+Front-panel LAN-N reaches switch port 6-N. The board wires the sockets in
+the opposite order to the port numbering and these labels are the only
+record of it. The fifth PHY, on the die variant that has one, carries the
+socket on the second macro, whose port is numbered 15 while its PHY
+answers at address 1.
+
+Every PHY node spells out its identifier, 0xd565a409 on every core, so
+the PHY device is created from the device tree alone. These cores answer
+their identification registers before the firmware the SoC loads into
+them has finished booting, and a bus scan could sample a core that is
+only half awake.
+
+The manager's standard and jumbo segment pools are no-map reservations
+at 0x23800000 and 0x24a00000, ending at 0x25200000, and the manager
+names them std-pool and jumbo-pool. Both have to lie inside the
+manager's bus-master window, so every board that includes seale_avm.dtsi
+has to declare memory up to 0x25200000, and each of the three does.
+
+Each PHY child names two reset cells, the request bit and the status bit,
+and on this SoC those are different numbers. RCU_RST_STAT is a remap of
+RCU_RST_REQ rather than a mirror of it, so a second cell that repeats the
+first watches an unrelated bit and can only ever time out. The per-domain
+map is spelled out at the reset controller node, and the five integrated
+PHY lines take their status bits from it: request 29 reports in 28, 28 in
+23, 26 in 22, 25 in 25, and the fifth core's request bit 31 reports in 30
+- bit 31 of the status word being the watchdog reset cause, which has no
+request counterpart at all.
+
+The reset map at the reset controller gains a row for each of the five
+integrated PHY lines, named by the gphy@ child that holds it. Its note
+on the two reset causes now says that neither is the status of the line
+whose request bit sits at the same index.
+
+Assisted-by: Claude:claude-opus-5
+Signed-off-by: Grische <github@grische.xyz>
+
+diff --git a/arch/mips/boot/dts/intel-mips/xrx500.dtsi b/arch/mips/boot/dts/intel-mips/xrx500.dtsi
+index 22e1c4f100c8..34262d6ac90f 100644
+--- a/arch/mips/boot/dts/intel-mips/xrx500.dtsi
++++ b/arch/mips/boot/dts/intel-mips/xrx500.dtsi
+@@ -112,14 +112,20 @@ chiptop: syscon@16080000 {
+ 	 *	pcie_phy0			12	24
+ 	 *	pcie_phy1			13	11
+ 	 *	pcie_phy2			10	10
++	 *	gphy@f8a			29	28
++	 *	gphy@f8e			28	23
++	 *	gphy@f92			26	22
++	 *	gphy@f96			25	25
++	 *	gphy@f9a (GRX550 only)		31	30
+ 	 *
+ 	 * Two positions in RCU_RST_STAT are reset *causes* rather than line
+-	 * statuses, and neither has a request counterpart: bit 31 is the
+-	 * watchdog, which the watchdog node below reads through this same
+-	 * syscon, and bit 29 is the global software reset that the reboot
+-	 * node requests with RCU_RST_REQ bit 30. Bit 31 therefore means one
+-	 * thing in the request register -- the fifth GPHY's line -- and
+-	 * something else entirely in the status register.
++	 * statuses, and neither is the status of the line whose request bit
++	 * sits at the same index: bit 31 is the watchdog, which the watchdog
++	 * node below reads through this same syscon, and bit 29 is the global
++	 * software reset that the reboot node requests with RCU_RST_REQ bit
++	 * 30. Bit 31 therefore means one thing in the request register -- the
++	 * fifth GPHY's line -- and something else entirely in the status
++	 * register.
+ 	 */
+ 	rcu: rcu@16000000 {
+ 		compatible = "lantiq,xrx200-rcu", "simple-mfd", "syscon";
+@@ -255,6 +261,168 @@ ebu_nand: nand-controller@16f00000 {
+ 		status = "disabled";
+ 	};
+ 
++	/*
++	 * The two GSWIP-3.0 switch macros. One window each covers the switch
++	 * core, the macro's top block and the packet MAC, so the MDIO bus and
++	 * the loader for the integrated PHYs are children with no window of
++	 * their own.
++	 *
++	 * Two trees rather than two switches in one tree: a conduit carries
++	 * exactly one CPU port, and nothing forwards between the macros in
++	 * hardware, so a bridge spanning both would blackhole.
++	 *
++	 * dma-noncoherent is not decoration. The PHY cores fetch their
++	 * firmware without taking part in the platform's cache coherence, so
++	 * the staged image has to be written back before they are released.
++	 */
++	gswl: switch@1c000000 {
++		compatible = "lantiq,xrx500-gswip";
++		reg = <0x1c000000 0x4000>;
++		dsa,member = <0 0>;
++		dma-noncoherent;
++		status = "disabled";
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			/*
++			 * The CPU port. Which conduit it reaches is on the die
++			 * and not on the board: this macro's frames leave over
++			 * the second pair of DMA controllers and no other.
++			 */
++			port@0 {
++				reg = <0>;
++				phy-mode = "internal";
++				ethernet = <&conduit_lan>;
++
++				fixed-link {
++					speed = <1000>;
++					full-duplex;
++				};
++			};
++		};
++	};
++
++	gswr: switch@1a000000 {
++		compatible = "lantiq,xrx500-gswip-r";
++		reg = <0x1a000000 0x4000>;
++		dsa,member = <1 0>;
++		dma-noncoherent;
++		status = "disabled";
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++				phy-mode = "internal";
++				ethernet = <&conduit_wan>;
++
++				fixed-link {
++					speed = <1000>;
++					full-duplex;
++				};
++			};
++		};
++	};
++
++	/*
++	 * Packet buffer manager. It owns the segment pools every packet on the
++	 * datapath is held in, the enqueue and dequeue managers, the traffic
++	 * manager between them, and the table binding an endpoint to a queue.
++	 * Both switch macros and all four DMA controllers draw from it.
++	 *
++	 * A conduit is a processor's end of one macro's datapath and owns no
++	 * window of its own, so it is a child of this node. There are two of
++	 * them because a conduit carries exactly one CPU port.
++	 */
++	cbm: ethernet@1e700000 {
++		compatible = "lantiq,xrx500-cbm";
++		reg = <0x1e700000 0x1000>,    /* tmu      */
++		      <0x1e710000 0x10000>,   /* cbm      */
++		      <0x1e720000 0x4000>,    /* qidt     */
++		      <0x1e750000 0x400>,     /* qeqcnt   */
++		      <0x1e750800 0x400>,     /* qdqcnt   */
++		      <0x1e760000 0x10000>,   /* ls       */
++		      <0x1e780000 0x20000>,   /* eqm      */
++		      <0x1e7c0000 0x30000>,   /* dqm      */
++		      <0x1e800000 0x100000>,  /* fsqm0    */
++		      <0x1e900000 0x100000>,  /* fsqm1    */
++		      <0x1e500000 0x100000>;  /* dma-desc */
++		reg-names = "tmu", "cbm", "qidt", "qeqcnt", "qdqcnt", "ls",
++			    "eqm", "dqm", "fsqm0", "fsqm1", "dma-desc";
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_SHARED 174 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 178 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 179 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 180 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 181 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "cbm", "ls0", "ls1", "ls2", "ls3";
++		clocks = <&cgu CLK_CBM>, <&cgu GCLK_CBM>;
++		clock-names = "freq", "cbm";
++		#address-cells = <1>;
++		#size-cells = <0>;
++		status = "disabled";
++
++		conduit_lan: ethernet@0 {
++			compatible = "lantiq,xrx500-conduit";
++			reg = <0>;
++			lantiq,transmit-dma = <&dma2tx>;
++			lantiq,receive-dma = <&dma2rx>;
++		};
++
++		/*
++		 * The second macro carries a front-panel socket only on the
++		 * die variant that wires one, so its conduit is left to the
++		 * board files to enable.
++		 */
++		conduit_wan: ethernet@1 {
++			compatible = "lantiq,xrx500-conduit";
++			reg = <1>;
++			lantiq,transmit-dma = <&dma1tx>;
++			lantiq,receive-dma = <&dma1rx>;
++			status = "disabled";
++		};
++	};
++
++	/*
++	 * The four packet DMA controllers, a transmit and a receive one for
++	 * each switch macro. Their channels are hard-bound to a macro and to a
++	 * port of the buffer manager, so they offer nothing to an arbitrary
++	 * consumer and are reached through the phandle of the endpoint that
++	 * uses them. How each instance arbitrates, bursts, polls and places
++	 * its descriptors is fixed by the die and belongs to the driver.
++	 */
++	dma1tx: dma@1a100000 {
++		compatible = "lantiq,xrx500-dma";
++		reg = <0x1a100000 0x10000>;
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_SHARED 65 IRQ_TYPE_LEVEL_HIGH>;
++	};
++
++	dma1rx: dma@1a200000 {
++		compatible = "lantiq,xrx500-dma";
++		reg = <0x1a200000 0x10000>;
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_SHARED 66 IRQ_TYPE_LEVEL_HIGH>;
++	};
++
++	dma2tx: dma@1c100000 {
++		compatible = "lantiq,xrx500-dma";
++		reg = <0x1c100000 0x10000>;
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_SHARED 67 IRQ_TYPE_LEVEL_HIGH>;
++	};
++
++	dma2rx: dma@1c200000 {
++		compatible = "lantiq,xrx500-dma";
++		reg = <0x1c200000 0x10000>;
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_SHARED 68 IRQ_TYPE_LEVEL_HIGH>;
++	};
++
+ 	/*
+ 	 * Three independent Synopsys DesignWare root complexes, each with its
+ 	 * own serdes PHY and its own chip-top byte-swap configuration.

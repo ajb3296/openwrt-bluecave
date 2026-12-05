@@ -9,7 +9,10 @@ ifeq ($(SUBTARGET),)
 endif
 endif
 
-KERNEL_LOADADDR := 0xa0020000
+# arch/mips/intel-mips/Platform links the kernel at 0xffffffff80500000 when
+# EVA is enabled (physical 0x500000); the uImage load address must match it,
+# otherwise the entry-point jump lands outside the loaded payload.
+KERNEL_LOADADDR := 0xa0500000
 
 define Build/grx500-uImage
 	ENTRY=$$($(TARGET_CROSS)readelf -h $(if $(findstring initramfs,$@),$(KDIR)/vmlinux-initramfs.elf,$(KDIR)/vmlinux.elf) | awk '/Entry point address:/ {print $$4}' | sed 's/^0x60/0xa0/; s/^0x80/0xa0/'); \
@@ -35,7 +38,7 @@ define Device/asus_blue-cave
   DEVICE_VENDOR := ASUS
   DEVICE_MODEL := Blue Cave
   DEVICE_DTS := grx350_asus_bluecave
-  DEVICE_PACKAGES := kmod-ath3k
+  DEVICE_PACKAGES := kmod-ath3k kmod-dsa-lantiq-gswip-xrx500 xrx500-phy11g-firmware
   BLOCKSIZE := 128k
   PAGESIZE := 2048
   UBINIZE_OPTS := -E 5

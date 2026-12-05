@@ -28,7 +28,7 @@ Required files:
 - `cal_wlan0.bin` *(per-device 2.4 GHz calibration from your router's `calibration` MTD / stock firmware)*
 - `cal_wlan1.bin` *(per-device 5 GHz calibration from your router's `calibration` MTD / stock firmware)*
 
-> **Note**: Ethernet GPHY firmware is loaded directly from factory NAND partition `mtd3` (`gphyfirmware`) at runtime, so no GPHY blob needs to be placed in `lib/firmware/`.
+> **Note**: Ethernet GPHY firmware ships as a build package (`xrx500-phy11g-firmware`, installed to `lib/firmware/lantiq/xrx500-phy-fw.bin`) and is loaded by the switch driver at boot, so no GPHY blob needs to be placed in `lib/firmware/`. The stock `gphyfirmware` NAND partition is no longer used.
 
 ---
 
