@@ -17,7 +17,7 @@
 START=99
 
 # 4-core IRQ + RPS layout (MIPS 1004K, 4 VPEs: CPU0..CPU3):
-#   CPU0 (mask 1): grx500-ports (eth0/WAN/LAN CBM NAPI)
+#   CPU0 (mask 1): CBM/HDMA (eth0/eth1 WAN/LAN datapath IRQs)
 #   CPU1 (mask 2): 2.4GHz wav500 IRQ + NAPI
 #   CPU2 (mask 4): 5GHz wav500 IRQ + NAPI
 #   CPU3 (mask 8): dedicated RPS/flowtable/TCP steering + shared across idle CPUs
@@ -25,7 +25,7 @@ mask=e
 
 pin_irqs() {
 	local irq idx=0
-	for irq in $(awk '/grx500-ports/ { sub(/:$/, "", $1); print $1 }' /proc/interrupts); do
+	for irq in $(awk '/cbm_isr_0|dma[12][rt]x/ { sub(/:$/, "", $1); print $1 }' /proc/interrupts); do
 		echo 1 > "/proc/irq/$irq/smp_affinity" 2>/dev/null
 	done
 	for irq in $(awk '/wav500/ { sub(/:$/, "", $1); print $1 }' /proc/interrupts); do
