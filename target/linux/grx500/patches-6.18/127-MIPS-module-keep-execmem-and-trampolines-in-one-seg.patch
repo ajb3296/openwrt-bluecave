@@ -1,0 +1,125 @@
+From: Blue Cave OpenWrt Bringup <none>
+Subject: [PATCH] mips: module: keep execmem and trampolines within one segment
+
+With the EVA mapped kernel (PAGE_OFFSET in kuseg) the linear space spans
+two 256 MiB segments, but a J or JAL only reaches within its own.
+The 24K-era allocator happily put module code wherever the buddy offered
+it, and the PLT tables were kmalloc()/vmalloc()d without regard for the
+segment of the code jumping to them: once page cache filled the low
+segment, a module landed in the second one, its R_MIPS_26 relocations
+were patched to a trampoline folded into the wrong segment, and the
+first kernel call through it jumped into garbage.
+
+Keep physically mapped execmem (module code and the phys PLT table) in
+the segment that starts at PAGE_OFFSET, and pin the vmalloc fallback and
+the virt PLT table to the first vmalloc segment with the range the
+erratum work already computed. On INTEL_MIPS, ZONE_DMA is sized to the
+first 256 MiB of DRAM ([PAGE_OFFSET, PAGE_OFFSET + SZ_256M)), so pass
+GFP_DMA directly to alloc_pages() instead of draining ZONE_NORMAL into
+the skipped list on every module load. is_phys_addr() must accept the
+mapped linear range, or arch_execmem_free() vfree()s linear pages and
+remove_vm_area() warns.
+
+---
+--- a/arch/mips/kernel/module.c
++++ b/arch/mips/kernel/module.c
+@@ -129,6 +129,18 @@
+ 	       ((unsigned long)ptr & (SZ_256M - 1)) < SZ_32K;
+ }
+ 
++/*
++ * With the EVA mapped kernel the linear space spans two 256 MiB segments,
++ * but a J or JAL only reaches within its own. Keep physically mapped
++ * module code inside the segment that starts at PAGE_OFFSET, the one the
++ * kernel itself was linked into; anything allocated above it could not
++ * call the kernel, nor reach its trampoline table.
++ */
++static bool in_execmem_segment(void *ptr, unsigned long size)
++{
++	return (unsigned long)ptr - PAGE_OFFSET + size <= SZ_256M;
++}
++
+ #ifndef MODULES_VADDR
+ static void *alloc_phys(unsigned long size)
+ {
+@@ -136,15 +148,23 @@
+ 	struct page *page;
+ 	struct page *p;
+ 	LIST_HEAD(skipped);
++	gfp_t gfp = GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN | __GFP_THISNODE;
+ 
+ 	size = PAGE_ALIGN(size);
+ 	order = get_order(size);
+ 
++	if (IS_ENABLED(CONFIG_INTEL_MIPS) && IS_ENABLED(CONFIG_ZONE_DMA))
++		gfp |= GFP_DMA;
++
+ 	/* hold the blocks that start there, or they would be offered again */
+ 	while (1) {
+-		page = alloc_pages(GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN |
+-				__GFP_THISNODE, order);
+-		if (!page || !in_first_32k(page_address(page)))
++		void *va;
++
++		page = alloc_pages(gfp, order);
++		if (!page)
++			break;
++		va = page_address(page);
++		if (!in_first_32k(va) && in_execmem_segment(va, size))
+ 			break;
+ 		list_add(&page->lru, &skipped);
+ 	}
+@@ -192,9 +212,7 @@
+ 	unsigned long start = PAGE_ALIGN(VMALLOC_START + SZ_32K);
+ 	unsigned long end = min(ALIGN(start, SZ_256M), VMALLOC_END);
+ 
+-	if (!cpu_has_epc_erratum())
+-		return vmalloc(size);
+-
++	/* the J26 trampolines must share a segment with the module */
+ 	return __vmalloc_node_range(size, 1, start, end, GFP_KERNEL,
+ 				    PAGE_KERNEL, 0, NUMA_NO_NODE,
+ 				    __builtin_return_address(0));
+@@ -221,6 +239,9 @@
+ {
+ #ifdef CONFIG_64BIT
+ 	return (KSEGX((unsigned long)ptr) == CKSEG0);
++#elif defined(CONFIG_EVA)
++	return ((unsigned long)ptr >= PAGE_OFFSET &&
++		(unsigned long)ptr < (unsigned long)high_memory);
+ #else
+ 	return (KSEGX(ptr) == KSEG0);
+ #endif
+@@ -241,17 +262,32 @@
+ {
+ 	void *ptr;
+ 
++#ifndef MODULES_VADDR
++	/*
++	 * the trampolines must sit in the segment of the code that jumps
++	 * to them: the same allocators as for the module itself
++	 */
++	if (phys)
++		ptr = alloc_phys(size);
++	else
++		ptr = alloc_virt(size);
++#else
+ 	if (phys)
+ 		ptr = kmalloc(size, GFP_KERNEL);
+ 	else
+ 		ptr = vmalloc(size);
++#endif
+ 	return ptr;
+ }
+ 
+ static void __module_free(void *ptr)
+ {
+ 	if (is_phys_addr(ptr))
++#ifndef MODULES_VADDR
++		free_phys(ptr);
++#else
+ 		kfree(ptr);
++#endif
+ 	else
+ 		vfree(ptr);
+ }

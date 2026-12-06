@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Date: Sat, 06 Dec 2026 00:00:00 +0100
+Subject: [PATCH] MIPS: intel-mips: place the kernel in the mapped kuseg segment
+
+The mach-intel-mips port boots with the vendor's EVA segment macro but
+links and maps the kernel as if it were in KSEG0: PAGE_OFFSET is
+0x80000000 and the link address is 0x80500000, the vendor Platform
+file's CONFIG_EVA_LEGACY line. KSEG0 stays an unmapped identity
+aperture under that macro, so kernel VA 0x80000000+X reaches physical
+0x80000000+X, and the SoC decodes DDR there only for X below 224 MiB;
+everything higher aliases into the 0x00000000 aperture or lands on
+peripheral space. A 480 MiB memory node therefore puts the linear map
+over register space: a module allocated at physical 0x30e2d000 executed
+garbage and panicked with "Reserved instruction" at epc 0x90fabbc8.
+
+The vendor's own 1 GiB map -- the CONFIG_EVA_1GB line in
+arch/mips/intel-mips/Platform, kept commented out -- programs SegCtl so
+that kuseg VA 0x60000000+X is mapped onto physical 0x20000000+X, which
+is exactly where the DDR sits and where the PSU decodes every chip
+offset up to 480 MiB. That map is proven on this silicon: the 72e3a83
+build of this tree booted it with the full 480 MiB (Memory:
+444472K/491520K, _stext 0x60020000, System RAM 20020000-3dffffff,
+modules loading at 0x62-0x63xxxxxx) and ran it as the production
+configuration.
+
+Take the vendor's 1 GiB constants: PAGE_OFFSET 0x60000000, fixmap at
+the top of KSEG2, link 0x60020000. The KSEG1 uncached DRAM alias that
+patches 011 and 123 bound (physical 0x20000000-0x2fffffff) is unchanged:
+the vendor macro's SegCtl1 maps kseg1 onto the same aperture, so the
+coherent-allocation bound still describes exactly the first 256 MiB of
+DRAM.
+
+Program the segmentation registers with the values from the proven
+72e3a83 macro, verbatim: SegCtl0 0x00280a0a, SegCtl1 0x0408020a,
+SegCtl2 0x00380048, each taking Config.CCA inserted as the old macro
+did (bits 16-18 for SegCtl0/1, bits 0-2 for SegCtl2). The PC-relative
+hazard-barrier trampoline of patch 122 replaces the old macro's
+"jal mips_ihb", which only worked because the image happened to be
+reachable through the low alias at that moment.
+
+The secondary CPUs are unaffected: the firmware mailbox of patch 806
+hands them a kernel VA (&smp_bootstrap), and the firmware map, like the
+old build's, reaches 0x60000000+X.
+
+--- a/arch/mips/include/asm/mach-intel-mips/spaces.h
++++ b/arch/mips/include/asm/mach-intel-mips/spaces.h
+@@ -9,13 +9,13 @@
+ #ifndef _ASM_INTEL_MIPS_SPACES_H
+ #define _ASM_INTEL_MIPS_SPACES_H
+ 
+-#define PAGE_OFFSET             _AC(0x80000000, UL)
++#define PAGE_OFFSET		_AC(0x60000000, UL)
+ #define PHYS_OFFSET             _AC(0x20000000, UL)
+ 
+ /* No Highmem Support */
+ #define HIGHMEM_START		_AC(0xffff0000, UL)
+ 
+-#define FIXADDR_TOP		((unsigned long)(long)(int)0xcffe0000)
++#define FIXADDR_TOP		((unsigned long)(long)(int)0xdffe0000)
+ 
+ #include <asm/mach-generic/spaces.h>
+ #endif /* __ASM_INTEL_MIPS_SPACES_H */
+--- a/arch/mips/intel-mips/Platform
++++ b/arch/mips/intel-mips/Platform
+@@ -14,7 +14,7 @@
+ #	ifdef CONFIG_EVA_LEGACY
+ #		load-$(CONFIG_LANTIQ)		= 0xffffffff80500000
+ #	endif
+-	load-$(CONFIG_INTEL_MIPS)		= 0xffffffff80500000
++	load-$(CONFIG_INTEL_MIPS)		= 0xffffffff60020000
+ else
+ 	load-$(CONFIG_INTEL_MIPS)		= 0xffffffff80020000
+ endif
+--- a/arch/mips/include/asm/mach-intel-mips/kernel-entry-init.h
++++ b/arch/mips/include/asm/mach-intel-mips/kernel-entry-init.h
+@@ -46,36 +46,19 @@
+ 	 */
+ 	mfc0    t1, CP0_CONFIG
+ 	andi    t1, 0x7 /* CCA */
+-	move    t2, t1
+-	ins     t2, t1, 16, 3
+-	/* SegCtl0 */
+-	li      t0, ((MIPS_SEGCFG_UK << MIPS_SEGCFG_AM_SHIFT) |               \
+-		(5 << MIPS_SEGCFG_PA_SHIFT) | (2 << MIPS_SEGCFG_C_SHIFT) |    \
+-		(1 << MIPS_SEGCFG_EU_SHIFT)) |                                \
+-		(((MIPS_SEGCFG_MSK << MIPS_SEGCFG_AM_SHIFT) |                 \
+-		(0 << MIPS_SEGCFG_PA_SHIFT) |                                 \
+-		(1 << MIPS_SEGCFG_EU_SHIFT)) << 16)
++	/* SegCtl0: kseg3 uncached onto the second IO window; kseg2 mapped. */
++	li      t0, 0x00280a0a
+ 	ins     t0, t1, 16, 3
+ 	mtc0    t0, $5, 2
+ 
+-	/* SegCtl1 */
+-	li      t0, ((MIPS_SEGCFG_UK << MIPS_SEGCFG_AM_SHIFT) |                \
+-		(1 << MIPS_SEGCFG_PA_SHIFT) | (2 << MIPS_SEGCFG_C_SHIFT) |     \
+-		(1 << MIPS_SEGCFG_EU_SHIFT)) |                                 \
+-		(((MIPS_SEGCFG_UK << MIPS_SEGCFG_AM_SHIFT) |                   \
+-		(1 << MIPS_SEGCFG_PA_SHIFT) |                                  \
+-		(1 << MIPS_SEGCFG_EU_SHIFT)) << 16)
++	/* SegCtl1: kseg1 uncached onto physical 0x20000000; kseg0 as before. */
++	li      t0, 0x0408020a
+ 	ins     t0, t1, 16, 3
+ 	mtc0    t0, $5, 3
+ 
+-	/* SegCtl2 */
+-	li      t0, ((MIPS_SEGCFG_MUSK << MIPS_SEGCFG_AM_SHIFT) |              \
+-		(0 << MIPS_SEGCFG_PA_SHIFT) |                                  \
+-		(1 << MIPS_SEGCFG_EU_SHIFT)) |                                 \
+-		(((MIPS_SEGCFG_MUSK << MIPS_SEGCFG_AM_SHIFT) |                 \
+-		(0 << MIPS_SEGCFG_PA_SHIFT) |                                  \
+-		(1 << MIPS_SEGCFG_EU_SHIFT)) << 16)
+-	or      t0, t2
++	/* SegCtl2: kuseg mapped onto physical 0x20000000, kernel-only. */
++	li      t0, 0x00380048
++	ins     t0, t1, 0, 3
+ 	mtc0    t0, $5, 4
+ 
+ 	bal     platform_eva_init_\@_mips_ihb

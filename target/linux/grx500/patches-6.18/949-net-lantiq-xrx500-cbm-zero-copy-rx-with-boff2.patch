@@ -1,0 +1,215 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: xrx500-cbm: zero-copy RX with page frags and boff=2
+
+Switch the RX ring buffers to page fragments (netdev_alloc_frag /
+napi_alloc_frag) with NET_SKB_PAD headroom and default rx_boff=2 so
+L3 starts on an 8-byte boundary with zero memcpy on CPU0, falling back
+cleanly to copy if an unaligned byte offset is ever delivered.
+
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -506,6 +506,7 @@
+ #define CBM_RX_RING_MIN			16U
+ #define CBM_RX_RING_MAX			1024U
+ #define CBM_RX_RING_DEFAULT		512U
++#define XRX500_CBM_RX_HEADROOM		NET_SKB_PAD
+ 
+ /* Driver state */
+ 
+@@ -607,6 +608,7 @@
+ 	struct xrx500_cbm_rx_buf *buf;
+ 	unsigned int next;
+ 	unsigned int buf_len;
++	unsigned int frag_size;
+ 	unsigned int boff;
+ 	unsigned int traced;
+ 	bool active;
+@@ -727,7 +729,7 @@
+  * reads back the offset the engine reports either way, so any value here is
+  * safe.
+  */
+-static unsigned int rx_boff;
++static unsigned int rx_boff = 2;
+ module_param(rx_boff, uint, 0644);
+ MODULE_PARM_DESC(rx_boff, "byte offset requested of the receive engine");
+ 
+@@ -1877,7 +1879,7 @@
+  * first six bytes behind it, which is the offset that driver expects to find
+  * it at. The source port is decoded here only to be counted.
+  */
+-static void xrx500_cbm_rx_one(struct xrx500_cbm *priv, unsigned int idx,
++static bool xrx500_cbm_rx_one(struct xrx500_cbm *priv, unsigned int idx,
+ 			      const struct xrx500_cbm_rxd *d)
+ {
+ 	struct xrx500_cbm_rx *rx = &priv->rx;
+@@ -1889,7 +1891,66 @@
+ 	const u8 *frame;
+ 	u32 sppid;
+ 
+-	frame = (const u8 *)buf->va + boff;
++	/*
++	 * Fast zero-copy path: when the engine honoured rx_boff=2 (so L3
++	 * starts on a 4-byte boundary), swap in a fresh page frag and hand
++	 * the filled frag directly to napi_build_skb().
++	 */
++	if (likely(((XRX500_CBM_RX_HEADROOM + boff + PMAC_RX_HDR_LEN +
++		     ETH_HLEN) & 3) == 0)) {
++		void *old_va = buf->va;
++		dma_addr_t old_dma = buf->dma;
++		void *new_va;
++		dma_addr_t new_dma;
++
++		new_va = napi_alloc_frag(rx->frag_size);
++		if (unlikely(!new_va)) {
++			rx->stats.drop_noskb++;
++			dev_core_stats_rx_dropped_inc(ndev);
++			return false;
++		}
++
++		new_dma = dma_map_single(priv->dev,
++					 new_va + XRX500_CBM_RX_HEADROOM,
++					 rx->buf_len, DMA_FROM_DEVICE);
++		if (unlikely(dma_mapping_error(priv->dev, new_dma))) {
++			skb_free_frag(new_va);
++			rx->stats.drop_noskb++;
++			dev_core_stats_rx_dropped_inc(ndev);
++			return false;
++		}
++
++		dma_unmap_single_attrs(priv->dev, old_dma, rx->buf_len,
++				       DMA_FROM_DEVICE,
++				       DMA_ATTR_SKIP_CPU_SYNC);
++		buf->va = new_va;
++		buf->dma = new_dma;
++		xrx500_cbm_rxd_arm(&rx->ring[idx], new_dma, rx->boff,
++				   rx->buf_len - rx->boff);
++
++		frame = (const u8 *)old_va + XRX500_CBM_RX_HEADROOM + boff;
++		rx->stats.bytes += len;
++		sppid = frame[2] >> 4;
++		rx->sppid[sppid]++;
++
++		skb = napi_build_skb(old_va, rx->frag_size);
++		if (unlikely(!skb)) {
++			skb_free_frag(old_va);
++			rx->stats.drop_noskb++;
++			dev_core_stats_rx_dropped_inc(ndev);
++			return true;
++		}
++		skb_reserve(skb, XRX500_CBM_RX_HEADROOM + boff);
++		skb_put(skb, len);
++		dev_sw_netstats_rx_add(ndev, len - PMAC_RX_HDR_LEN);
++		skb->protocol = eth_type_trans(skb, ndev);
++		rx->stats.delivered++;
++		napi_gro_receive(&rx->napi, skb);
++		return true;
++	}
++
++	/* Fallback copy path if the engine delivered an unaligned offset. */
++	frame = (const u8 *)buf->va + XRX500_CBM_RX_HEADROOM + boff;
+ 	rx->stats.bytes += len;
+ 
+ 	sppid = frame[2] >> 4;
+@@ -1899,25 +1960,16 @@
+ 	if (!skb) {
+ 		rx->stats.drop_noskb++;
+ 		dev_core_stats_rx_dropped_inc(ndev);
+-		return;
++		return false;
+ 	}
+ 
+ 	memcpy(skb_put(skb, len), frame, len);
+ 	dev_sw_netstats_rx_add(ndev, len - PMAC_RX_HDR_LEN);
+ 
+-	/*
+-	 * The protocol has to be taken from the return value. This helper
+-	 * classifies the frame, sets its device and consumes the Ethernet
+-	 * header, but it does not store the protocol; a socket buffer that
+-	 * reaches the stack without one matches no protocol handler and is
+-	 * dropped there, which counts against the device rather than against
+-	 * anything this driver can see. On a device serving a switch it
+-	 * answers with the protocol that routes the frame to the tagging
+-	 * driver instead of reading one out of the frame.
+-	 */
+ 	skb->protocol = eth_type_trans(skb, ndev);
+ 	rx->stats.delivered++;
+ 	napi_gro_receive(&rx->napi, skb);
++	return false;
+ }
+ 
+ static int xrx500_cbm_rx_poll(struct napi_struct *napi, int budget)
+@@ -1933,6 +1985,7 @@
+ 		unsigned int idx = rx->next;
+ 		struct xrx500_cbm_rxd d;
+ 		u32 sync_len = rx->buf_len;
++		bool rearmed = false;
+ 
+ 		xrx500_cbm_rxd_read(&rx->ring[idx], &d);
+ 
+@@ -1947,7 +2000,7 @@
+ 			u32 len = FIELD_GET(CBM_RXD_CTL_LEN, d.ctl);
+ 
+ 			sync_len = min_t(u32, boff + len, rx->buf_len);
+-			xrx500_cbm_rx_one(priv, idx, &d);
++			rearmed = xrx500_cbm_rx_one(priv, idx, &d);
+ 		} else {
+ 			rx->stats.malformed++;
+ 			/*
+@@ -1973,11 +2026,14 @@
+ 		 * frame is consumed: a descriptor this driver rejected is
+ 		 * rearmed too, and that path never looked at the buffer.
+ 		 */
+-		dma_sync_single_range_for_device(priv->dev, rx->buf[idx].dma, 0,
+-						 sync_len, DMA_FROM_DEVICE);
+-
+-		xrx500_cbm_rxd_arm(&rx->ring[idx], rx->buf[idx].dma, rx->boff,
+-				   rx->buf_len - rx->boff);
++		if (!rearmed) {
++			dma_sync_single_range_for_device(priv->dev,
++							 rx->buf[idx].dma, 0,
++							 sync_len,
++							 DMA_FROM_DEVICE);
++			xrx500_cbm_rxd_arm(&rx->ring[idx], rx->buf[idx].dma,
++					   rx->boff, rx->buf_len - rx->boff);
++		}
+ 
+ 		rx->next = idx + 1;
+ 		if (rx->next == rx->ring_len) {
+@@ -2027,7 +2083,7 @@
+ 				continue;
+ 			dma_unmap_single(priv->dev, rx->buf[i].dma,
+ 					 rx->buf_len, DMA_FROM_DEVICE);
+-			kfree(rx->buf[i].va);
++			skb_free_frag(rx->buf[i].va);
+ 		}
+ 		kfree(rx->buf);
+ 		rx->buf = NULL;
+@@ -2089,6 +2145,8 @@
+ 	 */
+ 	rx->buf_len = ALIGN(PMAC_RX_HDR_LEN + VLAN_ETH_FRAME_LEN + ETH_FCS_LEN +
+ 			    FIELD_MAX(CBM_RXD_CTL_BOFF), 8);
++	rx->frag_size = SKB_DATA_ALIGN(XRX500_CBM_RX_HEADROOM + rx->buf_len) +
++			SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
+ 	rx->next = 0;
+ 	rx->traced = 0;
+ 	rx->aborted = false;
+@@ -2111,14 +2169,16 @@
+ 		 * and occupies whole lines, which is what a buffer mapped for
+ 		 * a device that does not snoop the caches has to be.
+ 		 */
+-		rx->buf[i].va = kmalloc(rx->buf_len, GFP_KERNEL);
++		rx->buf[i].va = netdev_alloc_frag(rx->frag_size);
+ 		if (!rx->buf[i].va)
+ 			goto err;
+ 
+-		rx->buf[i].dma = dma_map_single(priv->dev, rx->buf[i].va,
++		rx->buf[i].dma = dma_map_single(priv->dev,
++						rx->buf[i].va +
++						XRX500_CBM_RX_HEADROOM,
+ 						rx->buf_len, DMA_FROM_DEVICE);
+ 		if (dma_mapping_error(priv->dev, rx->buf[i].dma)) {
+-			kfree(rx->buf[i].va);
++			skb_free_frag(rx->buf[i].va);
+ 			rx->buf[i].va = NULL;
+ 			goto err;
+ 		}

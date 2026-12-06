@@ -1,0 +1,142 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: xrx500-cbm: lockless per-CPU TX and single-pass RX cache sync
+
+Three hot-path bottlenecks cap forwarded throughput on GRX350:
+
+1. xrx500_cbm_xmit() held a global spin_lock_irqsave(&xrx500_cbm_tx_lock)
+   across the entire 1500-byte memcpy() and dma_cache_wback(), serializing
+   all 4 CPUs and blocking interrupts for the whole frame copy even though
+   each CPU owns an independent CBM EQM hardware port (pid = 0..3).
+   Protect only the short per-CPU register sequences (segment fetch and
+   4-word EQM enqueue) with local_irq_save(), leaving memcpy() and
+   dma_cache_wback() lockless with interrupts enabled so all CPUs transmit
+   in parallel.
+
+2. xrx500_cbm_rx_one() + xrx500_cbm_rx_poll() invalidated the RX buffer
+   twice per packet on MIPS32 non-coherent: once via
+   dma_sync_single_range_for_cpu() before memcpy() and again via
+   dma_sync_single_range_for_device() across the full rx->buf_len (1544 B)
+   on re-arm. Because the ring buffers are pre-invalidated at map time and
+   only read by the CPU, drop the redundant pre-read sync and invalidate
+   only the actual boff + len bytes touched by the CPU before re-arming.
+
+3. Raise CBM_RX_RING_DEFAULT from 256 to 512 descriptors to absorb high-rate
+   WAN bursts.
+
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -505,7 +505,7 @@ static DEFINE_SPINLOCK(xrx500_cbm_tx_loc
+ /* Receive ring size bounds. */
+ #define CBM_RX_RING_MIN			16U
+ #define CBM_RX_RING_MAX			1024U
+-#define CBM_RX_RING_DEFAULT		256U
++#define CBM_RX_RING_DEFAULT		512U
+ 
+ /*
+  * Maximum size of a single frame the receive ring can hold: the switch's
+@@ -1693,14 +1693,13 @@ static netdev_tx_t xrx500_cbm_xmit(struc
+ 	if (XRX500_CBM_TX_OFFSET + total > XRX500_CBM_STD_SEG_SIZE)
+ 		goto drop;
+ 
+-	spin_lock_irqsave(&xrx500_cbm_tx_lock, flags);
+-
+ 	/*
+-	 * The segment request and the enqueue both address a per-port window,
+-	 * and the rollback return addresses the matching egress port, so all
+-	 * three have to name the same CPU. Interrupts are already off here,
+-	 * which pins it.
++	 * Each CPU owns an independent CBM EQM hardware port (pid 0..3).
++	 * Disable local IRQs only around the short hardware register
++	 * sequences so memcpy() and dma_cache_wback() run lockless and in
++	 * parallel across all CPUs.
+ 	 */
++	local_irq_save(flags);
+ 	pid = raw_smp_processor_id();
+ 	if (pid >= CBM_CPU_PORT_NUM)
+ 		pid = 0;
+@@ -1718,12 +1717,13 @@ static netdev_tx_t xrx500_cbm_xmit(struc
+ 			netif_tx_stop_all_queues(ndev);
+ 			mod_timer(&priv->restart,
+ 				  jiffies + XRX500_CBM_RESTART_DELAY);
+-			spin_unlock_irqrestore(&xrx500_cbm_tx_lock, flags);
++			local_irq_restore(flags);
+ 			return NETDEV_TX_BUSY;
+ 		}
+-		spin_unlock_irqrestore(&xrx500_cbm_tx_lock, flags);
++		local_irq_restore(flags);
+ 		goto drop;
+ 	}
++	local_irq_restore(flags);
+ 
+ 	memcpy(buf + XRX500_CBM_TX_OFFSET, skb->data, skb->len);
+ 
+@@ -1743,6 +1743,10 @@ static netdev_tx_t xrx500_cbm_xmit(struc
+ 	      ((data_pa & 0x7) << CBM_TXD_DW3_BYTE_OFF_SHIFT) |
+ 	      (total & CBM_TXD_DW3_LEN_MASK);
+ 
++	local_irq_save(flags);
++	pid = raw_smp_processor_id();
++	if (pid >= CBM_CPU_PORT_NUM)
++		pid = 0;
+ 	desc = eqm_cpu_off(pid, CBM_EQM_IGP_DESC0);
+ 	cbm_w32(priv->eqm, desc + 0x0, 0);
+ 	cbm_w32(priv->eqm, desc + 0x4, dw1);
+@@ -1750,9 +1754,9 @@ static netdev_tx_t xrx500_cbm_xmit(struc
+ 	wmb();  /* publish the descriptor body before the commit word */
+ 	cbm_w32(priv->eqm, desc + 0xC, dw3);
+ 	wmb();  /* make the commit globally visible */
++	local_irq_restore(flags);
+ 
+ 	dev_sw_netstats_tx_add(ndev, 1, skb->len);
+-	spin_unlock_irqrestore(&xrx500_cbm_tx_lock, flags);
+ 
+ 	dev_consume_skb_any(skb);
+ 	return NETDEV_TX_OK;
+@@ -1885,18 +1889,6 @@ static void xrx500_cbm_rx_one(struct xrx
+ 	const u8 *frame;
+ 	u32 sppid;
+ 
+-	/*
+-	 * The engine wrote this buffer behind the processor's back. What makes
+-	 * the read below safe is that the buffer's cache lines were
+-	 * invalidated when it was handed to the device, and are invalidated
+-	 * again by the caller before it is handed back, so no line covering it
+-	 * can be resident and stale. The call is what the streaming interface
+-	 * requires here and is what carries that on cores that also need a
+-	 * post-transfer invalidate.
+-	 */
+-	dma_sync_single_range_for_cpu(priv->dev, buf->dma, 0, boff + len,
+-				      DMA_FROM_DEVICE);
+-
+ 	frame = (const u8 *)buf->va + boff;
+ 	rx->stats.bytes += len;
+ 
+@@ -1939,6 +1931,7 @@ static int xrx500_cbm_rx_poll(struct nap
+ 	while (done < budget && !rx->aborted) {
+ 		unsigned int idx = rx->next;
+ 		struct xrx500_cbm_rxd d;
++		u32 sync_len = rx->buf_len;
+ 
+ 		xrx500_cbm_rxd_read(&rx->ring[idx], &d);
+ 
+@@ -1949,6 +1942,10 @@ static int xrx500_cbm_rx_poll(struct nap
+ 		rx->stats.completions++;
+ 
+ 		if (xrx500_cbm_rxd_sane(rx, d.ctl)) {
++			u32 boff = FIELD_GET(CBM_RXD_CTL_BOFF, d.ctl);
++			u32 len = FIELD_GET(CBM_RXD_CTL_LEN, d.ctl);
++
++			sync_len = min_t(u32, boff + len, rx->buf_len);
+ 			xrx500_cbm_rx_one(priv, idx, &d);
+ 		} else {
+ 			rx->stats.malformed++;
+@@ -1979,7 +1976,7 @@ static int xrx500_cbm_rx_poll(struct nap
+ 		 * frame is consumed: a descriptor this driver rejected is
+ 		 * rearmed too, and that path never looked at the buffer.
+ 		 */
+-		dma_sync_single_range_for_device(priv->dev, rx->buf[idx].dma, 0,
+-						 rx->buf_len, DMA_FROM_DEVICE);
++		dma_sync_single_range_for_device(priv->dev, rx->buf[idx].dma, 0,
++						 sync_len, DMA_FROM_DEVICE);
+ 
+ 		xrx500_cbm_rxd_arm(&rx->ring[idx], rx->buf[idx].dma, rx->boff,

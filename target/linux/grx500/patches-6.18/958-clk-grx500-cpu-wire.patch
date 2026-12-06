@@ -3,13 +3,14 @@ Subject: [PATCH] clk: wire Intel/Lantiq GRX500 CPU clock driver
 
 --- a/drivers/clk/Kconfig
 +++ b/drivers/clk/Kconfig
-@@ -583,4 +583,13 @@
+@@ -583,4 +583,14 @@
  	help
  	  Kunit test for the clk-fractional-divider type.
  
 +config GRX500_CPU_CLK
 +	bool "Intel/Lantiq GRX350/GRX500 CGU CPU clock driver"
 +	depends on OF && COMMON_CLK
++	select CLKSRC_MIPS_GIC if MIPS_GIC
 +	select CPU_SUPPORTS_CPUFREQ
 +	select MIPS_EXTERNAL_TIMER
 +	help

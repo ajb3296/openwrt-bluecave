@@ -33,6 +33,7 @@ config WPA_WOLFSSL
 
 config DRIVER_11AC_SUPPORT
 	bool
+	default y if TARGET_grx500
 	default n
 
 config DRIVER_11AX_SUPPORT

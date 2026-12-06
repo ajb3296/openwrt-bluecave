@@ -392,7 +392,8 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 				return ret;
 
 			wav500_umi_set_antennas(priv, 0x0f, 0x0f);
-			wav500_umi_set_tx_power_offset(priv, 0);
+			if (priv->tx_power_offset)
+				wav500_umi_set_tx_power_offset(priv, priv->tx_power_offset);
 			priv->calibrated = true;
 		}
 		priv->radio_on = true;
@@ -1077,7 +1078,8 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 			if (ret)
 				return ret;
 			wav500_umi_set_antennas(priv, 0x0f, 0x0f);
-			wav500_umi_set_tx_power_offset(priv, 0);
+			if (priv->tx_power_offset)
+				wav500_umi_set_tx_power_offset(priv, priv->tx_power_offset);
 			priv->calibrated = true;
 		}
 		priv->radio_on = true;
@@ -1420,7 +1422,8 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 			if (ret)
 				return ret;
 			wav500_umi_set_antennas(priv, 0x0f, 0x0f);
-			wav500_umi_set_tx_power_offset(priv, 0);
+			if (priv->tx_power_offset)
+				wav500_umi_set_tx_power_offset(priv, priv->tx_power_offset);
 			priv->calibrated = true;
 		}
 		wav500_umi_set_tpc_config(priv, chandef->chan->max_power ?: 20);

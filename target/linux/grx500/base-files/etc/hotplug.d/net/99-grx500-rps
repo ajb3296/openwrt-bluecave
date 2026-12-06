@@ -12,8 +12,8 @@ esac
 
 case "$INTERFACE" in
 	phy1*|wlan1*) mask=3 ;;
-	phy0*|wlan0*) mask=c ;;
-	*)            mask=e ;;
+	phy0*|wlan0*) mask=8 ;;
+	*)            mask=a ;;
 esac
 
 for q in /sys/class/net/"$INTERFACE"/queues/rx-*; do

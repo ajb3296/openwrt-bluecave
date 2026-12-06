@@ -47,17 +47,24 @@ static inline void wav500_ring_clear_int(struct wav500_priv *priv,
 		wav500_w32(priv, ring->int_clear_off, count);
 }
 
+static inline void wav500_ring_doorbell_n(struct wav500_priv *priv,
+					  struct wav500_dp_ring *ring,
+					  u32 count)
+{
+	if (!count || !ring->doorbell_off)
+		return;
+	wmb();
+	wav500_w32(priv, ring->doorbell_off, count);
+}
+
 static inline void wav500_ring_doorbell(struct wav500_priv *priv,
 					struct wav500_dp_ring *ring)
 {
-	wmb();
-	if (ring->doorbell_off)
-		wav500_w32(priv, ring->doorbell_off, 1);
+	wav500_ring_doorbell_n(priv, ring, 1);
 }
 
-static void wav500_ring_push_hd(struct wav500_priv *priv,
-				struct wav500_dp_ring *ring,
-				const struct wav500_hd *hd)
+static inline void wav500_ring_push_hd_nobell(struct wav500_dp_ring *ring,
+					      const struct wav500_hd *hd)
 {
 	struct wav500_hd tmp = *hd;
 	u32 w3 = le32_to_cpu(tmp.w[3]) & ~WAV500_HD_OWN_BIT;
@@ -67,6 +74,13 @@ static void wav500_ring_push_hd(struct wav500_priv *priv,
 	ring->write_idx++;
 	if (ring->write_idx >= ring->count)
 		ring->write_idx = 0;
+}
+
+static void wav500_ring_push_hd(struct wav500_priv *priv,
+				struct wav500_dp_ring *ring,
+				const struct wav500_hd *hd)
+{
+	wav500_ring_push_hd_nobell(ring, hd);
 	wav500_ring_doorbell(priv, ring);
 }
 
@@ -941,13 +955,15 @@ static void wav500_drain_bss_rx(struct wav500_priv *priv)
 			ring->read_idx++;
 			if (ring->read_idx >= ring->count)
 				ring->read_idx = 0;
-			wav500_ring_push_hd(priv, ring, &rhd);
+			wav500_ring_push_hd_nobell(ring, &rhd);
 		}
 		consumed++;
 	}
 
-	if (consumed)
+	if (consumed) {
+		wav500_ring_doorbell_n(priv, ring, consumed);
 		wav500_ring_clear_int(priv, ring, consumed);
+	}
 }
 
 static void wav500_drain_bss_tx(struct wav500_priv *priv)
@@ -1033,10 +1049,9 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			const u8 *buf = (const u8 *)ring->buf_pool +
 					idx * ring->buf_stride + off;
 
-			if (ring->buf_pool_streaming)
-				dma_sync_single_for_cpu(&priv->pdev->dev,
-							b_dma + off, len,
-							DMA_FROM_DEVICE);
+			/* Buffer was pre-invalidated at map time and after the
+			 * previous read, so skip the redundant pre-read sync.
+			 */
 			wav500_deliver_eth_frame(priv, buf, len, true);
 			if (ring->buf_pool_streaming)
 				dma_sync_single_for_device(&priv->pdev->dev,
@@ -1051,13 +1066,15 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			ring->read_idx++;
 			if (ring->read_idx >= ring->count)
 				ring->read_idx = 0;
-			wav500_ring_push_hd(priv, ring, &rhd);
+			wav500_ring_push_hd_nobell(ring, &rhd);
 		}
 		consumed++;
 	}
 
-	if (consumed)
+	if (consumed) {
+		wav500_ring_doorbell_n(priv, ring, consumed);
 		wav500_ring_clear_int(priv, ring, consumed);
+	}
 	return (int)consumed;
 }
 
@@ -1291,9 +1308,18 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		return -ENOMEM;
 
 	spin_lock_irqsave(&priv->tx_lock, flags);
-	slot = find_next_zero_bit(ring->in_use, ring->count, ring->alloc_hint);
-	if (slot >= ring->count)
-		slot = find_first_zero_bit(ring->in_use, ring->alloc_hint);
+	if (ring->in_use_cnt >= ring->count) {
+		slot = ring->count;
+	} else {
+		slot = find_next_zero_bit(ring->in_use, ring->count,
+					  ring->alloc_hint);
+		if (slot >= ring->count) {
+			slot = find_first_zero_bit(ring->in_use,
+						   ring->alloc_hint);
+			if (slot >= ring->alloc_hint)
+				slot = ring->count;
+		}
+	}
 	if (slot >= ring->count) {
 		u32 hds = wav500_ring_get_hds(priv, ring);
 		const struct wav500_hd *rh = &ring->hds[ring->read_idx];

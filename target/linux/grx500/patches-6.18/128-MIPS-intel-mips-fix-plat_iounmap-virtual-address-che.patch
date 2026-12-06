@@ -1,0 +1,43 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] MIPS: intel-mips: fix plat_iounmap() virtual address check
+
+plat_ioremap() maps physical addresses in the 2nd IO window
+[0xA0000000, 0xC0000000) to virtual [0xE0000000, 0xFFFFFFFF] via
+GRX500_TOP_IOREMAP_PHYS_VIRT_OFFSET (0x40000000).
+
+plat_iounmap() checked addr >= GRX500_TOP_IOREMAP_BASE (0xA0000000)
+instead of the virtual base 0xE0000000. Because VMALLOC_START is
+0xC0000000, every vmalloc-backed ioremap() fell into that check and
+iounmap() skipped vunmap(), leaking the vmalloc area and PTEs.
+
+Compare against the virtual base (GRX500_TOP_IOREMAP_BASE +
+GRX500_TOP_IOREMAP_PHYS_VIRT_OFFSET) and ensure plat_ioremap() checks
+the end of the requested range as well.
+
+--- a/arch/mips/include/asm/mach-intel-mips/ioremap.h
++++ b/arch/mips/include/asm/mach-intel-mips/ioremap.h
+@@ -15,12 +15,15 @@
+ #define GRX500_TOP_IOREMAP_BASE			0xA0000000
+ #define GRX500_TOP_IOREMAP_SIZE			0x20000000
+ #define GRX500_TOP_IOREMAP_PHYS_VIRT_OFFSET	0x40000000
++#define GRX500_TOP_IOREMAP_VIRT_BASE		\
++	(GRX500_TOP_IOREMAP_BASE + GRX500_TOP_IOREMAP_PHYS_VIRT_OFFSET)
+ 
+ static inline void __iomem *plat_ioremap(phys_addr_t offset, unsigned long size,
+ 					 unsigned long flags)
+ {
+ 	if (offset >= GRX500_TOP_IOREMAP_BASE &&
+-	    offset < (GRX500_TOP_IOREMAP_BASE + GRX500_TOP_IOREMAP_SIZE))
++	    size <= GRX500_TOP_IOREMAP_SIZE &&
++	    offset <= (GRX500_TOP_IOREMAP_BASE + GRX500_TOP_IOREMAP_SIZE - size))
+ 		return (void __iomem *)(unsigned long)
+ 			(offset + GRX500_TOP_IOREMAP_PHYS_VIRT_OFFSET);
+ 	return NULL;
+@@ -28,6 +31,6 @@ static inline void __iomem *plat_ioremap(phys_addr_t offset, unsigned long size,
+ 
+ static inline int plat_iounmap(const volatile void __iomem *addr)
+ {
+-	return (unsigned long)addr >= (unsigned long)GRX500_TOP_IOREMAP_BASE;
++	return (unsigned long)addr >= (unsigned long)GRX500_TOP_IOREMAP_VIRT_BASE;
+ }
+ #endif /* __ASM_MACH_INTEL_MIPS_IOREMAP_H */

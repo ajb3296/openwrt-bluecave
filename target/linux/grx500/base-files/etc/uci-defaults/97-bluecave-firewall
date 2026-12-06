@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Enable fw4 software flow offloading by default on GRX350 so NAT/Wi-Fi
+# forwarding bypasses full conntrack/netfilter per-packet overhead.
+
+uci -q get firewall.@defaults[0] >/dev/null || exit 0
+if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ]; then
+	uci set firewall.@defaults[0].flow_offloading='1'
+	uci commit firewall
+fi
+
+exit 0

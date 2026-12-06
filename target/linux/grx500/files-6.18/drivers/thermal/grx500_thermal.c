@@ -2,7 +2,8 @@
 /*
  * Intel/Lantiq GRX350/GRX500 (xRX500) SoC Thermal Sensor Driver
  *
- * Uses the CHIPTOP on-die thermal ADC (offsets 0x80100/0x80104 inside the
+ * Uses the CHIPTOP on-die thermal ADC (offsets 0x100/0x104 inside the
+ * CHIPTOP syscon at 0x16080000, or legacy 0x80100/0x80104 inside a combined
  * RCU/CHIPTOP syscon at 0x16000000) and registers a standard Linux thermal
  * zone (plus hwmon exposure when CONFIG_THERMAL_HWMON=y).
  */
@@ -17,8 +18,10 @@
 #include <linux/regmap.h>
 #include <linux/thermal.h>
 
-#define GRX500_TS_CTRL_REG		0x80100
-#define GRX500_TS_DATA_REG		0x80104
+#define GRX500_TS_CHIPTOP_CTRL_REG	0x100
+#define GRX500_TS_CHIPTOP_DATA_REG	0x104
+#define GRX500_TS_RCU_CTRL_REG		0x80100
+#define GRX500_TS_RCU_DATA_REG		0x80104
 
 #define GRX500_TS_SOC_START		BIT(0)
 #define GRX500_TS_CH_SEL_MASK		GENMASK(10, 8)
@@ -30,7 +33,9 @@
 
 struct grx500_thermal {
 	struct device *dev;
-	struct regmap *rcu;
+	struct regmap *regmap;
+	u32 ctrl_reg;
+	u32 data_reg;
 	struct mutex lock;
 };
 
@@ -43,17 +48,18 @@ static int grx500_thermal_read_mc(struct grx500_thermal *priv, int *temp_mc)
 	mutex_lock(&priv->lock);
 
 	/* Select channel 1, power up sensor (clear SHUNT), and start ADC */
-	regmap_update_bits(priv->rcu, GRX500_TS_CTRL_REG,
-			   GRX500_TS_CH_SEL_MASK | GRX500_TS_EN_SHUNT |
-			   GRX500_TS_SOC_START,
-			   GRX500_TS_CH_SEL_1 | GRX500_TS_SOC_START);
-
-	ret = regmap_read_poll_timeout(priv->rcu, GRX500_TS_DATA_REG, val,
-				       (val & GRX500_TS_DATA_VALID) != 0,
-				       50, 20000);
+	ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
+				 GRX500_TS_CH_SEL_MASK | GRX500_TS_EN_SHUNT |
+				 GRX500_TS_SOC_START,
+				 GRX500_TS_CH_SEL_1 | GRX500_TS_SOC_START);
+	if (!ret)
+		ret = regmap_read_poll_timeout(priv->regmap, priv->data_reg,
+					       val,
+					       (val & GRX500_TS_DATA_VALID) != 0,
+					       50, 50000);
 
 	/* Power down sensor between reads to minimize self-heating */
-	regmap_update_bits(priv->rcu, GRX500_TS_CTRL_REG,
+	regmap_update_bits(priv->regmap, priv->ctrl_reg,
 			   GRX500_TS_EN_SHUNT | GRX500_TS_SOC_START,
 			   GRX500_TS_EN_SHUNT);
 
@@ -96,10 +102,20 @@ static int grx500_thermal_probe(struct platform_device *pdev)
 	priv->dev = dev;
 	mutex_init(&priv->lock);
 
-	priv->rcu = syscon_regmap_lookup_by_phandle(dev->of_node, "intel,rcu");
-	if (IS_ERR(priv->rcu))
-		return dev_err_probe(dev, PTR_ERR(priv->rcu),
-				     "failed to get intel,rcu syscon\n");
+	priv->regmap = syscon_regmap_lookup_by_phandle(dev->of_node,
+						       "intel,chiptop");
+	if (!IS_ERR(priv->regmap)) {
+		priv->ctrl_reg = GRX500_TS_CHIPTOP_CTRL_REG;
+		priv->data_reg = GRX500_TS_CHIPTOP_DATA_REG;
+	} else {
+		priv->regmap = syscon_regmap_lookup_by_phandle(dev->of_node,
+							       "intel,rcu");
+		if (IS_ERR(priv->regmap))
+			return dev_err_probe(dev, PTR_ERR(priv->regmap),
+					     "failed to get intel,chiptop/intel,rcu syscon\n");
+		priv->ctrl_reg = GRX500_TS_RCU_CTRL_REG;
+		priv->data_reg = GRX500_TS_RCU_DATA_REG;
+	}
 
 	tz = devm_thermal_of_zone_register(dev, 0, priv, &grx500_thermal_ops);
 	if (IS_ERR(tz))
@@ -111,7 +127,8 @@ static int grx500_thermal_probe(struct platform_device *pdev)
 		dev_info(dev, "GRX500 SoC thermal sensor ready (%d.%d C)\n",
 			 temp_mc / 1000, abs(temp_mc % 1000) / 100);
 	else
-		dev_info(dev, "GRX500 SoC thermal sensor ready\n");
+		dev_warn(dev, "GRX500 SoC thermal sensor initial read failed: %d\n",
+			 ret);
 
 	return 0;
 }

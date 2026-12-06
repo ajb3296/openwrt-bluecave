@@ -16,12 +16,14 @@
 
 START=99
 
-# 4-core IRQ + RPS layout (MIPS 1004K, 4 VPEs: CPU0..CPU3):
-#   CPU0 (mask 1): CBM/HDMA (eth0/eth1 WAN/LAN datapath IRQs)
-#   CPU1 (mask 2): 2.4GHz wav500 IRQ + NAPI
-#   CPU2 (mask 4): 5GHz wav500 IRQ + NAPI
-#   CPU3 (mask 8): dedicated RPS/flowtable/TCP steering + shared across idle CPUs
-mask=e
+# 4-core IRQ + RPS layout (MIPS interAptiv, 2 cores / 4 VPEs: CPU0..CPU3):
+#   CPU0 (mask 1, Core 0 VPE0): CBM/HDMA (cbm0/cbm1 WAN/LAN DMA RX IRQs + NAPI)
+#   CPU1 (mask 2, Core 0 VPE1): 2.4GHz wav500 IRQ + RPS forwarding/TX
+#   CPU2 (mask 4, Core 1 VPE0): 5GHz wav500 IRQ + NAPI
+#   CPU3 (mask 8, Core 1 VPE1): dedicated RPS forwarding/TX
+# Steer WAN/LAN conduit RX onto CPU1+CPU3 (mask a), keeping off both CPU0
+# (DMA RX) and CPU2 (5GHz WAV500 IRQ/NAPI).
+mask=a
 
 pin_irqs() {
 	local irq idx=0
@@ -46,7 +48,7 @@ apply() {
 		dev=${dev%%/*}
 		case "$dev" in
 			phy1*|wlan1*) echo 3 > "$q/rps_cpus" 2>/dev/null ;; # Core 0 (off Core 1 5G IRQ)
-			phy0*|wlan0*) echo c > "$q/rps_cpus" 2>/dev/null ;; # Core 1 (off Core 0 2.4G IRQ)
+			phy0*|wlan0*) echo 8 > "$q/rps_cpus" 2>/dev/null ;; # CPU3 (off CPU0 DMA RX, CPU1 2.4G, CPU2 5G)
 			*)            echo "$mask" > "$q/rps_cpus" 2>/dev/null ;;
 		esac
 	done
@@ -65,7 +67,7 @@ start() {
 	# the boot sequence for ~25s.
 	(
 		for i in 1 2 3 4 5 6 7 8 9 10; do
-			[ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = 1 ] && break
+			[ "$(cat /sys/class/net/cbm0/carrier 2>/dev/null)" = 1 ] && break
 			sleep 2
 		done
 		sleep 5

@@ -1,0 +1,27 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: ethernet: lantiq: hdma: invoke NAPI callback directly from IRQ
+
+In dma_chan_interrupt(), scheduling pctrl->dma_tasklet just to call
+xrx500_cbm_rx_intr() (which only calls hardirq-safe napi_schedule())
+adds an extra TASKLET softirq hop on every single RX interrupt (~200k
+wasted tasklets on CPU0 during a gigabit transfer).
+
+Invoke pch->intr_handler() directly in dma_chan_interrupt() when
+registered, bypassing the redundant tasklet scheduling.
+
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -758,6 +758,13 @@ static irqreturn_t dma_chan_interrupt(in
+ 	ltq_dma_w32(pctrl, DMA_CI_ALL, DMA_CIS);
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 
++	if (pch->intr_handler) {
++		int intr_flags = dma_chan_tx(pch) ? TRANSMIT_CPT_INT : RCV_INT;
++
++		pch->intr_handler(pch->lnr, pch->priv, intr_flags);
++		return IRQ_HANDLED;
++	}
++
+ 	/* Record this channel interrupt for the tasklet. */
+ 	set_bit(dma_irq_to_chan_nr(pctrl, irq), pctrl->dma_int_status);
+ 

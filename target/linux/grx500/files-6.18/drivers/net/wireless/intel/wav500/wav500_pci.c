@@ -13,6 +13,7 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/thermal.h>
 #include <net/cfg80211.h>
 
 #include "wav500.h"
@@ -461,7 +462,7 @@ static umode_t wav500_hwmon_is_visible(const void *drvdata,
 				       enum hwmon_sensor_types type,
 				       u32 attr, int channel)
 {
-	if (type == hwmon_temp && channel == 0 &&
+	if (type == hwmon_temp && channel >= 0 && channel < 3 &&
 	    (attr == hwmon_temp_input || attr == hwmon_temp_label))
 		return 0444;
 	return 0;
@@ -474,15 +475,16 @@ static int wav500_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 	s32 t[3] = { 0, 0, 0 };
 	int ret;
 
-	if (type != hwmon_temp || attr != hwmon_temp_input || channel != 0)
+	if (type != hwmon_temp || attr != hwmon_temp_input ||
+	    channel < 0 || channel >= 3)
 		return -EOPNOTSUPP;
 
 	ret = wav500_umi_get_temperature(priv, t);
 	if (ret)
 		return ret;
 
-	/* WAV500 UMI 0x042c returns temperature in degrees C (scaled below if needed) */
-	*val = (long)t[0] * 1000L;
+	/* WAV500 UMI 0x042c returns temperature in degrees C */
+	*val = (long)t[channel] * 1000L;
 	return 0;
 }
 
@@ -490,17 +492,27 @@ static int wav500_hwmon_read_string(struct device *dev,
 				    enum hwmon_sensor_types type, u32 attr,
 				    int channel, const char **str)
 {
+	static const char * const labels_5g[3] = {
+		"WAV524 5GHz ch0", "WAV524 5GHz ch1", "WAV524 5GHz ch2"
+	};
+	static const char * const labels_2g[3] = {
+		"WAV514 2.4GHz ch0", "WAV514 2.4GHz ch1", "WAV514 2.4GHz ch2"
+	};
 	struct wav500_priv *priv = dev_get_drvdata(dev);
 
-	if (type != hwmon_temp || attr != hwmon_temp_label || channel != 0)
+	if (type != hwmon_temp || attr != hwmon_temp_label ||
+	    channel < 0 || channel >= 3)
 		return -EOPNOTSUPP;
 
-	*str = priv->is_5ghz ? "WAV524 5GHz" : "WAV514 2.4GHz";
+	*str = priv->is_5ghz ? labels_5g[channel] : labels_2g[channel];
 	return 0;
 }
 
 static const struct hwmon_channel_info * const wav500_hwmon_info[] = {
-	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL),
+	HWMON_CHANNEL_INFO(temp,
+			   HWMON_T_INPUT | HWMON_T_LABEL,
+			   HWMON_T_INPUT | HWMON_T_LABEL,
+			   HWMON_T_INPUT | HWMON_T_LABEL),
 	NULL
 };
 
@@ -513,6 +525,97 @@ static const struct hwmon_ops wav500_hwmon_ops = {
 static const struct hwmon_chip_info wav500_hwmon_chip_info = {
 	.ops = &wav500_hwmon_ops,
 	.info = wav500_hwmon_info,
+};
+
+#define WAV500_THERMAL_MAX_STATE	3
+#define WAV500_THERMAL_STEP_OFFSET	2
+
+static int wav500_cdev_get_max_state(struct thermal_cooling_device *cdev,
+				     unsigned long *state)
+{
+	*state = WAV500_THERMAL_MAX_STATE;
+	return 0;
+}
+
+static int wav500_cdev_get_cur_state(struct thermal_cooling_device *cdev,
+				     unsigned long *state)
+{
+	struct wav500_priv *priv = cdev->devdata;
+
+	*state = priv->tx_power_offset / WAV500_THERMAL_STEP_OFFSET;
+	return 0;
+}
+
+static int wav500_cdev_set_cur_state(struct thermal_cooling_device *cdev,
+				     unsigned long state)
+{
+	struct wav500_priv *priv = cdev->devdata;
+	u8 offset;
+	int ret = 0;
+
+	if (state > WAV500_THERMAL_MAX_STATE)
+		state = WAV500_THERMAL_MAX_STATE;
+	offset = (u8)(state * WAV500_THERMAL_STEP_OFFSET);
+	if (offset == priv->tx_power_offset)
+		return 0;
+
+	if (priv->fw_ready && priv->radio_on)
+		ret = wav500_umi_set_tx_power_offset(priv, offset);
+	if (!ret)
+		priv->tx_power_offset = offset;
+	return ret;
+}
+
+static const struct thermal_cooling_device_ops wav500_cdev_ops = {
+	.get_max_state = wav500_cdev_get_max_state,
+	.get_cur_state = wav500_cdev_get_cur_state,
+	.set_cur_state = wav500_cdev_set_cur_state,
+};
+
+static const struct thermal_trip wav500_thermal_trips[] = {
+	{ .type = THERMAL_TRIP_PASSIVE, .temperature = 80000, .hysteresis = 5000 },
+	{ .type = THERMAL_TRIP_PASSIVE, .temperature = 90000, .hysteresis = 5000 },
+};
+
+static int wav500_tz_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct wav500_priv *priv = thermal_zone_device_priv(tz);
+	s32 t[3] = { 0, 0, 0 };
+	int ret;
+
+	if (!priv->fw_ready || !priv->radio_on)
+		return -EAGAIN;
+
+	ret = wav500_umi_get_temperature(priv, t);
+	if (ret)
+		return ret;
+
+	*temp = max3(t[0], t[1], t[2]) * 1000;
+	return 0;
+}
+
+static bool wav500_tz_should_bind(struct thermal_zone_device *tz,
+				  const struct thermal_trip *trip,
+				  struct thermal_cooling_device *cdev,
+				  struct cooling_spec *c)
+{
+	struct wav500_priv *priv = thermal_zone_device_priv(tz);
+
+	if (cdev != priv->cdev)
+		return false;
+	c->lower = THERMAL_NO_LIMIT;
+	c->upper = THERMAL_NO_LIMIT;
+	c->weight = THERMAL_WEIGHT_DEFAULT;
+	return true;
+}
+
+static const struct thermal_zone_device_ops wav500_tz_ops = {
+	.get_temp = wav500_tz_get_temp,
+	.should_bind = wav500_tz_should_bind,
+};
+
+static const struct thermal_zone_params wav500_tz_params = {
+	.no_hwmon = true,
 };
 
 static int wav500_pci_probe(struct pci_dev *pdev,
@@ -565,17 +668,29 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	priv->chip_id = chip_raw & 0xffff;
 	prog_ver = wav500_r32(priv, WAV500_PROGMODEL_VER);
 
-	dev_info(&pdev->dev,
-		 "WAV500 gen5b (%s) probed: BAR0=%pR chip_id=0x%04x (raw=0x%08x) prog_ver=0x%08x irq=%d\n",
-		 priv->is_5ghz ? "5GHz" : "2.4GHz",
-		 &pdev->resource[0], priv->chip_id, chip_raw, prog_ver, pdev->irq);
+	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX);
+	if (ret < 0) {
+		dev_warn(&pdev->dev, "pci_alloc_irq_vectors failed: %d (falling back to pdev->irq=%d)\n",
+			 ret, pdev->irq);
+		priv->irq = pdev->irq;
+	} else {
+		priv->irq = pci_irq_vector(pdev, 0);
+	}
 
-	if (pdev->irq > 0) {
-		ret = devm_request_irq(&pdev->dev, pdev->irq, wav500_irq_handler,
-				       IRQF_SHARED, KBUILD_MODNAME, priv);
+	dev_info(&pdev->dev,
+		 "WAV500 gen5b (%s) probed: BAR0=%pR chip_id=0x%04x (raw=0x%08x) prog_ver=0x%08x irq=%d (%s)\n",
+		 priv->is_5ghz ? "5GHz" : "2.4GHz",
+		 &pdev->resource[0], priv->chip_id, chip_raw, prog_ver,
+		 priv->irq, pdev->msi_enabled ? "MSI" : "INTx");
+
+	if (priv->irq > 0) {
+		unsigned long irq_flags = pdev->msi_enabled ? 0 : IRQF_SHARED;
+
+		ret = devm_request_irq(&pdev->dev, priv->irq, wav500_irq_handler,
+				       irq_flags, KBUILD_MODNAME, priv);
 		if (ret)
 			dev_warn(&pdev->dev, "request_irq(%d) failed: %d\n",
-				 pdev->irq, ret);
+				 priv->irq, ret);
 		else
 			priv->irq_requested = true;
 	}
@@ -585,12 +700,22 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 
 	ret = wiphy_register(wiphy);
 	if (ret) {
+		if (priv->irq_requested) {
+			devm_free_irq(&pdev->dev, priv->irq, priv);
+			priv->irq_requested = false;
+		}
+		pci_free_irq_vectors(pdev);
 		wiphy_free(wiphy);
 		return ret;
 	}
 
 	ret = wav500_cfg_register_primary_vif(priv);
 	if (ret) {
+		if (priv->irq_requested) {
+			devm_free_irq(&pdev->dev, priv->irq, priv);
+			priv->irq_requested = false;
+		}
+		pci_free_irq_vectors(pdev);
 		wiphy_unregister(wiphy);
 		wiphy_free(wiphy);
 		return ret;
@@ -613,6 +738,31 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 			dev_warn(&pdev->dev, "hwmon registration failed: %ld\n",
 				 PTR_ERR(hwmon_dev));
 	}
+	if (IS_REACHABLE(CONFIG_THERMAL)) {
+		const char *cdev_name = priv->is_5ghz ?
+			"wav500-5g-txpwr" : "wav500-2g-txpwr";
+		const char *tz_name = priv->is_5ghz ?
+			"wav500-5g" : "wav500-2g";
+
+		priv->cdev = thermal_cooling_device_register(cdev_name, priv,
+							     &wav500_cdev_ops);
+		if (IS_ERR(priv->cdev)) {
+			dev_warn(&pdev->dev, "thermal cdev register failed: %ld\n",
+				 PTR_ERR(priv->cdev));
+			priv->cdev = NULL;
+		}
+		priv->tzd = thermal_zone_device_register_with_trips(
+			tz_name, wav500_thermal_trips,
+			ARRAY_SIZE(wav500_thermal_trips), priv,
+			&wav500_tz_ops, &wav500_tz_params, 2000, 5000);
+		if (IS_ERR(priv->tzd)) {
+			dev_warn(&pdev->dev, "thermal zone register failed: %ld\n",
+				 PTR_ERR(priv->tzd));
+			priv->tzd = NULL;
+		} else {
+			thermal_zone_device_enable(priv->tzd);
+		}
+	}
 	dev_info(&pdev->dev, "registered cfg80211 wiphy %s (trigger FW boot via sysfs fw_boot)\n",
 		 wiphy_name(wiphy));
 	return 0;
@@ -624,6 +774,14 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 
 	if (!priv)
 		return;
+	if (priv->tzd) {
+		thermal_zone_device_unregister(priv->tzd);
+		priv->tzd = NULL;
+	}
+	if (priv->cdev) {
+		thermal_cooling_device_unregister(priv->cdev);
+		priv->cdev = NULL;
+	}
 	device_remove_file(&pdev->dev, &dev_attr_temp_raw);
 	device_remove_file(&pdev->dev, &dev_attr_coc_state);
 	device_remove_file(&pdev->dev, &dev_attr_coc_enable);
@@ -634,9 +792,10 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	priv->dp_irq_enabled = false;
 	wav500_w32(priv, WAV500_IRQ_MASK, 0);
 	if (priv->irq_requested) {
-		devm_free_irq(&pdev->dev, pdev->irq, priv);
+		devm_free_irq(&pdev->dev, priv->irq, priv);
 		priv->irq_requested = false;
 	}
+	pci_free_irq_vectors(pdev);
 	wav500_cfg_unregister_primary_vif(priv);
 	wav500_dma_cleanup_rings(priv);
 	wav500_put_cpus_to_reset(priv);

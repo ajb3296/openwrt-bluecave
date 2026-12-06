@@ -1,0 +1,24 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] MIPS: vdso: use CPHYSADDR() for the GIC user page PFN under EVA
+
+mips_gic_base is mapped through the uncached KSEG1 aperture
+(0xb2320000 for physical 0x12320000). Under EVA with PAGE_OFFSET
+0x60000000 and PHYS_OFFSET 0x20000000, __pa(gic_base) computes
+gic_base - PAGE_OFFSET + PHYS_OFFSET = 0x72320000 instead of
+0x12320000, mapping a bogus physical page into userspace [gic] and
+causing init to SIGSEGV in the vDSO clock_gettime() path.
+
+Use CPHYSADDR(gic_base) so the mapped PFN always matches the GIC
+user-visible counter register block.
+
+--- a/arch/mips/kernel/vdso.c
++++ b/arch/mips/kernel/vdso.c
+@@ -145,7 +145,7 @@ int arch_setup_additional_pages(struct l
+ 	/* Map GIC user page. */
+ 	if (gic_size) {
+ 		gic_base = (unsigned long)mips_gic_base + MIPS_GIC_USER_OFS;
+-		gic_pfn = PFN_DOWN(__pa(gic_base));
++		gic_pfn = PFN_DOWN(CPHYSADDR(gic_base));
+ 		static const struct vm_special_mapping gic_mapping = {
+ 			.name	= "[gic]",
+ 			.pages	= (struct page **) { NULL },

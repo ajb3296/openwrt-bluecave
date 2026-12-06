@@ -9,10 +9,11 @@ ifeq ($(SUBTARGET),)
 endif
 endif
 
-# arch/mips/intel-mips/Platform links the kernel at 0xffffffff80500000 when
-# EVA is enabled (physical 0x500000); the uImage load address must match it,
-# otherwise the entry-point jump lands outside the loaded payload.
-KERNEL_LOADADDR := 0xa0500000
+# arch/mips/intel-mips/Platform links the kernel at 0xffffffff60020000 with
+# the EVA 1GB map: the image is loaded through the low alias at 0xa0020000
+# (physical 0x20020000, DDR chip offset 128 KiB) and the entry point, the
+# link address rewritten to KSEG1, lands in the middle of the payload.
+KERNEL_LOADADDR := 0xa0020000
 
 define Build/grx500-uImage
 	ENTRY=$$($(TARGET_CROSS)readelf -h $(if $(findstring initramfs,$@),$(KDIR)/vmlinux-initramfs.elf,$(KDIR)/vmlinux.elf) | awk '/Entry point address:/ {print $$4}' | sed 's/^0x60/0xa0/; s/^0x80/0xa0/'); \

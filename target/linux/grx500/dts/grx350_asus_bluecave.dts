@@ -34,10 +34,24 @@
 		stdout-path = "serial0:115200n8";
 	};
 
-	/* GRX350 physical DRAM: 224 MiB at 0x20000000 (matches U-Boot). */
+	/*
+	 * The board carries 512 MiB of DRAM and the stock chain runs with
+	 * mem=480M@512M; we declare the same 480 MiB. Reaching it needs the
+	 * mapped-kuseg EVA map of patch 126 (PAGE_OFFSET 0x60000000, vendor
+	 * CONFIG_EVA_1GB link): the kernel, the linear map and modules run
+	 * through a mapped segment onto physical 0x20000000+, which the SoC
+	 * decodes for the whole chip. With the old LEGACY constants the
+	 * kernel sat in the unmapped KSEG0 identity aperture, where the SoC
+	 * decodes DDR only for the first 224 MiB and hands out peripheral
+	 * space above it -- module text was written into registers and
+	 * execution faulted on garbage ("Reserved instruction" in freshly
+	 * loaded kmodloader modules). The KSEG1 uncached DMA alias still
+	 * covers only the first 256 MiB (see the bound in the uncached-alias
+	 * patch); that is a coherent-allocation limit, not a RAM limit.
+	 */
 	memory@20000000 {
 		device_type = "memory";
-		reg = <0x20000000 0x0e000000>;
+		reg = <0x20000000 0x1e000000>;
 	};
 
 	reserved-memory {
@@ -112,13 +126,13 @@
 	};
 
 	/*
-	 * On-die thermal ADC. The sensor registers live inside the RCU
-	 * block's window, and the driver reaches them through the RCU
-	 * syscon's regmap, so this node needs no register range of its own.
+	 * On-die thermal ADC. The sensor registers live at offsets 0x100/0x104
+	 * inside the CHIPTOP syscon (0x16080000), so this node reaches them
+	 * through its regmap and needs no register range of its own.
 	 */
 	thermal: thermal {
 		compatible = "lantiq,ts-xrx500";
-		intel,rcu = <&rcu>;
+		intel,chiptop = <&chiptop>;
 		#thermal-sensor-cells = <0>;
 	};
 
@@ -265,6 +279,16 @@
 		interrupts = <GIC_LOCAL 1 IRQ_TYPE_NONE>;
 		clocks = <&cpu_clk>;
 	};
+};
+
+/*
+ * Keep the per-VP GIC watchdog's clk_notifier attached to cpu_clk so cpufreq
+ * transitions update max_hw_heartbeat_ms and re-arm all VPs in step with the
+ * actual CPU clock. The SoC dtsi points the watchdog at the fixed CGU rate,
+ * which never changes and so never fires the notifier.
+ */
+&{/watchdog} {
+	clocks = <&cpu_clk>;
 };
 
 /*
@@ -526,6 +550,7 @@
 &pcie0 {
 	status = "okay";
 	reset-gpios = <&gpio0 18 GPIO_ACTIVE_LOW>;
+	intel,inbound-swap = <1>;
 };
 
 &pcie_phy1 {
@@ -535,6 +560,7 @@
 &pcie1 {
 	status = "okay";
 	reset-gpios = <&gpio0 17 GPIO_ACTIVE_LOW>;
+	intel,inbound-swap = <1>;
 };
 
 &usb0_phy {

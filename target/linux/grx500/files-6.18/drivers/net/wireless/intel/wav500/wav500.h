@@ -112,6 +112,8 @@ struct wav500_mgmt_evt {
 	u8 vap;
 };
 
+struct thermal_zone_device;
+struct thermal_cooling_device;
 struct wav500_priv;
 
 struct wav500_vif {
@@ -178,6 +180,7 @@ struct wav500_priv {
 	} tpc_entries[48];
 	u8 mac_addr[ETH_ALEN];
 	bool fw_ready;
+	int irq;
 	bool irq_requested;
 	bool pre_activated;
 	bool calibrated;
@@ -236,6 +239,10 @@ struct wav500_priv {
 	u32 coc_last_pkts;
 	u32 coc_last_pps;
 	u8 coc_idle_ticks;
+	/* On-chip thermal zone + TX power backoff cooling device */
+	struct thermal_zone_device *tzd;
+	struct thermal_cooling_device *cdev;
+	u8 tx_power_offset;
 
 	struct wav500_dp_ring tx_ring;
 	struct wav500_dp_ring rx_ring;

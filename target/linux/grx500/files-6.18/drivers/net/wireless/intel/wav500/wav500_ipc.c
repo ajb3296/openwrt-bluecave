@@ -668,9 +668,7 @@ int wav500_load_psdb(struct wav500_priv *priv)
 		u32 tr, tc, twords;
 		u8 req[4];
 
-		if (key < 0x10000 || key == 0x00010000 ||
-		    key == 0x00140000 || key == 0x00150000 ||
-		    key == 0x00160000 || key == 0x00170000 || !toff)
+		if (key < 0x10000 || !toff)
 			continue;
 		if (toff + 12 > fw->size)
 			continue;
@@ -1562,7 +1560,8 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 	}
 
 	wav500_umi_set_antennas(priv, 0x0f, 0x0f);
-	wav500_umi_set_tx_power_offset(priv, 0);
+	if (priv->tx_power_offset)
+		wav500_umi_set_tx_power_offset(priv, priv->tx_power_offset);
 	wav500_umi_set_tpc_config(priv, 20);
 	wav500_umi_set_tpc_gen5(priv, ch);
 

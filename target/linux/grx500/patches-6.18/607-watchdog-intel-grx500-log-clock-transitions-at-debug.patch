@@ -1,0 +1,25 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] watchdog: intel_grx500: log cpufreq clock transitions at debug level
+
+With cpufreq ondemand scaling the CPU clock dynamically across
+150/300/600/800 MHz, logging every rate change at dev_info() floods
+dmesg and the serial console. Demote the routine rate-change message to
+dev_dbg() while keeping the short-window dev_warn().
+
+--- a/drivers/watchdog/intel_grx500_wdt.c
++++ b/drivers/watchdog/intel_grx500_wdt.c
+@@ -548,10 +548,10 @@ static int grx500_wdt_clk_notify(struct
+ 	grx500_wdt_apply_rate(wdt, cnd->new_rate);
+ 	grx500_wdt_apply_pretimeout(wdt);
+ 
+-	dev_info(wdd->parent,
+-		 "counter clock %lu -> %lu Hz, window %u ms, max_hw_heartbeat_ms=%u\n",
+-		 cnd->old_rate, cnd->new_rate, wdt->window_ms,
+-		 wdd->max_hw_heartbeat_ms);
++	dev_dbg(wdd->parent,
++		"counter clock %lu -> %lu Hz, window %u ms, max_hw_heartbeat_ms=%u\n",
++		cnd->old_rate, cnd->new_rate, wdt->window_ms,
++		wdd->max_hw_heartbeat_ms);
+ 
+ 	if (wdd->max_hw_heartbeat_ms < GRX500_WDT_MIN_WINDOW_MS)
+ 		dev_warn(wdd->parent,
