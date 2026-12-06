@@ -1,0 +1,295 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] PCI: intel-gw: add xRX500 built-in MSI PIC controller support
+
+xRX500 PCIe root complexes include a dedicated MSI target window and
+16-entry MSI PIC routing 8 edge-triggered MSI lines to the MIPS GIC
+(pcie0: msi 0x18600000, pic 0x18700000, GIC_SHARED 128..135;
+ pcie1: msi 0x18100000, pic 0x18200000, GIC_SHARED 37..44).
+
+Wire intel_pcie_xrx500_msi_init() using dw_pcie_allocate_domains() and
+chained GIC handlers with SMP affinity forwarding so endpoints such as
+WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
+
+--- a/drivers/pci/controller/dwc/pcie-intel-gw.c
++++ b/drivers/pci/controller/dwc/pcie-intel-gw.c
+@@ -9,6 +9,8 @@
+ #include <linux/clk.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/iopoll.h>
++#include <linux/irqchip/chained_irq.h>
++#include <linux/irqdomain.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/pci_regs.h>
+@@ -89,6 +91,33 @@
+ 	bool				needs_endian_syscon;
+ };
+ 
++/* xRX500 built-in PCIe MSI PIC */
++#define XRX500_MSI_MAX_IRQS		8
++#define XRX500_MSI_PIC_TABLE_SZ		16
++#define XRX500_MSI_PIC_ENDIAN		0x40
++#define XRX500_MSI_PIC_BIG_ENDIAN	1
++#define XRX500_MSI_PIC_LITTLE_ENDIAN	0
++#define XRX500_MSI_PIC_INT_DISABLE	BIT(31)
++#define XRX500_MSI_PIC_INT_LINE_SHIFT	28
++#define XRX500_MSI_PIC_MSG_ADDR_SHIFT	16
++#define XRX500_MSI_PIC_MSG_ADDR_MASK	0xfffU
++#define XRX500_MSI_BASE_DATA		0x4ae0U
++
++struct intel_pcie;
++
++struct intel_pcie_xrx500_msi_slot {
++	struct intel_pcie	*pcie;
++	u32			hwirq;
++	int			gic_irq;
++};
++
++struct intel_pcie_xrx500_msi {
++	void __iomem			*pic;
++	phys_addr_t			phy_base;
++	raw_spinlock_t			lock;
++	struct intel_pcie_xrx500_msi_slot slots[XRX500_MSI_MAX_IRQS];
++};
++
+ struct intel_pcie {
+ 	struct dw_pcie		pci;
+ 	const struct intel_pcie_soc *soc;
+@@ -104,6 +133,7 @@
+ 	u32			outbound_shift;
+ 	u32			inbound_swap;
+ 	u32			outbound_swap;
++	struct intel_pcie_xrx500_msi	msi;
+ };
+ 
+ static void pcie_update_bits(void __iomem *base, u32 ofs, u32 mask, u32 val)
+@@ -625,12 +655,157 @@
+ 	.init = intel_pcie_rc_init,
+ };
+ 
+-/*
+- * INTx only: INTA-D reach the GIC over their own lines, and there is no MSI
+- * controller behind this root complex.
+- */
++static void intel_pcie_xrx500_msi_ack(struct irq_data *d)
++{
++}
++
++static void intel_pcie_xrx500_msi_mask(struct irq_data *d)
++{
++	struct dw_pcie_rp *pp = irq_data_get_irq_chip_data(d);
++	struct intel_pcie *pcie = dev_get_drvdata(to_dw_pcie_from_pp(pp)->dev);
++	unsigned long flags;
++	u32 val;
++
++	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
++	val = readl(pcie->msi.pic + d->hwirq * 4);
++	val |= XRX500_MSI_PIC_INT_DISABLE;
++	writel(val, pcie->msi.pic + d->hwirq * 4);
++	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
++}
++
++static void intel_pcie_xrx500_msi_unmask(struct irq_data *d)
++{
++	struct dw_pcie_rp *pp = irq_data_get_irq_chip_data(d);
++	struct intel_pcie *pcie = dev_get_drvdata(to_dw_pcie_from_pp(pp)->dev);
++	unsigned long flags;
++	u32 val;
++
++	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
++	val = readl(pcie->msi.pic + d->hwirq * 4);
++	val &= ~XRX500_MSI_PIC_INT_DISABLE;
++	writel(val, pcie->msi.pic + d->hwirq * 4);
++	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
++}
++
++static void intel_pcie_xrx500_msi_compose_msg(struct irq_data *d,
++					      struct msi_msg *msg)
++{
++	struct dw_pcie_rp *pp = irq_data_get_irq_chip_data(d);
++	struct intel_pcie *pcie = dev_get_drvdata(to_dw_pcie_from_pp(pp)->dev);
++	u32 hwirq = d->hwirq;
++	u32 data_val = XRX500_MSI_BASE_DATA + hwirq;
++	u32 entry = (hwirq << XRX500_MSI_PIC_INT_LINE_SHIFT) |
++		    (((pcie->msi.phy_base >> 12) & XRX500_MSI_PIC_MSG_ADDR_MASK) <<
++		     XRX500_MSI_PIC_MSG_ADDR_SHIFT) |
++		    data_val;
++	unsigned long flags;
++
++	msg->address_hi = 0;
++	msg->address_lo = (u32)pcie->msi.phy_base;
++	msg->data = data_val;
++
++	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
++	writel(entry, pcie->msi.pic + hwirq * 4);
++	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
++}
++
++#ifdef CONFIG_SMP
++static int intel_pcie_xrx500_msi_set_affinity(struct irq_data *d,
++					      const struct cpumask *mask,
++					      bool force)
++{
++	struct dw_pcie_rp *pp = irq_data_get_irq_chip_data(d);
++	struct intel_pcie *pcie = dev_get_drvdata(to_dw_pcie_from_pp(pp)->dev);
++	int gic_irq = pcie->msi.slots[d->hwirq].gic_irq;
++	struct irq_data *gic_d = irq_get_irq_data(gic_irq);
++	int ret;
++
++	if (!gic_d || !gic_d->chip || !gic_d->chip->irq_set_affinity)
++		return -EINVAL;
++
++	ret = gic_d->chip->irq_set_affinity(gic_d, mask, force);
++	if (ret >= 0)
++		irq_data_update_effective_affinity(d, mask);
++	return ret;
++}
++#endif
++
++static struct irq_chip intel_pcie_xrx500_msi_chip = {
++	.name			= "xRX500-MSI",
++	.irq_ack		= intel_pcie_xrx500_msi_ack,
++	.irq_mask		= intel_pcie_xrx500_msi_mask,
++	.irq_unmask		= intel_pcie_xrx500_msi_unmask,
++	.irq_compose_msi_msg	= intel_pcie_xrx500_msi_compose_msg,
++#ifdef CONFIG_SMP
++	.irq_set_affinity	= intel_pcie_xrx500_msi_set_affinity,
++#endif
++};
++
++static void intel_pcie_xrx500_msi_isr(struct irq_desc *desc)
++{
++	struct intel_pcie_xrx500_msi_slot *slot = irq_desc_get_handler_data(desc);
++	struct irq_chip *chip = irq_desc_get_chip(desc);
++
++	chained_irq_enter(chip, desc);
++	generic_handle_domain_irq(slot->pcie->pci.pp.irq_domain, slot->hwirq);
++	chained_irq_exit(chip, desc);
++}
++
+ static int intel_pcie_xrx500_msi_init(struct dw_pcie_rp *pp)
+ {
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	struct device *dev = pci->dev;
++	struct platform_device *pdev = to_platform_device(dev);
++	struct intel_pcie *pcie = dev_get_drvdata(dev);
++	struct resource *msi_res, *pic_res;
++	int i, ret;
++
++	msi_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "msi");
++	pic_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pic");
++	if (!msi_res || !pic_res)
++		return 0;
++
++	pcie->msi.pic = devm_ioremap_resource(dev, pic_res);
++	if (IS_ERR(pcie->msi.pic))
++		return PTR_ERR(pcie->msi.pic);
++
++	pcie->msi.phy_base = msi_res->start;
++	raw_spin_lock_init(&pcie->msi.lock);
++
++	for (i = 0; i < XRX500_MSI_PIC_TABLE_SZ; i++)
++		writel(XRX500_MSI_PIC_INT_DISABLE, pcie->msi.pic + i * 4);
++	writel(pcie->inbound_swap ? XRX500_MSI_PIC_BIG_ENDIAN :
++				    XRX500_MSI_PIC_LITTLE_ENDIAN,
++	       pcie->msi.pic + XRX500_MSI_PIC_ENDIAN);
++
++	pp->num_vectors = XRX500_MSI_MAX_IRQS;
++	pp->msi_irq_chip = &intel_pcie_xrx500_msi_chip;
++
++	ret = dw_pcie_allocate_domains(pp);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < XRX500_MSI_MAX_IRQS; i++) {
++		char name[8];
++		int irq;
++
++		snprintf(name, sizeof(name), "msi%d", i);
++		irq = platform_get_irq_byname(pdev, name);
++		if (irq < 0) {
++			dev_err(dev, "missing %s IRQ: %d\n", name, irq);
++			return irq;
++		}
++		pcie->msi.slots[i].pcie = pcie;
++		pcie->msi.slots[i].hwirq = i;
++		pcie->msi.slots[i].gic_irq = irq;
++		irq_set_chained_handler_and_data(irq,
++						 intel_pcie_xrx500_msi_isr,
++						 &pcie->msi.slots[i]);
++	}
++
++	dev_info(dev, "xRX500 MSI PIC enabled (base %pa, %d vectors, endian=%u)\n",
++		 &pcie->msi.phy_base, XRX500_MSI_MAX_IRQS,
++		 pcie->inbound_swap ? 1 : 0);
+ 	return 0;
+ }
+ 
+--- a/arch/mips/boot/dts/intel-mips/xrx500.dtsi
++++ b/arch/mips/boot/dts/intel-mips/xrx500.dtsi
+@@ -508,8 +508,10 @@
+ 		device_type = "pci";
+ 		reg = <0x18900000 0x100000>,	/* DWC core registers (DBI) */
+ 		      <0xbb000000 0x800000>,	/* configuration space */
+-		      <0x18800000 0x100000>;	/* application logic */
+-		reg-names = "dbi", "config", "app";
++		      <0x18800000 0x100000>,	/* application logic */
++		      <0x18600000 0x100000>,	/* MSI target space */
++		      <0x18700000 0x100000>;	/* MSI PIC */
++		reg-names = "dbi", "config", "app", "msi", "pic";
+ 		#address-cells = <3>;
+ 		#size-cells = <2>;
+ 		bus-range = <0x00 0x07>;
+@@ -518,8 +520,17 @@
+ 		max-link-speed = <2>;
+ 
+ 		interrupt-parent = <&gic>;
+-		interrupts = <GIC_SHARED 152 IRQ_TYPE_LEVEL_HIGH>;
+-		interrupt-names = "ir";
++		interrupts = <GIC_SHARED 152 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 128 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 129 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 130 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 131 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 132 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 133 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 134 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 135 IRQ_TYPE_EDGE_RISING>;
++		interrupt-names = "ir", "msi0", "msi1", "msi2", "msi3",
++				  "msi4", "msi5", "msi6", "msi7";
+ 		#interrupt-cells = <1>;
+ 		interrupt-map-mask = <0 0 0 0x7>;
+ 		interrupt-map = <0 0 0 1 &gic GIC_SHARED 136 IRQ_TYPE_LEVEL_HIGH>,
+@@ -542,8 +553,10 @@
+ 		device_type = "pci";
+ 		reg = <0x18400000 0x100000>,	/* DWC core registers (DBI) */
+ 		      <0xb7000000 0x800000>,	/* configuration space */
+-		      <0x18300000 0x100000>;	/* application logic */
+-		reg-names = "dbi", "config", "app";
++		      <0x18300000 0x100000>,	/* application logic */
++		      <0x18100000 0x100000>,	/* MSI target space */
++		      <0x18200000 0x100000>;	/* MSI PIC */
++		reg-names = "dbi", "config", "app", "msi", "pic";
+ 		#address-cells = <3>;
+ 		#size-cells = <2>;
+ 		bus-range = <0x00 0x07>;
+@@ -552,8 +565,17 @@
+ 		max-link-speed = <2>;
+ 
+ 		interrupt-parent = <&gic>;
+-		interrupts = <GIC_SHARED 49 IRQ_TYPE_LEVEL_HIGH>;
+-		interrupt-names = "ir";
++		interrupts = <GIC_SHARED 49 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 37 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 38 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 39 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 40 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 41 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 42 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 43 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SHARED 44 IRQ_TYPE_EDGE_RISING>;
++		interrupt-names = "ir", "msi0", "msi1", "msi2", "msi3",
++				  "msi4", "msi5", "msi6", "msi7";
+ 		#interrupt-cells = <1>;
+ 		interrupt-map-mask = <0 0 0 0x7>;
+ 		interrupt-map = <0 0 0 1 &gic GIC_SHARED 9 IRQ_TYPE_LEVEL_HIGH>,
