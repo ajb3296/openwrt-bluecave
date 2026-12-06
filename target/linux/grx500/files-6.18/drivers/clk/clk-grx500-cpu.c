@@ -17,17 +17,19 @@
 
 #define GRX500_CPU_MUX_BIT		BIT(29)
 #define GRX500_CPU0_DIV_MASK		GENMASK(15, 12)
+#define GRX500_CBM_DIV_MASK		GENMASK(3, 0)
 
 struct grx500_cpu_rate {
 	unsigned long rate;
 	u8 div;
+	u8 cbm_div;
 };
 
 static const struct grx500_cpu_rate grx500_cpu_rates[] = {
-	{ 150000000UL, 9 },
-	{ 300000000UL, 6 },
-	{ 600000000UL, 3 },
-	{ 800000000UL, 2 },
+	{ 150000000UL, 9, 9 },
+	{ 300000000UL, 6, 8 },
+	{ 600000000UL, 3, 8 },
+	{ 800000000UL, 2, 3 },
 };
 
 struct grx500_cpu_clk {
@@ -90,12 +92,13 @@ static int grx500_cpu_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 	struct grx500_cpu_clk *c = to_grx500_cpu_clk(hw);
 	unsigned long flags;
 	u32 val;
-	u8 div = 0;
+	u8 div = 0, cbm_div = 0;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(grx500_cpu_rates); i++) {
 		if (grx500_cpu_rates[i].rate == rate) {
 			div = grx500_cpu_rates[i].div;
+			cbm_div = grx500_cpu_rates[i].cbm_div;
 			break;
 		}
 	}
@@ -108,8 +111,9 @@ static int grx500_cpu_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 		spin_unlock_irqrestore(&c->lock, flags);
 		return -EOPNOTSUPP;
 	}
-	val &= ~GRX500_CPU0_DIV_MASK;
-	val |= FIELD_PREP(GRX500_CPU0_DIV_MASK, div);
+	val &= ~(GRX500_CPU0_DIV_MASK | GRX500_CBM_DIV_MASK);
+	val |= FIELD_PREP(GRX500_CPU0_DIV_MASK, div) |
+	       FIELD_PREP(GRX500_CBM_DIV_MASK, cbm_div);
 	__raw_writel(val, c->reg);
 	/* Flush posted write so CPU clock divider takes effect before return */
 	(void)__raw_readl(c->reg);

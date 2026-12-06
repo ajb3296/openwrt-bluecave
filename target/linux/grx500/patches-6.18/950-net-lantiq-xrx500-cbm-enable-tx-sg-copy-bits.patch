@@ -1,13 +1,31 @@
 From: Blue Cave OpenWrt Bringup <bringup@bluecave>
-Subject: [PATCH] net: lantiq: xrx500-cbm: enable NETIF_F_SG and use skb_copy_bits on TX
+Subject: [PATCH] net: lantiq: xrx500-cbm: true TX SG via skb_copy_bits without skb_linearize
 
-Allow nonlinear skbs (e.g., header-copy + zero-copy paged RX frags from
-wav500) to be transmitted directly into CBM segments via skb_copy_bits()
-without forcing an intermediate skb_linearize() copy.
+Enable NETIF_F_SG, remove the unconditional skb_linearize(skb) that defeated
+scatter-gather TX, copy nonlinear skbs directly into CBM segments via
+skb_copy_bits(), and zero-pad short frames directly in the segment buffer.
 
 --- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
 +++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
-@@ -1727,7 +1727,10 @@
+@@ -1682,16 +1682,7 @@
+ 	}
+ 	eg = &priv->eg[queue - 1];
+ 
+-	if (skb_linearize(skb))
+-		goto drop;
+-
+-	if (skb->len < XRX500_CBM_MIN_FRAME &&
+-	    skb_padto(skb, XRX500_CBM_MIN_FRAME))
+-		goto drop_nofree;
+-	if (skb->len < XRX500_CBM_MIN_FRAME)
+-		skb_put(skb, XRX500_CBM_MIN_FRAME - skb->len);
+-
+-	total = skb->len;
++	total = max_t(unsigned int, skb->len, XRX500_CBM_MIN_FRAME);
+ 	if (XRX500_CBM_TX_OFFSET + total > XRX500_CBM_STD_SEG_SIZE)
+ 		goto drop;
+ 
+@@ -1727,7 +1718,13 @@
  	}
  	local_irq_restore(flags);
  
@@ -16,10 +34,21 @@ without forcing an intermediate skb_linearize() copy.
 +		skb_copy_bits(skb, 0, buf + XRX500_CBM_TX_OFFSET, skb->len);
 +	else
 +		memcpy(buf + XRX500_CBM_TX_OFFSET, skb->data, skb->len);
++	if (skb->len < XRX500_CBM_MIN_FRAME)
++		memset(buf + XRX500_CBM_TX_OFFSET + skb->len, 0,
++		       XRX500_CBM_MIN_FRAME - skb->len);
  
  	/*
  	 * The segment pool is a reserved region carried with no kernel page
-@@ -2848,6 +2851,8 @@
+@@ -1765,7 +1762,6 @@
+ 
+ drop:
+ 	dev_kfree_skb_any(skb);
+-drop_nofree:
+ 	dev_core_stats_tx_dropped_inc(ndev);
+ 	return NETDEV_TX_OK;
+ }
+@@ -2848,6 +2844,8 @@
  	ndev->netdev_ops = &xrx500_cbm_netdev_ops;
  	ndev->ethtool_ops = &xrx500_cbm_ethtool_ops;
  	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;

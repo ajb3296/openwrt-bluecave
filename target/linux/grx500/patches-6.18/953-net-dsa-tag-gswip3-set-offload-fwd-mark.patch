@@ -1,0 +1,17 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: dsa: tag_gswip3: set offload_fwd_mark for HW-bridged frames
+
+GSWIP-L offloads L2 bridging in hardware (shared FID + port-map flooding).
+Call dsa_default_offload_fwd_mark(skb) so the Linux bridge does not
+duplicate-flood broadcast/multicast frames already forwarded by GSWIP.
+
+--- a/net/dsa/tag_gswip3.c
++++ b/net/dsa/tag_gswip3.c
+@@ -96,6 +96,7 @@
+ 
+ 	/* remove GSWIP tag */
+ 	skb_pull_rcsum(skb, GSWIP3_HEADER_LEN);
++	dsa_default_offload_fwd_mark(skb);
+ 
+ 	/* offload_fwd_mark stays clear, because the received tag holds
+ 	 * nothing to set it from. The source-port field read above is

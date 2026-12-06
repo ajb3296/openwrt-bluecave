@@ -9,7 +9,7 @@ on demand via intel_clk_gate_enable().
 
 --- a/drivers/clk/intel/clk-grx500.c
 +++ b/drivers/clk/intel/clk-grx500.c
-@@ -182,6 +182,19 @@
+@@ -182,6 +182,21 @@
  				    ARRAY_SIZE(grx500_branch_clks));
  	of_clk_add_hw_provider(np, of_clk_hw_onecell_get, &ctx->clk_data);
  
@@ -20,8 +20,10 @@ on demand via intel_clk_gate_enable().
 +	 */
 +	regmap_write(map, GRX500_CLK_GSR1 + 0x8,
 +		     BIT(G_VCODEC_SHIFT) | BIT(G_DMA0_SHIFT) |
++		     BIT(G_SPI1_SHIFT) | BIT(G_SPI0_SHIFT) |
 +		     BIT(G_SSO_SHIFT) | BIT(G_GPTC0_SHIFT) |
 +		     BIT(G_GPTC1_SHIFT) | BIT(G_GPTC2_SHIFT) |
++		     BIT(G_CPYTO_SHIFT) | BIT(G_MPE_SHIFT) |
 +		     BIT(G_TDM_SHIFT));
 +	regmap_write(map, GRX500_CLK_GSR2 + 0x8,
 +		     BIT(G_PCIE2_SHIFT));
