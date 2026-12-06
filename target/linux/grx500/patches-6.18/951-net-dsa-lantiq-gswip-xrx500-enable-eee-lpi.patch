@@ -1,0 +1,42 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: dsa: lantiq: gswip-xrx500: enable 802.3az EEE LPI on integrated PHYs
+
+lantiq_gswip_common.c already implements gswip_phylink_mac_enable_tx_lpi()
+and gswip_support_eee() for GSWIP >= 2.2, and the integrated Intel XWAY
+PHY11G (xRX v1.2) supports 100/1000M EEE, but gswip_xrx500[_r]_phylink_get_caps()
+never populated lpi_interfaces/lpi_capabilities/eee_enabled_default.
+
+Advertise LPI capabilities and enable EEE by default on user ports
+(GSWIP-L ports >= 2 and GSWIP-R external WAN port) to cut integrated
+gigabit PHY power and SoC heat during idle link intervals.
+
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
+@@ -953,6 +953,13 @@
+ 
+ 	config->mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
+ 		MAC_10 | MAC_100 | MAC_1000;
++
++	if (port >= 2) {
++		__set_bit(PHY_INTERFACE_MODE_INTERNAL, config->lpi_interfaces);
++		config->lpi_capabilities = MAC_100FD | MAC_1000FD;
++		config->lpi_timer_default = 0x10;
++		config->eee_enabled_default = true;
++	}
+ }
+ 
+ static void gswip_xrx500_r_phylink_get_caps(struct dsa_switch *ds, int port,
+@@ -964,6 +971,13 @@
+ 
+ 	config->mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
+ 		MAC_10 | MAC_100 | MAC_1000;
++
++	if (port == GSWIP_XRX500_R_EXT_PORT) {
++		__set_bit(PHY_INTERFACE_MODE_INTERNAL, config->lpi_interfaces);
++		config->lpi_capabilities = MAC_100FD | MAC_1000FD;
++		config->lpi_timer_default = 0x10;
++		config->eee_enabled_default = true;
++	}
+ }
+ 
+ /* Write one ingress-classification rule: match a frame by the port it arrived
