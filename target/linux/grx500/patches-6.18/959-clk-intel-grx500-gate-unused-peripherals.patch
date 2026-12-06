@@ -1,0 +1,31 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] clk: intel: grx500: gate unused peripheral clocks at boot
+
+U-Boot leaves unused peripheral clock gates (vcodec, dma0, sso, gptc0..2,
+tdm, pcie2) hardware-enabled, and clk_ignore_unused keeps them running
+indefinitely. Explicitly gate these unused blocks during grx500_clk_init()
+to reduce idle SoC heat; any future CCF consumer will re-enable its gate
+on demand via intel_clk_gate_enable().
+
+--- a/drivers/clk/intel/clk-grx500.c
++++ b/drivers/clk/intel/clk-grx500.c
+@@ -182,6 +182,19 @@
+ 				    ARRAY_SIZE(grx500_branch_clks));
+ 	of_clk_add_hw_provider(np, of_clk_hw_onecell_get, &ctx->clk_data);
+ 
++	/*
++	 * Gate peripheral blocks that are unused on GRX350/Blue Cave and left
++	 * enabled by U-Boot under clk_ignore_unused. If any consumer later
++	 * enables one via CCF, intel_clk_gate_enable() re-enables it on demand.
++	 */
++	regmap_write(map, GRX500_CLK_GSR1 + 0x8,
++		     BIT(G_VCODEC_SHIFT) | BIT(G_DMA0_SHIFT) |
++		     BIT(G_SSO_SHIFT) | BIT(G_GPTC0_SHIFT) |
++		     BIT(G_GPTC1_SHIFT) | BIT(G_GPTC2_SHIFT) |
++		     BIT(G_TDM_SHIFT));
++	regmap_write(map, GRX500_CLK_GSR2 + 0x8,
++		     BIT(G_PCIE2_SHIFT));
++
+ 	pr_debug("%s clk init done!\n", __func__);
+ }
+ 

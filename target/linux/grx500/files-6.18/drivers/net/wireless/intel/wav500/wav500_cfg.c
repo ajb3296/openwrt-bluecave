@@ -1521,7 +1521,9 @@ wav500_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 
 #define WAV500_COC_POLL_INTERVAL	HZ
 #define WAV500_COC_IDLE_PPS_THRESH	20
-#define WAV500_COC_WAKE_PPS_THRESH	50
+#define WAV500_COC_MID_WAKE_PPS		50
+#define WAV500_COC_HIGH_DROP_PPS	400
+#define WAV500_COC_HIGH_WAKE_PPS	800
 #define WAV500_COC_IDLE_TICKS		10
 
 static void wav500_coc_work(struct work_struct *work)
@@ -1548,9 +1550,33 @@ static void wav500_coc_work(struct work_struct *work)
 		return;
 	}
 
+	/* 3-tier CoC: 1x1 (0x01) <-> 2x2 (0x03) <-> 4x4 (0x0f) */
 	if (priv->cur_tx_ant == 0x0f && priv->cur_rx_ant == 0x0f) {
-		if (pps < WAV500_COC_IDLE_PPS_THRESH) {
+		if (pps < WAV500_COC_HIGH_DROP_PPS) {
 			if (++priv->coc_idle_ticks >= WAV500_COC_IDLE_TICKS) {
+				u8 target = (pps < WAV500_COC_IDLE_PPS_THRESH) ?
+					    0x01 : 0x03;
+
+				priv->coc_idle_ticks = 0;
+				if (wav500_umi_set_antennas(priv, target, target) == 0)
+					dev_info(dev, "CoC: %s (%u pps) -> %s (0x%02x/0x%02x)\n",
+						 target == 0x01 ? "idle" : "light",
+						 pps,
+						 target == 0x01 ? "1x1 power-save" : "2x2 mid-power",
+						 target, target);
+			}
+		} else {
+			priv->coc_idle_ticks = 0;
+		}
+	} else if (priv->cur_tx_ant == 0x03 && priv->cur_rx_ant == 0x03) {
+		if (pps >= WAV500_COC_HIGH_WAKE_PPS) {
+			priv->coc_idle_ticks = 0;
+			if (wav500_umi_set_antennas(priv, 0x0f, 0x0f) == 0)
+				dev_info(dev, "CoC: heavy (%u pps) -> 4x4 full-power (0x0f/0x0f)\n",
+					 pps);
+		} else if (pps < WAV500_COC_IDLE_PPS_THRESH) {
+			if (++priv->coc_idle_ticks >= WAV500_COC_IDLE_TICKS) {
+				priv->coc_idle_ticks = 0;
 				if (wav500_umi_set_antennas(priv, 0x01, 0x01) == 0)
 					dev_info(dev, "CoC: idle (%u pps) -> 1x1 power-save (0x01/0x01)\n",
 						 pps);
@@ -1559,10 +1585,15 @@ static void wav500_coc_work(struct work_struct *work)
 			priv->coc_idle_ticks = 0;
 		}
 	} else {
-		if (pps >= WAV500_COC_WAKE_PPS_THRESH) {
+		if (pps >= WAV500_COC_HIGH_WAKE_PPS) {
 			priv->coc_idle_ticks = 0;
 			if (wav500_umi_set_antennas(priv, 0x0f, 0x0f) == 0)
-				dev_info(dev, "CoC: active (%u pps) -> 4x4 full-power (0x0f/0x0f)\n",
+				dev_info(dev, "CoC: heavy (%u pps) -> 4x4 full-power (0x0f/0x0f)\n",
+					 pps);
+		} else if (pps >= WAV500_COC_MID_WAKE_PPS) {
+			priv->coc_idle_ticks = 0;
+			if (wav500_umi_set_antennas(priv, 0x03, 0x03) == 0)
+				dev_info(dev, "CoC: active (%u pps) -> 2x2 mid-power (0x03/0x03)\n",
 					 pps);
 		}
 	}
