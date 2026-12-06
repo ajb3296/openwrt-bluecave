@@ -31,6 +31,9 @@
 #define WAV500_BSS_RING_SIZE	64
 #define WAV500_DP_HD_SIZE	20
 #define WAV500_RX_BUF_SIZE	2048
+#define WAV500_RX_HDR_COPY	128
+#define WAV500_RX_COPYBREAK	256
+#define WAV500_RX_DEF_MAX	512
 #define WAV500_BSS_BUF_SIZE	2448
 #define WAV500_MAX_STAS		32
 #define WAV500_MAX_VAPS		4
@@ -54,6 +57,14 @@ struct wav500_dp_ring {
 	size_t buf_stride;
 	size_t buf_pool_len;
 	bool buf_pool_streaming;
+	bool rx_paged;
+	struct page *rx_pages[WAV500_DP_RING_SIZE];
+	dma_addr_t rx_dmas[WAV500_DP_RING_SIZE];
+	struct wav500_hd rx_def_hd[WAV500_DP_RING_SIZE];
+	u16 rx_def_list[WAV500_DP_RING_SIZE];
+	u16 rx_def_len[WAV500_DP_RING_SIZE];
+	u8 rx_def_off[WAV500_DP_RING_SIZE];
+	u16 rx_def_cnt;
 	unsigned long in_use[BITS_TO_LONGS(WAV500_DP_RING_SIZE)];
 	u32 alloc_hint;
 	u32 in_use_cnt;

@@ -1,0 +1,30 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: xrx500-cbm: enable NETIF_F_SG and use skb_copy_bits on TX
+
+Allow nonlinear skbs (e.g., header-copy + zero-copy paged RX frags from
+wav500) to be transmitted directly into CBM segments via skb_copy_bits()
+without forcing an intermediate skb_linearize() copy.
+
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -1727,7 +1727,10 @@
+ 	}
+ 	local_irq_restore(flags);
+ 
+-	memcpy(buf + XRX500_CBM_TX_OFFSET, skb->data, skb->len);
++	if (skb_is_nonlinear(skb))
++		skb_copy_bits(skb, 0, buf + XRX500_CBM_TX_OFFSET, skb->len);
++	else
++		memcpy(buf + XRX500_CBM_TX_OFFSET, skb->data, skb->len);
+ 
+ 	/*
+ 	 * The segment pool is a reserved region carried with no kernel page
+@@ -2848,6 +2851,8 @@
+ 	ndev->netdev_ops = &xrx500_cbm_netdev_ops;
+ 	ndev->ethtool_ops = &xrx500_cbm_ethtool_ops;
+ 	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
++	ndev->features |= NETIF_F_SG;
++	ndev->hw_features |= NETIF_F_SG;
+ 	ndev->needed_headroom = 0;
+ 	ndev->min_mtu = ETH_MIN_MTU;
+ 	ndev->max_mtu = XRX500_CBM_MAX_MTU;

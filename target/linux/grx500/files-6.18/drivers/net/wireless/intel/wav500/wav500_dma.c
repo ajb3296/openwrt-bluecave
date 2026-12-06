@@ -101,34 +101,69 @@ static int wav500_ring_alloc_pool(struct wav500_priv *priv,
 	return 0;
 }
 
-static int wav500_ring_alloc_streaming_pool(struct wav500_priv *priv,
-					    struct wav500_dp_ring *ring,
-					    size_t stride, u32 buf_count)
+static int wav500_ring_alloc_rx_pages(struct wav500_priv *priv,
+				      struct wav500_dp_ring *ring,
+				      u32 buf_count)
 {
 	struct device *dev = &priv->pdev->dev;
+	u32 i;
+
+	if (buf_count > WAV500_DP_RING_SIZE)
+		buf_count = WAV500_DP_RING_SIZE;
 
 	ring->buf_count = buf_count;
-	ring->buf_stride = stride;
-	ring->buf_pool_len = ALIGN(stride * buf_count, PAGE_SIZE);
-	ring->buf_pool = alloc_pages_exact(ring->buf_pool_len, GFP_KERNEL);
-	if (!ring->buf_pool)
-		return -ENOMEM;
-	memset(ring->buf_pool, 0, ring->buf_pool_len);
-	ring->buf_pool_dma = dma_map_single(dev, ring->buf_pool,
-					    ring->buf_pool_len,
-					    DMA_FROM_DEVICE);
-	if (dma_mapping_error(dev, ring->buf_pool_dma)) {
-		free_pages_exact(ring->buf_pool, ring->buf_pool_len);
-		ring->buf_pool = NULL;
-		return -ENOMEM;
+	ring->buf_stride = WAV500_RX_BUF_SIZE;
+	ring->rx_def_cnt = 0;
+
+	for (i = 0; i < buf_count; i++) {
+		struct page *page = alloc_page(GFP_KERNEL);
+		dma_addr_t dma;
+
+		if (!page)
+			goto err;
+		dma = dma_map_page(dev, page, 0, WAV500_RX_BUF_SIZE,
+				   DMA_FROM_DEVICE);
+		if (dma_mapping_error(dev, dma)) {
+			__free_page(page);
+			goto err;
+		}
+		ring->rx_pages[i] = page;
+		ring->rx_dmas[i] = dma;
 	}
-	ring->buf_pool_streaming = true;
+	ring->rx_paged = true;
 	return 0;
+
+err:
+	while (i--) {
+		dma_unmap_page(dev, ring->rx_dmas[i], WAV500_RX_BUF_SIZE,
+			       DMA_FROM_DEVICE);
+		put_page(ring->rx_pages[i]);
+		ring->rx_pages[i] = NULL;
+		ring->rx_dmas[i] = 0;
+	}
+	ring->buf_count = 0;
+	return -ENOMEM;
 }
 
 static void wav500_ring_free_pool(struct wav500_priv *priv,
 				  struct wav500_dp_ring *ring)
 {
+	if (ring->rx_paged) {
+		struct device *dev = &priv->pdev->dev;
+		u32 i;
+
+		for (i = 0; i < ring->buf_count; i++) {
+			if (!ring->rx_pages[i])
+				continue;
+			dma_unmap_page(dev, ring->rx_dmas[i],
+				       WAV500_RX_BUF_SIZE, DMA_FROM_DEVICE);
+			put_page(ring->rx_pages[i]);
+			ring->rx_pages[i] = NULL;
+			ring->rx_dmas[i] = 0;
+		}
+		ring->rx_def_cnt = 0;
+		ring->rx_paged = false;
+	}
 	if (ring->buf_pool) {
 		if (ring->buf_pool_streaming) {
 			dma_unmap_single(&priv->pdev->dev, ring->buf_pool_dma,
@@ -153,7 +188,9 @@ static void wav500_populate_rd_pool(struct wav500_priv *priv,
 
 	for (i = 0; i < ring->buf_count; i++) {
 		u32 entry = rd_base + (start_idx + i) * rd_esz;
-		u32 dma = (u32)(ring->buf_pool_dma + i * ring->buf_stride);
+		u32 dma = ring->rx_paged ?
+			  (u32)ring->rx_dmas[i] :
+			  (u32)(ring->buf_pool_dma + i * ring->buf_stride);
 		u32 idx_word_off = entry + (rd_idx_off & ~3U);
 		u32 val = wav500_r32(priv, idx_word_off);
 
@@ -494,12 +531,13 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 
 	/* Data TX uses zero-copy streaming DMA (dma_map_single per skb), so
 	 * no 2 MiB coherent buf_pool is needed for tx_ring.
-	 * Data RX uses cached streaming DMA (alloc_pages_exact + dma_sync) so
-	 * MIPS reads RX payloads via cached bursts instead of uncached KSEG1.
+	 * Data RX uses one fixed streaming page per slot so DMA addresses in
+	 * SHRAM RD stay constant for FW mode 0 while large payloads (>256 B)
+	 * are attached zero-copy via skb_add_rx_frag() and returned to FW once
+	 * page_ref_count() drops back to 1.
 	 */
 	priv->tx_ring.buf_stride = WAV500_RX_BUF_SIZE;
-	ret = wav500_ring_alloc_streaming_pool(priv, &priv->rx_ring,
-					       WAV500_RX_BUF_SIZE, data_rd_cnt);
+	ret = wav500_ring_alloc_rx_pages(priv, &priv->rx_ring, data_rd_cnt);
 	if (ret)
 		goto err_free;
 	ret = wav500_ring_alloc_pool(priv, &priv->bss_tx_ring, WAV500_BSS_BUF_SIZE, WAV500_BSS_RING_SIZE);
@@ -755,6 +793,69 @@ int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
 	}
 	spin_unlock_irqrestore(&priv->sta_lock, flags);
 	return -ENOENT;
+}
+
+static bool wav500_deliver_eth_zc(struct wav500_priv *priv,
+				  struct page *page, u32 off, size_t len)
+{
+	const u8 *data = (const u8 *)page_address(page) + off;
+	struct wav500_vif *vif;
+	struct net_device *ndev;
+	struct sk_buff *skb;
+	int vap_id;
+
+	if (len <= WAV500_RX_HDR_COPY || len > WAV500_RX_BUF_SIZE)
+		return false;
+
+	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len);
+	vif = (vap_id >= 0) ? wav500_vif_by_vap(priv, (u8)vap_id) :
+			      READ_ONCE(priv->primary_vif);
+	if (!vif || !vif->ndev)
+		return false;
+	ndev = vif->ndev;
+
+	skb = napi_alloc_skb(&priv->napi, WAV500_RX_HDR_COPY);
+	if (unlikely(!skb)) {
+		ndev->stats.rx_dropped++;
+		return false;
+	}
+	skb_put_data(skb, data, WAV500_RX_HDR_COPY);
+	get_page(page);
+	skb_add_rx_frag(skb, 0, page, off + WAV500_RX_HDR_COPY,
+			len - WAV500_RX_HDR_COPY, len - WAV500_RX_HDR_COPY);
+	skb->protocol = eth_type_trans(skb, ndev);
+	ndev->stats.rx_packets++;
+	ndev->stats.rx_bytes += len;
+	priv->rx_data_count++;
+	napi_gro_receive(&priv->napi, skb);
+	return true;
+}
+
+static u32 wav500_reclaim_deferred_rx(struct wav500_priv *priv)
+{
+	struct wav500_dp_ring *ring = &priv->rx_ring;
+	struct device *dev = &priv->pdev->dev;
+	u32 reclaimed = 0;
+	u16 i = 0;
+
+	while (i < ring->rx_def_cnt) {
+		u16 idx = ring->rx_def_list[i];
+
+		if (page_ref_count(ring->rx_pages[idx]) == 1) {
+			dma_sync_single_for_device(dev,
+						   ring->rx_dmas[idx] +
+						   ring->rx_def_off[idx],
+						   ring->rx_def_len[idx],
+						   DMA_FROM_DEVICE);
+			wav500_ring_push_hd_nobell(ring, &ring->rx_def_hd[idx]);
+			ring->rx_def_list[i] =
+				ring->rx_def_list[--ring->rx_def_cnt];
+			reclaimed++;
+		} else {
+			i++;
+		}
+	}
+	return reclaimed;
 }
 
 static void wav500_deliver_eth_frame(struct wav500_priv *priv,
@@ -1018,8 +1119,11 @@ static void wav500_drain_bss_tx(struct wav500_priv *priv)
 static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 {
 	struct wav500_dp_ring *ring = &priv->rx_ring;
-	u32 consumed = 0;
+	struct device *dev = &priv->pdev->dev;
+	u32 consumed = 0, returned = 0;
 	u32 limit = min_t(u32, budget, ring->count);
+
+	returned += wav500_reclaim_deferred_rx(priv);
 
 	/* NAPI poll is strictly serialized and only this path touches rx_ring,
 	 * so no dp_lock is needed here. That lets napi_gro_receive() run
@@ -1028,53 +1132,69 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 	 */
 	while (consumed < limit) {
 		struct wav500_hd *hd = &ring->hds[ring->read_idx];
+		struct wav500_hd rhd;
 		u32 w0, w3, idx, off, len;
 		u8 pkt_type;
+		bool deferred = false;
 
 		rmb();
 		w3 = le32_to_cpu(hd->w[3]);
 		if (!(w3 & WAV500_HD_OWN_BIT))
 			break;
 
-		w0 = le32_to_cpu(hd->w[0]);
-		idx = le32_to_cpu(hd->w[4]);
+		rhd = *hd;
+		ring->read_idx++;
+		if (ring->read_idx >= ring->count)
+			ring->read_idx = 0;
+		consumed++;
+
+		w0 = le32_to_cpu(rhd.w[0]);
+		idx = le32_to_cpu(rhd.w[4]);
 		off = (w3 >> 23) & 0x7;
 		len = w3 & 0xffff;
 		pkt_type = w0 & 0xff;
 
 		if (idx < ring->buf_count && pkt_type != 0x80 &&
-		    len >= ETH_HLEN && off + len <= ring->buf_stride) {
-			dma_addr_t b_dma = ring->buf_pool_dma +
-					   idx * ring->buf_stride;
-			const u8 *buf = (const u8 *)ring->buf_pool +
-					idx * ring->buf_stride + off;
+		    len >= ETH_HLEN && off + len <= ring->buf_stride &&
+		    ring->rx_pages[idx]) {
+			struct page *page = ring->rx_pages[idx];
 
-			/* Buffer was pre-invalidated at map time and after the
-			 * previous read, so skip the redundant pre-read sync.
-			 */
-			wav500_deliver_eth_frame(priv, buf, len, true);
-			if (ring->buf_pool_streaming)
-				dma_sync_single_for_device(&priv->pdev->dev,
-							   b_dma + off, len,
-							   DMA_FROM_DEVICE);
+			if (len > WAV500_RX_COPYBREAK &&
+			    ring->rx_def_cnt < WAV500_RX_DEF_MAX &&
+			    page_ref_count(page) == 1) {
+				if (wav500_deliver_eth_zc(priv, page, off, len)) {
+					ring->rx_def_hd[idx] = rhd;
+					ring->rx_def_off[idx] = (u8)off;
+					ring->rx_def_len[idx] = (u16)len;
+					ring->rx_def_list[ring->rx_def_cnt++] = (u16)idx;
+					deferred = true;
+				} else {
+					dma_sync_single_for_device(dev,
+						ring->rx_dmas[idx] + off, len,
+						DMA_FROM_DEVICE);
+				}
+			} else {
+				const u8 *buf = (const u8 *)page_address(page) + off;
+
+				wav500_deliver_eth_frame(priv, buf, len, true);
+				dma_sync_single_for_device(dev,
+					ring->rx_dmas[idx] + off, len,
+					DMA_FROM_DEVICE);
+			}
 		}
 
-		/* Return the exact same RX HD to FW with OWN_BIT cleared */
-		{
-			struct wav500_hd rhd = *hd;
-
-			ring->read_idx++;
-			if (ring->read_idx >= ring->count)
-				ring->read_idx = 0;
+		if (!deferred) {
 			wav500_ring_push_hd_nobell(ring, &rhd);
+			returned++;
 		}
-		consumed++;
 	}
 
-	if (consumed) {
-		wav500_ring_doorbell_n(priv, ring, consumed);
+	returned += wav500_reclaim_deferred_rx(priv);
+
+	if (returned)
+		wav500_ring_doorbell_n(priv, ring, returned);
+	if (consumed)
 		wav500_ring_clear_int(priv, ring, consumed);
-	}
 	return (int)consumed;
 }
 
@@ -1339,7 +1459,7 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 
 		spin_unlock_irqrestore(&priv->tx_lock, flags);
 		dma_unmap_single(&priv->pdev->dev, dma, skb->len, DMA_TO_DEVICE);
-		pr_info_ratelimited("wav500 tx ring full: %u/%u w=%u r=%u hds=%u sent=%u head_own=%u head_sid=0x%x own_bm=%#llx\n",
+		pr_debug_ratelimited("wav500 tx ring full: %u/%u w=%u r=%u hds=%u sent=%u head_own=%u head_sid=0x%x own_bm=%#llx\n",
 				    ring->in_use_cnt, ring->count,
 				    ring->write_idx, ring->read_idx,
 				    hds, priv->tx_data_count, rh_own, rh_sid,
