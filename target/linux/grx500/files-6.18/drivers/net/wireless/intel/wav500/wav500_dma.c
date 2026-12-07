@@ -1304,8 +1304,19 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	rx_work = wav500_drain_data_rx(priv, budget);
 
 	if (rx_work < budget && napi_complete_done(napi, rx_work)) {
-		if (priv->dp_irq_enabled)
+		if (priv->dp_irq_enabled) {
 			wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
+			/*
+			 * Re-check status after unmasking: under edge-triggered
+			 * MSI, packets arriving before unmask will not trigger
+			 * a new MSI TLP if the status bit was already high.
+			 */
+			if ((wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f) &&
+			    napi_schedule_prep(napi)) {
+				wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
+				__napi_schedule(napi);
+			}
+		}
 	}
 	return rx_work;
 }

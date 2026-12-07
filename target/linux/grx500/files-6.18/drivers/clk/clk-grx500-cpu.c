@@ -28,7 +28,7 @@ struct grx500_cpu_rate {
 static const struct grx500_cpu_rate grx500_cpu_rates[] = {
 	{ 150000000UL, 9, 9 },
 	{ 300000000UL, 6, 8 },
-	{ 600000000UL, 3, 8 },
+	{ 600000000UL, 3, 3 },
 	{ 800000000UL, 2, 3 },
 };
 

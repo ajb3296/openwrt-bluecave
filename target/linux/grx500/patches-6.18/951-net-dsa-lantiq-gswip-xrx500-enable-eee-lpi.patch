@@ -20,7 +20,7 @@ gigabit PHY power and SoC heat during idle link intervals.
 +	if (port >= 2) {
 +		__set_bit(PHY_INTERFACE_MODE_INTERNAL, config->lpi_interfaces);
 +		config->lpi_capabilities = MAC_100FD | MAC_1000FD;
-+		config->lpi_timer_default = 0x10;
++		config->lpi_timer_default = 0x32;
 +		config->eee_enabled_default = true;
 +	}
  }
@@ -34,7 +34,7 @@ gigabit PHY power and SoC heat during idle link intervals.
 +	if (port == GSWIP_XRX500_R_EXT_PORT) {
 +		__set_bit(PHY_INTERFACE_MODE_INTERNAL, config->lpi_interfaces);
 +		config->lpi_capabilities = MAC_100FD | MAC_1000FD;
-+		config->lpi_timer_default = 0x10;
++		config->lpi_timer_default = 0x32;
 +		config->eee_enabled_default = true;
 +	}
  }
