@@ -1,0 +1,126 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: dsa: tag_gswip3: enable PMAC hardware TX checksum offload
+
+Populate GSWIP 3.0 PMAC TX header bytes 0 and 1 (tcp_chksum, ip_offset,
+tcp_h_offset, tcp_type) for CHECKSUM_PARTIAL TCP/UDP over IPv4/IPv6
+frames, matching vendor 3.10 datapath_api.c. Clear IPv4/L4 checksum
+fields before hardware computation and fall back to skb_checksum_help()
+for unsupported protocols or offsets.
+
+--- a/net/dsa/tag_gswip3.c
++++ b/net/dsa/tag_gswip3.c
+@@ -8,10 +8,14 @@
+ #include <linux/bitfield.h>
+ #include <linux/bitops.h>
+ #include <linux/etherdevice.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
+ #include <linux/skbuff.h>
++#include <linux/tcp.h>
++#include <linux/udp.h>
+ #include <linux/unaligned.h>
+ #include <net/dsa.h>
+ 
+ #include "tag.h"
+ 
+ #define GSWIP3_NAME			"gswip3"
+@@ -21,6 +25,13 @@
+  */
+ #define GSWIP3_HEADER_LEN		8
+ 
++/* Byte 0-1, transmit checksum offload */
++#define GSWIP3_TX_TCP_CSUM		BIT(7)
++#define GSWIP3_TX_IP_OFF_MASK		GENMASK(5, 0)
++#define GSWIP3_TX_L4_OFF_SHIFT		3
++#define GSWIP3_TX_L4_OFF_MASK		GENMASK(7, 3)
++#define GSWIP3_TX_TCP_TYPE_MASK		GENMASK(2, 0)
++
+ /* Byte 2 */
+ #define GSWIP3_SPPID			GENMASK(7, 4)	/* source port */
+ #define  GSWIP3_SPPID_CPU		0
+@@ -40,6 +51,75 @@
+ #define GSWIP3_TX_REDIRECT		BIT(6)
+ #define GSWIP3_TX_TIME_STMP		BIT(5)
+ 
++static bool gswip3_tx_csum(struct sk_buff *skb)
++{
++	unsigned int ip_off, l4_off, l4_hdr_len;
++	struct iphdr *iph;
++	u8 tcp_type;
++	u8 *tag;
++
++	if (skb->ip_summed != CHECKSUM_PARTIAL)
++		return true;
++
++	ip_off = skb_network_offset(skb);
++	if (ip_off > 63)
++		goto fallback;
++
++	l4_off = skb_transport_offset(skb) - ip_off;
++	if (!l4_off || (l4_off & 3) || (l4_off >> 2) > 31)
++		goto fallback;
++
++	if (!pskb_may_pull(skb, ip_off + l4_off))
++		goto fallback;
++
++	iph = (struct iphdr *)(skb->data + ip_off);
++	if (iph->version == 4) {
++		if (iph->protocol == IPPROTO_TCP) {
++			tcp_type = 0; /* TCP_OVER_IPV4 */
++			l4_hdr_len = sizeof(struct tcphdr);
++		} else if (iph->protocol == IPPROTO_UDP) {
++			tcp_type = 1; /* UDP_OVER_IPV4 */
++			l4_hdr_len = sizeof(struct udphdr);
++		} else {
++			goto fallback;
++		}
++	} else if (iph->version == 6) {
++		struct ipv6hdr *ip6h = (struct ipv6hdr *)iph;
++
++		if (ip6h->nexthdr == IPPROTO_TCP) {
++			tcp_type = 2; /* TCP_OVER_IPV6 */
++			l4_hdr_len = sizeof(struct tcphdr);
++		} else if (ip6h->nexthdr == IPPROTO_UDP) {
++			tcp_type = 3; /* UDP_OVER_IPV6 */
++			l4_hdr_len = sizeof(struct udphdr);
++		} else {
++			goto fallback;
++		}
++	} else {
++		goto fallback;
++	}
++
++	if (skb_ensure_writable(skb, ip_off + l4_off + l4_hdr_len))
++		goto fallback;
++
++	tag = skb->data;
++	iph = (struct iphdr *)(skb->data + ip_off);
++	if (iph->version == 4)
++		iph->check = 0;
++
++	if (tcp_type == 0 || tcp_type == 2)
++		((struct tcphdr *)(skb->data + ip_off + l4_off))->check = 0;
++	else
++		((struct udphdr *)(skb->data + ip_off + l4_off))->check = 0;
++
++	tag[0] = GSWIP3_TX_TCP_CSUM | (ip_off & GSWIP3_TX_IP_OFF_MASK);
++	tag[1] = ((l4_off >> 2) << GSWIP3_TX_L4_OFF_SHIFT) | tcp_type;
++	return true;
++
++fallback:
++	return skb_checksum_help(skb) == 0;
++}
++
+ static struct sk_buff *gswip3_tag_xmit(struct sk_buff *skb,
+ 				       struct net_device *dev)
+ {
+@@ -71,6 +143,9 @@
+ 	/* Destination port map, ports 0 to 7 in byte 7 and 8 to 15 in byte 6 */
+ 	put_unaligned_be16(dsa_xmit_port_mask(skb, dev), &gswip3_tag[6]);
+ 
++	if (unlikely(!gswip3_tx_csum(skb)))
++		return NULL;
++
+ 	return skb;
+ }
+ 

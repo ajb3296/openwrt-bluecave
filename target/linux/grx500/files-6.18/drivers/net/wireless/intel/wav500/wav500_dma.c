@@ -1423,9 +1423,8 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 
 	is_mcast = is_multicast_ether_addr(skb->data);
 	if (!is_mcast && wav500_sta_find_sid(priv, skb->data, &sid)) {
-		pr_info_ratelimited("wav500 tx: no sid for %pM vap=%u",
-				    skb->data, vap_id);
-		pr_cont(", sent=%u\n", priv->tx_data_count);
+		pr_debug_ratelimited("wav500 tx: no sid for %pM vap=%u, sent=%u\n",
+				     skb->data, vap_id, priv->tx_data_count);
 		return -ENOENT;
 	}
 

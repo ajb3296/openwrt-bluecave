@@ -48,12 +48,34 @@ skb_copy_bits(), and zero-pad short frames directly in the segment buffer.
  	dev_core_stats_tx_dropped_inc(ndev);
  	return NETDEV_TX_OK;
  }
-@@ -2848,6 +2844,8 @@
+@@ -1939,6 +1935,9 @@
+ 		skb_reserve(skb, XRX500_CBM_RX_HEADROOM + boff);
+ 		skb_put(skb, len);
+ 		dev_sw_netstats_rx_add(ndev, len - PMAC_RX_HDR_LEN);
++		if ((ndev->features & NETIF_F_RXCSUM) &&
++		    (frame[0] & BIT(6)) && !(d->dw1 & BIT(19)))
++			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 		skb->protocol = eth_type_trans(skb, ndev);
+ 		rx->stats.delivered++;
+ 		napi_gro_receive(&rx->napi, skb);
+@@ -1962,6 +1961,9 @@
+ 	memcpy(skb_put(skb, len), frame, len);
+ 	dev_sw_netstats_rx_add(ndev, len - PMAC_RX_HDR_LEN);
+ 
++	if ((ndev->features & NETIF_F_RXCSUM) &&
++	    (frame[0] & BIT(6)) && !(d->dw1 & BIT(19)))
++		skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 	skb->protocol = eth_type_trans(skb, ndev);
+ 	rx->stats.delivered++;
+ 	napi_gro_receive(&rx->napi, skb);
+@@ -2848,6 +2850,10 @@
  	ndev->netdev_ops = &xrx500_cbm_netdev_ops;
  	ndev->ethtool_ops = &xrx500_cbm_ethtool_ops;
  	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
-+	ndev->features |= NETIF_F_SG;
-+	ndev->hw_features |= NETIF_F_SG;
++	ndev->features |= NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
++			  NETIF_F_RXCSUM;
++	ndev->hw_features |= NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
++			     NETIF_F_RXCSUM;
  	ndev->needed_headroom = 0;
  	ndev->min_mtu = ETH_MIN_MTU;
  	ndev->max_mtu = XRX500_CBM_MAX_MTU;
