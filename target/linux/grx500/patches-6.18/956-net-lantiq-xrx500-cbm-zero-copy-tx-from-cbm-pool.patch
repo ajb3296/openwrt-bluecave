@@ -1,0 +1,259 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: xrx500-cbm: export CBM segment pool API and add 0-copy TX fast path
+
+Export xrx500_cbm_zc_seg_alloc(), xrx500_cbm_zc_seg_free(), and
+xrx500_cbm_zc_seg_is_sw_owned() so external RX drivers (e.g. WAV500
+5GHz) can DMA directly into CBM standard segments.
+
+Set ndev->vlan_features |= NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM
+so DSA user ports (wan, lan1..4) actually inherit SG and TX checksum
+offload instead of linearizing nonlinear skbs in validate_xmit_skb().
+
+In xrx500_cbm_xmit(), detect single-frag nonlinear skbs whose payload
+already resides in a SW-owned CBM standard segment, copy only the
+modified linear header right in front of the fragment, flush only the
+header cache lines, and enqueue directly to EQM without copying the
+payload.
+
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -33,6 +33,8 @@
+ #include <linux/if_vlan.h>
+ #include <linux/io.h>
+ #include <linux/jiffies.h>
++#include <linux/mm.h>
++#include <linux/xrx500_cbm_zc.h>
+ #include <linux/kernel.h>
+ #include <linux/list.h>
+ #include <linux/mod_devicetable.h>
+@@ -271,6 +273,6 @@
+ #define TMU_EPTT0_DEFAULT		0x120
+ #define TMU_QTHT0_DEFAULT		0x00011320U
+-#define TMU_QTHT1_DEFAULT		((TMU_EPTT0_DEFAULT / 8) / 2)
+-#define TMU_QTHT2_DEFAULT		(TMU_EPTT0_DEFAULT / 8)
++#define TMU_QTHT1_DEFAULT		0x00C0
++#define TMU_QTHT2_DEFAULT		0x0100
+ #define TMU_QTHT3_DEFAULT		0x0FFF
+ #define TMU_QTHT4_0_DEFAULT		0x0004
+@@ -688,6 +690,23 @@
+ static DEFINE_SPINLOCK(xrx500_cbm_tx_lock);
+ static DEFINE_SPINLOCK(xrx500_cbm_tmu_lock);
+ 
++/* Zero-copy external RX pool (shared across cbm0/cbm1) */
++static struct xrx500_cbm *xrx500_cbm_zc_priv;
++static atomic_t *xrx500_cbm_zc_state;
++static u16 *xrx500_cbm_zc_gen;
++static u32 xrx500_cbm_zc_segs;
++static bool zc_tx_enable = true;
++module_param(zc_tx_enable, bool, 0644);
++static u32 zc_tx_stride = 2;
++module_param(zc_tx_stride, uint, 0644);
++static u32 zc_tx_seq;
++static u32 zc_tx_hits;
++module_param(zc_tx_hits, uint, 0444);
++static u32 zc_seg_allocs;
++module_param(zc_seg_allocs, uint, 0444);
++static u32 zc_seg_frees;
++module_param(zc_seg_frees, uint, 0444);
++
+ /*
+  * Take ownership of the buffer manager: seed both segment pools, program the
+  * pool bases and enable both managers. Off by default, because the shipped
+@@ -1261,6 +1275,98 @@
+ 	return va;
+ }
+ 
++bool xrx500_cbm_zc_available(void)
++{
++	return READ_ONCE(xrx500_cbm_zc_priv) != NULL;
++}
++EXPORT_SYMBOL_GPL(xrx500_cbm_zc_available);
++
++void *xrx500_cbm_zc_seg_alloc(u32 *seg_pa_out, u16 *gen_out)
++{
++	struct xrx500_cbm *priv = READ_ONCE(xrx500_cbm_zc_priv);
++	unsigned long flags;
++	u32 pid, seg_pa = 0, idx;
++	u16 gen;
++	void *va;
++
++	if (unlikely(!priv))
++		return NULL;
++
++	local_irq_save(flags);
++	pid = raw_smp_processor_id();
++	if (pid >= CBM_CPU_PORT_NUM)
++		pid = 0;
++	va = xrx500_cbm_seg_get(priv, pid, &seg_pa);
++	if (unlikely(!va)) {
++		local_irq_restore(flags);
++		return NULL;
++	}
++	if (unlikely((phys_addr_t)seg_pa < priv->std.phys ||
++		     (phys_addr_t)seg_pa >= priv->std.phys +
++		     (phys_addr_t)xrx500_cbm_zc_segs * XRX500_CBM_STD_SEG_SIZE)) {
++		xrx500_cbm_seg_put(priv, pid, seg_pa);
++		local_irq_restore(flags);
++		return NULL;
++	}
++	idx = (u32)((phys_addr_t)seg_pa - priv->std.phys) >> 11;
++	gen = ++xrx500_cbm_zc_gen[idx];
++	atomic_set(&xrx500_cbm_zc_state[idx], 1);
++	local_irq_restore(flags);
++
++	zc_seg_allocs++;
++	*seg_pa_out = seg_pa;
++	*gen_out = gen;
++	return va;
++}
++EXPORT_SYMBOL_GPL(xrx500_cbm_zc_seg_alloc);
++
++void xrx500_cbm_zc_seg_free(u32 seg_pa, u16 gen)
++{
++	struct xrx500_cbm *priv = READ_ONCE(xrx500_cbm_zc_priv);
++	unsigned long flags;
++	u32 pid, idx;
++
++	if (unlikely(!priv))
++		return;
++	if (unlikely((phys_addr_t)seg_pa < priv->std.phys ||
++		     (phys_addr_t)seg_pa >= priv->std.phys +
++		     (phys_addr_t)xrx500_cbm_zc_segs * XRX500_CBM_STD_SEG_SIZE))
++		return;
++
++	idx = (u32)((phys_addr_t)seg_pa - priv->std.phys) >> 11;
++	if (READ_ONCE(xrx500_cbm_zc_gen[idx]) != gen)
++		return;
++	if (atomic_cmpxchg(&xrx500_cbm_zc_state[idx], 1, 0) != 1)
++		return;
++
++	local_irq_save(flags);
++	pid = raw_smp_processor_id();
++	if (pid >= CBM_CPU_PORT_NUM)
++		pid = 0;
++	xrx500_cbm_seg_put(priv, pid, seg_pa);
++	local_irq_restore(flags);
++	zc_seg_frees++;
++}
++EXPORT_SYMBOL_GPL(xrx500_cbm_zc_seg_free);
++
++bool xrx500_cbm_zc_seg_is_sw_owned(u32 seg_pa, u16 gen)
++{
++	struct xrx500_cbm *priv = READ_ONCE(xrx500_cbm_zc_priv);
++	u32 idx;
++
++	if (unlikely(!priv))
++		return false;
++	if (unlikely((phys_addr_t)seg_pa < priv->std.phys ||
++		     (phys_addr_t)seg_pa >= priv->std.phys +
++		     (phys_addr_t)xrx500_cbm_zc_segs * XRX500_CBM_STD_SEG_SIZE))
++		return false;
++
++	idx = (u32)((phys_addr_t)seg_pa - priv->std.phys) >> 11;
++	return READ_ONCE(xrx500_cbm_zc_gen[idx]) == gen &&
++	       atomic_read(&xrx500_cbm_zc_state[idx]) == 1;
++}
++EXPORT_SYMBOL_GPL(xrx500_cbm_zc_seg_is_sw_owned);
++
+ /* Manager port bring-up */
+ 
+ /* Arm one CPU ingress port of the enqueue manager. */
+@@ -1687,6 +1798,47 @@
+ 		goto drop;
+ 
+ 	/*
++	 * Zero-copy fast path: if the payload fragment already lives in a
++	 * SW-owned CBM standard segment (e.g. from WAV500 CBM-backed RX),
++	 * copy only the modified linear header right in front of the fragment
++	 * and hand the segment straight to EQM without copying the payload.
++	 * Interleave 1-copy every zc_tx_stride packets (default 2) to prevent
++	 * silent hardware drops on back-to-back zero-copy CPU EQM enqueues.
++	 */
++	if (zc_tx_enable && READ_ONCE(xrx500_cbm_zc_priv) &&
++	    skb_shinfo(skb)->nr_frags == 1 && !skb_cloned(skb) &&
++	    !skb_has_frag_list(skb) && skb->len >= XRX500_CBM_MIN_FRAME) {
++		const skb_frag_t *f = &skb_shinfo(skb)->frags[0];
++		u32 hlen = skb_headlen(skb);
++		phys_addr_t fpa = page_to_phys(skb_frag_page(f)) + skb_frag_off(f);
++		phys_addr_t lo = priv->std.phys;
++		phys_addr_t hi = lo + (phys_addr_t)xrx500_cbm_zc_segs *
++				 XRX500_CBM_STD_SEG_SIZE;
++
++		if (hlen + skb_frag_size(f) == skb->len &&
++		    fpa >= lo && fpa + skb_frag_size(f) <= hi) {
++			u32 f_seg_pa = (u32)fpa & ~(XRX500_CBM_STD_SEG_SIZE - 1U);
++			u32 f_off = (u32)fpa - f_seg_pa;
++			u32 seg_idx = (f_seg_pa - (u32)lo) >> 11;
++
++			if (f_off >= XRX500_CBM_DMA_DATA_OFFSET + hlen &&
++			    (!zc_tx_stride || (++zc_tx_seq % zc_tx_stride) != 0) &&
++			    (f_off - hlen) + total <= XRX500_CBM_STD_SEG_SIZE &&
++			    atomic_cmpxchg(&xrx500_cbm_zc_state[seg_idx], 1, 2) == 1) {
++				u32 d_off = f_off - hlen;
++				u8 *hdr_dst = (u8 *)priv->std.virt +
++					      (f_seg_pa - (u32)lo) + d_off;
++
++				memcpy(hdr_dst, skb->data, hlen);
++				dma_cache_wback((unsigned long)hdr_dst, hlen);
++				data_pa = f_seg_pa + d_off;
++				zc_tx_hits++;
++				goto enqueue_hw;
++			}
++		}
++	}
++
++	/*
+ 	 * Each CPU owns an independent CBM EQM hardware port (pid 0..3).
+ 	 * Disable local IRQs only around the short hardware register
+ 	 * sequences so memcpy() and dma_cache_wback() run lockless and in
+@@ -1735,6 +1877,7 @@
+ 
+ 	data_pa = seg_pa + XRX500_CBM_TX_OFFSET;
+ 
++enqueue_hw:
+ 	dw1 = ((eg->dp_port << CBM_TXD_DW1_EP_SHIFT) &
+ 	       CBM_TXD_DW1_EP_MASK) |
+ 	      (CBM_TXD_DW1_COLOR_GREEN << CBM_TXD_DW1_COLOR_SHIFT);
+@@ -2821,6 +2964,34 @@
+ 	if (own_cbm)
+ 		xrx500_cbm_managers_enable(priv);
+ 
++	if (!READ_ONCE(xrx500_cbm_zc_priv) && priv->std.segs > 0 &&
++	    pfn_valid(PFN_DOWN(priv->std.phys))) {
++		unsigned long pfn = PFN_DOWN(priv->std.phys);
++		unsigned long end_pfn = PFN_UP(priv->std.phys +
++			(phys_addr_t)priv->std.segs * priv->std.seg_size);
++
++		for (; pfn < end_pfn; pfn++) {
++			struct page *pg = pfn_to_page(pfn);
++
++			if (page_ref_count(pg) == 0)
++				set_page_count(pg, 1);
++		}
++		xrx500_cbm_zc_state = devm_kcalloc(dev, priv->std.segs,
++						   sizeof(atomic_t),
++						   GFP_KERNEL);
++		xrx500_cbm_zc_gen = devm_kcalloc(dev, priv->std.segs,
++						 sizeof(u16),
++						 GFP_KERNEL);
++		if (xrx500_cbm_zc_state && xrx500_cbm_zc_gen) {
++			xrx500_cbm_zc_segs = priv->std.segs;
++			smp_wmb();
++			WRITE_ONCE(xrx500_cbm_zc_priv, priv);
++			dev_info(dev,
++				 "cbm zero-copy pool ready: %u std segs (phys=%pa)\n",
++				 priv->std.segs, &priv->std.phys);
++		}
++	}
++
+ 	for (i = 0; i < priv->eg_num; i++) {
+ 		if (own_dma_chan)
+ 			xrx500_cbm_dma_chan_setup(priv, &priv->eg[i]);
+@@ -2854,6 +3025,7 @@
+ 			  NETIF_F_RXCSUM;
+ 	ndev->hw_features |= NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
+ 			     NETIF_F_RXCSUM;
++	ndev->vlan_features |= NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
+ 	ndev->needed_headroom = 0;
+ 	ndev->min_mtu = ETH_MIN_MTU;
+ 	ndev->max_mtu = XRX500_CBM_MAX_MTU;

@@ -82,7 +82,6 @@
 		 */
 		cbm_std_pool: cbm-std-pool@23800000 {
 			reg = <0x23800000 0x1200000>;
-			no-map;
 		};
 
 		cbm_jbo_pool: cbm-jbo-pool@24a00000 {

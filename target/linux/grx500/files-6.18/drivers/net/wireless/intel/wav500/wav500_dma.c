@@ -11,9 +11,13 @@
 #include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
 #include <linux/ieee80211.h>
+#include <linux/ip.h>
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
+#include <linux/tcp.h>
 #include <linux/unaligned.h>
+#include <linux/xrx500_cbm_zc.h>
+#include <asm/cacheflush.h>
 #include <net/cfg80211.h>
 
 #include "wav500.h"
@@ -145,9 +149,80 @@ err:
 	return -ENOMEM;
 }
 
+static bool rx_cbm_enable = true;
+module_param(rx_cbm_enable, bool, 0644);
+
+static int wav500_ring_alloc_rx_cbm(struct wav500_priv *priv,
+				    struct wav500_dp_ring *ring,
+				    u32 buf_count)
+{
+	u32 i;
+
+	if (buf_count > WAV500_DP_RING_SIZE)
+		buf_count = WAV500_DP_RING_SIZE;
+
+	ring->buf_count = buf_count;
+	ring->buf_stride = XRX500_CBM_ZC_RX_MAX_LEN;
+	ring->rx_cbm_inf_cnt = 0;
+
+	for (i = 0; i < buf_count; i++) {
+		u32 pa = 0;
+		u16 gen = 0;
+		void *va = xrx500_cbm_zc_seg_alloc(&pa, &gen);
+
+		if (!va)
+			goto err;
+		dma_cache_inv((unsigned long)((u8 *)va + XRX500_CBM_ZC_RX_OFFSET),
+			      XRX500_CBM_ZC_RX_MAX_LEN);
+		ring->rx_cbm_va[i] = va;
+		ring->rx_cbm_pa[i] = pa;
+		ring->rx_cbm_gen[i] = gen;
+		ring->rx_dmas[i] = (dma_addr_t)(pa + XRX500_CBM_ZC_RX_OFFSET);
+	}
+	ring->rx_cbm = true;
+	dev_info(&priv->pdev->dev,
+		 "RX ring using %u CBM zero-copy segments (off=%u max=%u)\n",
+		 buf_count, XRX500_CBM_ZC_RX_OFFSET, XRX500_CBM_ZC_RX_MAX_LEN);
+	return 0;
+
+err:
+	while (i--) {
+		xrx500_cbm_zc_seg_free(ring->rx_cbm_pa[i], ring->rx_cbm_gen[i]);
+		ring->rx_cbm_va[i] = NULL;
+		ring->rx_cbm_pa[i] = 0;
+		ring->rx_cbm_gen[i] = 0;
+		ring->rx_dmas[i] = 0;
+	}
+	ring->buf_count = 0;
+	return -ENOMEM;
+}
+
 static void wav500_ring_free_pool(struct wav500_priv *priv,
 				  struct wav500_dp_ring *ring)
 {
+	if (ring->rx_cbm) {
+		u32 i;
+
+		for (i = 0; i < ring->buf_count; i++) {
+			if (!ring->rx_cbm_va[i])
+				continue;
+			xrx500_cbm_zc_seg_free(ring->rx_cbm_pa[i],
+					       ring->rx_cbm_gen[i]);
+			ring->rx_cbm_va[i] = NULL;
+			ring->rx_cbm_pa[i] = 0;
+			ring->rx_cbm_gen[i] = 0;
+			ring->rx_dmas[i] = 0;
+		}
+		for (i = 0; i < ring->rx_cbm_inf_cnt; i++) {
+			xrx500_cbm_zc_seg_free(ring->rx_cbm_inf_pa[i],
+					       ring->rx_cbm_inf_gen[i]);
+			ring->rx_cbm_inf_va[i] = NULL;
+			ring->rx_cbm_inf_pa[i] = 0;
+			ring->rx_cbm_inf_gen[i] = 0;
+		}
+		ring->rx_cbm_inf_cnt = 0;
+		ring->rx_cbm = false;
+	}
 	if (ring->rx_paged) {
 		struct device *dev = &priv->pdev->dev;
 		u32 i;
@@ -188,7 +263,7 @@ static void wav500_populate_rd_pool(struct wav500_priv *priv,
 
 	for (i = 0; i < ring->buf_count; i++) {
 		u32 entry = rd_base + (start_idx + i) * rd_esz;
-		u32 dma = ring->rx_paged ?
+		u32 dma = (ring->rx_paged || ring->rx_cbm) ?
 			  (u32)ring->rx_dmas[i] :
 			  (u32)(ring->buf_pool_dma + i * ring->buf_stride);
 		u32 idx_word_off = entry + (rd_idx_off & ~3U);
@@ -537,7 +612,13 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	 * page_ref_count() drops back to 1.
 	 */
 	priv->tx_ring.buf_stride = WAV500_RX_BUF_SIZE;
-	ret = wav500_ring_alloc_rx_pages(priv, &priv->rx_ring, data_rd_cnt);
+	if (rx_cbm_enable && priv->is_5ghz && xrx500_cbm_zc_available()) {
+		ret = wav500_ring_alloc_rx_cbm(priv, &priv->rx_ring, data_rd_cnt);
+		if (ret)
+			ret = wav500_ring_alloc_rx_pages(priv, &priv->rx_ring, data_rd_cnt);
+	} else {
+		ret = wav500_ring_alloc_rx_pages(priv, &priv->rx_ring, data_rd_cnt);
+	}
 	if (ret)
 		goto err_free;
 	ret = wav500_ring_alloc_pool(priv, &priv->bss_tx_ring, WAV500_BSS_BUF_SIZE, WAV500_BSS_RING_SIZE);
@@ -793,6 +874,101 @@ int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
 	}
 	spin_unlock_irqrestore(&priv->sta_lock, flags);
 	return -ENOENT;
+}
+
+static bool wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
+				      void *seg_va, u32 off, size_t len)
+{
+	const u8 *data = (const u8 *)seg_va + XRX500_CBM_ZC_RX_OFFSET + off;
+	struct page *page = virt_to_page(seg_va);
+	size_t hdr_len = WAV500_RX_HDR_COPY;
+	u32 p_off;
+	struct wav500_vif *vif;
+	struct net_device *ndev;
+	struct sk_buff *skb;
+	int vap_id;
+
+	if (len <= WAV500_RX_HDR_COPY || len > XRX500_CBM_ZC_RX_MAX_LEN)
+		return false;
+
+	/*
+	 * Split at the exact L2+L3+L4 header boundary for TCP/IPv4 so the
+	 * entire TCP payload sits in frag[0] (inside the CBM segment). That
+	 * lets GRO merge and skb_gso_segment() split with nr_frags == 1 per
+	 * segment, enabling direct 0-copy TX in xrx500_cbm_xmit().
+	 */
+	if (data[12] == 0x08 && data[13] == 0x00 &&
+	    len > ETH_HLEN + sizeof(struct iphdr)) {
+		const struct iphdr *iph = (const struct iphdr *)(data + ETH_HLEN);
+		u32 ihl = iph->ihl * 4;
+
+		if (iph->version == 4 && ihl >= 20 &&
+		    iph->protocol == IPPROTO_TCP &&
+		    ETH_HLEN + ihl + sizeof(struct tcphdr) < len) {
+			const struct tcphdr *th =
+				(const struct tcphdr *)(data + ETH_HLEN + ihl);
+			u32 thl = th->doff * 4;
+
+			if (thl >= 20 && ETH_HLEN + ihl + thl < len &&
+			    ETH_HLEN + ihl + thl <= WAV500_RX_HDR_COPY)
+				hdr_len = ETH_HLEN + ihl + thl;
+		}
+	}
+
+	p_off = offset_in_page(seg_va) + XRX500_CBM_ZC_RX_OFFSET + off + hdr_len;
+
+	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len);
+	vif = (vap_id >= 0) ? wav500_vif_by_vap(priv, (u8)vap_id) :
+			      READ_ONCE(priv->primary_vif);
+	if (!vif || !vif->ndev)
+		return false;
+	ndev = vif->ndev;
+
+	skb = napi_alloc_skb(&priv->napi, hdr_len);
+	if (unlikely(!skb)) {
+		ndev->stats.rx_dropped++;
+		return false;
+	}
+	skb_put_data(skb, data, hdr_len);
+	get_page(page);
+	skb_add_rx_frag(skb, 0, page, p_off, len - hdr_len, len - hdr_len);
+	skb->protocol = eth_type_trans(skb, ndev);
+	ndev->stats.rx_packets++;
+	ndev->stats.rx_bytes += len;
+	priv->rx_data_count++;
+	napi_gro_receive(&priv->napi, skb);
+	return true;
+}
+
+static void wav500_reclaim_cbm_inflight(struct wav500_priv *priv)
+{
+	struct wav500_dp_ring *ring = &priv->rx_ring;
+	u16 i = 0;
+
+	while (i < ring->rx_cbm_inf_cnt) {
+		void *va = ring->rx_cbm_inf_va[i];
+		u32 pa = ring->rx_cbm_inf_pa[i];
+		u16 gen = ring->rx_cbm_inf_gen[i];
+
+		if (!xrx500_cbm_zc_seg_is_sw_owned(pa, gen)) {
+			/* Handed to CBM EQM HW (or already reclaimed) */
+			u16 last = --ring->rx_cbm_inf_cnt;
+
+			ring->rx_cbm_inf_va[i] = ring->rx_cbm_inf_va[last];
+			ring->rx_cbm_inf_pa[i] = ring->rx_cbm_inf_pa[last];
+			ring->rx_cbm_inf_gen[i] = ring->rx_cbm_inf_gen[last];
+		} else if (page_ref_count(virt_to_page(va)) == 1) {
+			/* Dropped or consumed locally: return to CBM pool */
+			u16 last = --ring->rx_cbm_inf_cnt;
+
+			xrx500_cbm_zc_seg_free(pa, gen);
+			ring->rx_cbm_inf_va[i] = ring->rx_cbm_inf_va[last];
+			ring->rx_cbm_inf_pa[i] = ring->rx_cbm_inf_pa[last];
+			ring->rx_cbm_inf_gen[i] = ring->rx_cbm_inf_gen[last];
+		} else {
+			i++;
+		}
+	}
 }
 
 static bool wav500_deliver_eth_zc(struct wav500_priv *priv,
@@ -1123,7 +1299,10 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 	u32 consumed = 0, returned = 0;
 	u32 limit = min_t(u32, budget, ring->count);
 
-	returned += wav500_reclaim_deferred_rx(priv);
+	if (ring->rx_cbm)
+		wav500_reclaim_cbm_inflight(priv);
+	else
+		returned += wav500_reclaim_deferred_rx(priv);
 
 	/* NAPI poll is strictly serialized and only this path touches rx_ring,
 	 * so no dp_lock is needed here. That lets napi_gro_receive() run
@@ -1154,7 +1333,50 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 		len = w3 & 0xffff;
 		pkt_type = w0 & 0xff;
 
-		if (idx < ring->buf_count && pkt_type != 0x80 &&
+		if (ring->rx_cbm && idx < ring->buf_count && pkt_type != 0x80 &&
+		    len >= ETH_HLEN && off + len <= ring->buf_stride &&
+		    ring->rx_cbm_va[idx]) {
+			void *old_va = ring->rx_cbm_va[idx];
+			u32 old_pa = ring->rx_cbm_pa[idx];
+			u16 old_gen = ring->rx_cbm_gen[idx];
+			u8 *frame = (u8 *)old_va + XRX500_CBM_ZC_RX_OFFSET + off;
+
+			if (len > WAV500_RX_COPYBREAK &&
+			    ring->rx_cbm_inf_cnt < WAV500_DP_RING_SIZE) {
+				u32 new_pa = 0;
+				u16 new_gen = 0;
+				void *new_va = xrx500_cbm_zc_seg_alloc(&new_pa, &new_gen);
+
+				if (new_va) {
+					dma_cache_inv((unsigned long)((u8 *)new_va +
+						      XRX500_CBM_ZC_RX_OFFSET),
+						      XRX500_CBM_ZC_RX_MAX_LEN);
+					if (wav500_deliver_eth_cbm_zc(priv, old_va, off, len)) {
+						u16 slot = ring->rx_cbm_inf_cnt++;
+
+						ring->rx_cbm_inf_va[slot] = old_va;
+						ring->rx_cbm_inf_pa[slot] = old_pa;
+						ring->rx_cbm_inf_gen[slot] = old_gen;
+						ring->rx_cbm_va[idx] = new_va;
+						ring->rx_cbm_pa[idx] = new_pa;
+						ring->rx_cbm_gen[idx] = new_gen;
+						ring->rx_dmas[idx] = (dma_addr_t)(new_pa +
+							XRX500_CBM_ZC_RX_OFFSET);
+						rhd.w[2] = cpu_to_le32(new_pa +
+							XRX500_CBM_ZC_RX_OFFSET);
+					} else {
+						xrx500_cbm_zc_seg_free(new_pa, new_gen);
+						dma_cache_inv((unsigned long)frame, len);
+					}
+				} else {
+					wav500_deliver_eth_frame(priv, frame, len, true);
+					dma_cache_inv((unsigned long)frame, len);
+				}
+			} else {
+				wav500_deliver_eth_frame(priv, frame, len, true);
+				dma_cache_inv((unsigned long)frame, len);
+			}
+		} else if (!ring->rx_cbm && idx < ring->buf_count && pkt_type != 0x80 &&
 		    len >= ETH_HLEN && off + len <= ring->buf_stride &&
 		    ring->rx_pages[idx]) {
 			struct page *page = ring->rx_pages[idx];
@@ -1189,7 +1411,10 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 		}
 	}
 
-	returned += wav500_reclaim_deferred_rx(priv);
+	if (ring->rx_cbm)
+		wav500_reclaim_cbm_inflight(priv);
+	else
+		returned += wav500_reclaim_deferred_rx(priv);
 
 	if (returned)
 		wav500_ring_doorbell_n(priv, ring, returned);

@@ -58,8 +58,16 @@ struct wav500_dp_ring {
 	size_t buf_pool_len;
 	bool buf_pool_streaming;
 	bool rx_paged;
+	bool rx_cbm;
 	struct page *rx_pages[WAV500_DP_RING_SIZE];
 	dma_addr_t rx_dmas[WAV500_DP_RING_SIZE];
+	void *rx_cbm_va[WAV500_DP_RING_SIZE];
+	u32 rx_cbm_pa[WAV500_DP_RING_SIZE];
+	u16 rx_cbm_gen[WAV500_DP_RING_SIZE];
+	void *rx_cbm_inf_va[WAV500_DP_RING_SIZE];
+	u32 rx_cbm_inf_pa[WAV500_DP_RING_SIZE];
+	u16 rx_cbm_inf_gen[WAV500_DP_RING_SIZE];
+	u16 rx_cbm_inf_cnt;
 	struct wav500_hd rx_def_hd[WAV500_DP_RING_SIZE];
 	u16 rx_def_list[WAV500_DP_RING_SIZE];
 	u16 rx_def_len[WAV500_DP_RING_SIZE];
