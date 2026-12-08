@@ -9,6 +9,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/delay.h>
 #include <linux/math64.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
@@ -17,6 +18,8 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/thermal.h>
+
+#include "thermal_hwmon.h"
 
 #define GRX500_TS_CHIPTOP_CTRL_REG	0x100
 #define GRX500_TS_CHIPTOP_DATA_REG	0x104
@@ -47,11 +50,20 @@ static int grx500_thermal_read_mc(struct grx500_thermal *priv, int *temp_mc)
 
 	mutex_lock(&priv->lock);
 
-	/* Select channel 1, power up sensor (clear SHUNT), and start ADC */
+	/* Select channel 1, power up sensor (clear SHUNT) with SOC_START=0
+	 * first so there is always a clean 0->1 conversion start edge even
+	 * if the bootloader left SOC_START=1 and DATA_VALID=1.
+	 */
 	ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
 				 GRX500_TS_CH_SEL_MASK | GRX500_TS_EN_SHUNT |
 				 GRX500_TS_SOC_START,
-				 GRX500_TS_CH_SEL_1 | GRX500_TS_SOC_START);
+				 GRX500_TS_CH_SEL_1);
+	if (!ret) {
+		udelay(50);
+		ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
+					 GRX500_TS_SOC_START,
+					 GRX500_TS_SOC_START);
+	}
 	if (!ret)
 		ret = regmap_read_poll_timeout(priv->regmap, priv->data_reg,
 					       val,
@@ -107,6 +119,8 @@ static int grx500_thermal_probe(struct platform_device *pdev)
 	if (!IS_ERR(priv->regmap)) {
 		priv->ctrl_reg = GRX500_TS_CHIPTOP_CTRL_REG;
 		priv->data_reg = GRX500_TS_CHIPTOP_DATA_REG;
+	} else if (PTR_ERR(priv->regmap) == -EPROBE_DEFER) {
+		return -EPROBE_DEFER;
 	} else {
 		priv->regmap = syscon_regmap_lookup_by_phandle(dev->of_node,
 							       "intel,rcu");
@@ -121,6 +135,10 @@ static int grx500_thermal_probe(struct platform_device *pdev)
 	if (IS_ERR(tz))
 		return dev_err_probe(dev, PTR_ERR(tz),
 				     "failed to register thermal zone\n");
+
+	ret = devm_thermal_add_hwmon_sysfs(dev, tz);
+	if (ret)
+		dev_warn(dev, "failed to add hwmon sysfs: %d\n", ret);
 
 	ret = grx500_thermal_read_mc(priv, &temp_mc);
 	if (!ret)

@@ -10,11 +10,14 @@
 #include <linux/bitfield.h>
 #include <linux/clk-provider.h>
 #include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 
+#define GRX500_PLL0A_CFG1		0x0008
 #define GRX500_CPU_MUX_BIT		BIT(29)
 #define GRX500_CPU0_DIV_MASK		GENMASK(15, 12)
 #define GRX500_CBM_DIV_MASK		GENMASK(3, 0)
@@ -34,9 +37,21 @@ static const struct grx500_cpu_rate grx500_cpu_rates[] = {
 
 struct grx500_cpu_clk {
 	struct clk_hw hw;
+	struct regmap *cgu_map;
 	void __iomem *reg;
 	spinlock_t lock;
 };
+
+static u32 grx500_pll0a_read(struct grx500_cpu_clk *c)
+{
+	u32 val = 0;
+
+	if (c->cgu_map) {
+		regmap_read(c->cgu_map, GRX500_PLL0A_CFG1, &val);
+		return val;
+	}
+	return readl(c->reg);
+}
 
 static inline struct grx500_cpu_clk *to_grx500_cpu_clk(struct clk_hw *hw)
 {
@@ -47,7 +62,7 @@ static unsigned long grx500_cpu_clk_recalc_rate(struct clk_hw *hw,
 						unsigned long parent_rate)
 {
 	struct grx500_cpu_clk *c = to_grx500_cpu_clk(hw);
-	u32 val = __raw_readl(c->reg);
+	u32 val = grx500_pll0a_read(c);
 	u8 div = FIELD_GET(GRX500_CPU0_DIV_MASK, val);
 	int i;
 
@@ -65,7 +80,7 @@ static unsigned long grx500_cpu_clk_recalc_rate(struct clk_hw *hw,
 static int grx500_cpu_clk_determine_rate(struct clk_hw *hw,
 					 struct clk_rate_request *req)
 {
-	unsigned long best_rate = grx500_cpu_rates[0].rate;
+	unsigned long best_rate = 0;
 	unsigned long best_diff = ULONG_MAX;
 	int i;
 
@@ -82,6 +97,9 @@ static int grx500_cpu_clk_determine_rate(struct clk_hw *hw,
 		}
 	}
 
+	if (best_diff == ULONG_MAX)
+		return -EINVAL;
+
 	req->rate = best_rate;
 	return 0;
 }
@@ -91,7 +109,7 @@ static int grx500_cpu_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 {
 	struct grx500_cpu_clk *c = to_grx500_cpu_clk(hw);
 	unsigned long flags;
-	u32 val;
+	u32 val, mask, bits;
 	u8 div = 0, cbm_div = 0;
 	int i;
 
@@ -105,18 +123,29 @@ static int grx500_cpu_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 	if (!div)
 		return -EINVAL;
 
+	mask = GRX500_CPU0_DIV_MASK | GRX500_CBM_DIV_MASK;
+	bits = FIELD_PREP(GRX500_CPU0_DIV_MASK, div) |
+	       FIELD_PREP(GRX500_CBM_DIV_MASK, cbm_div);
+
+	if (c->cgu_map) {
+		val = grx500_pll0a_read(c);
+		if (val & GRX500_CPU_MUX_BIT)
+			return -EOPNOTSUPP;
+		regmap_update_bits(c->cgu_map, GRX500_PLL0A_CFG1, mask, bits);
+		(void)grx500_pll0a_read(c);
+		return 0;
+	}
+
 	spin_lock_irqsave(&c->lock, flags);
-	val = __raw_readl(c->reg);
+	val = readl(c->reg);
 	if (val & GRX500_CPU_MUX_BIT) {
 		spin_unlock_irqrestore(&c->lock, flags);
 		return -EOPNOTSUPP;
 	}
-	val &= ~(GRX500_CPU0_DIV_MASK | GRX500_CBM_DIV_MASK);
-	val |= FIELD_PREP(GRX500_CPU0_DIV_MASK, div) |
-	       FIELD_PREP(GRX500_CBM_DIV_MASK, cbm_div);
-	__raw_writel(val, c->reg);
+	val = (val & ~mask) | bits;
+	writel(val, c->reg);
 	/* Flush posted write so CPU clock divider takes effect before return */
-	(void)__raw_readl(c->reg);
+	(void)readl(c->reg);
 	spin_unlock_irqrestore(&c->lock, flags);
 
 	return 0;
@@ -139,10 +168,14 @@ static void __init grx500_cpu_clk_init(struct device_node *np)
 	if (!c)
 		return;
 
-	c->reg = of_iomap(np, 0);
-	if (!c->reg) {
-		kfree(c);
-		return;
+	c->cgu_map = syscon_regmap_lookup_by_compatible("intel,grx500-cgu");
+	if (IS_ERR(c->cgu_map)) {
+		c->cgu_map = NULL;
+		c->reg = of_iomap(np, 0);
+		if (!c->reg) {
+			kfree(c);
+			return;
+		}
 	}
 
 	spin_lock_init(&c->lock);
@@ -154,7 +187,8 @@ static void __init grx500_cpu_clk_init(struct device_node *np)
 	ret = clk_hw_register(NULL, &c->hw);
 	if (ret) {
 		pr_err("grx500-cpu-clk: failed to register clock: %d\n", ret);
-		iounmap(c->reg);
+		if (c->reg)
+			iounmap(c->reg);
 		kfree(c);
 		return;
 	}
@@ -163,12 +197,13 @@ static void __init grx500_cpu_clk_init(struct device_node *np)
 	if (ret) {
 		pr_err("grx500-cpu-clk: failed to add OF provider: %d\n", ret);
 		clk_hw_unregister(&c->hw);
-		iounmap(c->reg);
+		if (c->reg)
+			iounmap(c->reg);
 		kfree(c);
 		return;
 	}
 
-	val = __raw_readl(c->reg);
+	val = grx500_pll0a_read(c);
 	pr_info("grx500-cpu-clk: ready (PLL0A_CFG1=0x%08x mux=%lu div=%lu rate=%lu MHz)\n",
 		val, (unsigned long)FIELD_GET(GRX500_CPU_MUX_BIT, val),
 		(unsigned long)FIELD_GET(GRX500_CPU0_DIV_MASK, val),

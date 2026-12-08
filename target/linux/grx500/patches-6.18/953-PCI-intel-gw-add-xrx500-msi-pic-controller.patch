@@ -63,7 +63,7 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
  };
  
  static void pcie_update_bits(void __iomem *base, u32 ofs, u32 mask, u32 val)
-@@ -625,12 +655,157 @@
+@@ -625,12 +655,175 @@
  	.init = intel_pcie_rc_init,
  };
  
@@ -121,6 +121,9 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +	msg->data = data_val;
 +
 +	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
++	if (irqd_irq_masked(d) ||
++	    (readl(pcie->msi.pic + hwirq * 4) & XRX500_MSI_PIC_INT_DISABLE))
++		entry |= XRX500_MSI_PIC_INT_DISABLE;
 +	writel(entry, pcie->msi.pic + hwirq * 4);
 +	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
 +}
@@ -133,15 +136,24 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +	struct dw_pcie_rp *pp = irq_data_get_irq_chip_data(d);
 +	struct intel_pcie *pcie = dev_get_drvdata(to_dw_pcie_from_pp(pp)->dev);
 +	int gic_irq = pcie->msi.slots[d->hwirq].gic_irq;
++	struct irq_desc *gic_desc = irq_to_desc(gic_irq);
 +	struct irq_data *gic_d = irq_get_irq_data(gic_irq);
++	unsigned long flags;
 +	int ret;
 +
-+	if (!gic_d || !gic_d->chip || !gic_d->chip->irq_set_affinity)
++	if (!gic_desc || !gic_d || !gic_d->chip ||
++	    !gic_d->chip->irq_set_affinity)
 +		return -EINVAL;
 +
++	raw_spin_lock_irqsave(&gic_desc->lock, flags);
 +	ret = gic_d->chip->irq_set_affinity(gic_d, mask, force);
-+	if (ret >= 0)
-+		irq_data_update_effective_affinity(d, mask);
++	if (ret >= 0) {
++		const struct cpumask *eff =
++			irq_data_get_effective_affinity_mask(gic_d);
++
++		irq_data_update_effective_affinity(d, eff ? eff : mask);
++	}
++	raw_spin_unlock_irqrestore(&gic_desc->lock, flags);
 +	return ret;
 +}
 +#endif
@@ -208,7 +220,13 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +		snprintf(name, sizeof(name), "msi%d", i);
 +		irq = platform_get_irq_byname(pdev, name);
 +		if (irq < 0) {
++			int j;
++
 +			dev_err(dev, "missing %s IRQ: %d\n", name, irq);
++			for (j = 0; j < i; j++)
++				irq_set_chained_handler_and_data(
++					pcie->msi.slots[j].gic_irq, NULL, NULL);
++			dw_pcie_free_msi(pp);
 +			return irq;
 +		}
 +		pcie->msi.slots[i].pcie = pcie;

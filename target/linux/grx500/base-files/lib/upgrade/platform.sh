@@ -33,7 +33,30 @@ bluecave_get_active_bank() {
 }
 
 platform_check_image() {
-	return 0
+	local board=$(board_name)
+
+	case "$board" in
+	asus,blue-cave)
+		nand_do_platform_check "$board" "$1"
+		return $?
+		;;
+	*)
+		return 0
+		;;
+	esac
+}
+
+bluecave_attach_ubi() {
+	local ubidev mtdnum
+
+	ubidev="$(nand_find_ubi "$CI_UBIPART")"
+	[ -n "$ubidev" ] && return 0
+
+	# Stock Blue Cave UBI uses 2048-byte VID header offset; attach explicitly
+	# so nand_attach_ubi() never falls through to ubiformat -y (e.g. from initramfs).
+	mtdnum="$(find_mtd_index "$CI_UBIPART")"
+	[ -n "$mtdnum" ] || return 1
+	ubiattach -m "$mtdnum" -O 2048
 }
 
 platform_do_upgrade() {
@@ -42,18 +65,29 @@ platform_do_upgrade() {
 	case "$board" in
 	asus,blue-cave)
 		# Stock U-Boot attaches UBI on MTD "system_sw" with dual A/B
-		# volumes (kernelA/rootfsA and kernelB/rootfsB) and switches
-		# banks via update_chk:
+		# kernel volumes (kernelA/kernelB) and switches banks via update_chk:
 		#   update_chk=1 -> check_image1 -> switchbankB; update_chk=0; save
 		#   update_chk=3 -> check_image3 -> switchbankA; update_chk=2; save
+		# Note: OpenWrt auto-mounts the shared "rootfs" UBI volume.
 		local bank=$(bluecave_get_active_bank)
+		local cmd="$(identify_if_gzip "$1")cat"
 
 		CI_UBIPART="system_sw"
+		CI_ROOTPART="rootfs"
+
+		if ! nand_verify_if_gzip_file "$1" "$cmd" ||
+		   ! nand_verify_tar_file "$1" "$cmd"; then
+			nand_do_upgrade_failed
+		fi
+
+		if ! bluecave_attach_ubi; then
+			nand_do_upgrade_failed
+		fi
+
 		if command -v fw_setenv >/dev/null 2>&1 && [ -s /etc/fw_env.config ]; then
-			# Power-loss-safe A/B upgrade: write to the INACTIVE bank,
-			# and arm stock U-Boot to switch ONLY after flashing succeeds.
-			local next_chk
-			CI_ROOTPART="rootfs"
+			# Write kernel to the INACTIVE bank and arm stock U-Boot
+			# to switch ONLY after flashing and volume check succeed.
+			local next_chk ubidev kern_ubivol root_ubivol
 			if [ "$bank" = "B" ]; then
 				CI_KERNPART="kernelA"
 				next_chk=3
@@ -62,15 +96,19 @@ platform_do_upgrade() {
 				next_chk=1
 			fi
 
-			if nand_upgrade_tar "$1"; then
-				fw_setenv update_chk "$next_chk"
-				nand_do_upgrade_success
-			else
-				nand_do_upgrade_failed
+			if nand_upgrade_tar "$1" "$cmd"; then
+				ubidev="$(nand_find_ubi "$CI_UBIPART")"
+				kern_ubivol="$(nand_find_volume "$ubidev" "$CI_KERNPART")"
+				root_ubivol="$(nand_find_volume "$ubidev" "$CI_ROOTPART")"
+				if [ -n "$kern_ubivol" ] && [ -n "$root_ubivol" ] &&
+				   fw_setenv update_chk "$next_chk"; then
+					sync
+					nand_do_upgrade_success
+				fi
 			fi
+			nand_do_upgrade_failed
 		else
 			# Fallback when fw_setenv is unavailable: update active bank in-place.
-			CI_ROOTPART="rootfs"
 			if [ "$bank" = "B" ]; then
 				CI_KERNPART="kernelB"
 			else

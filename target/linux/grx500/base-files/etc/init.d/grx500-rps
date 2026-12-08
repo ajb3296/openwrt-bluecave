@@ -15,6 +15,8 @@
 # pass so it never races driver probe.
 
 START=99
+EXTRA_COMMANDS="apply_now"
+EXTRA_HELP="	apply_now	Re-apply RPS masks and IRQ affinities without background wait"
 
 # 4-core IRQ + RPS layout (MIPS interAptiv, 2 cores / 4 VPEs: CPU0..CPU3):
 #   CPU0 (mask 1, Core 0 VPE0): CBM/HDMA (cbm0/cbm1 WAN/LAN DMA RX IRQs + NAPI)
@@ -47,12 +49,17 @@ apply() {
 		dev=${q#/sys/class/net/}
 		dev=${dev%%/*}
 		case "$dev" in
+			lo)           continue ;;
 			phy1*|wlan1*) echo 3 > "$q/rps_cpus" 2>/dev/null ;; # Core 0 (off Core 1 5G IRQ)
 			phy0*|wlan0*) echo 8 > "$q/rps_cpus" 2>/dev/null ;; # CPU3 (off CPU0 DMA RX, CPU1 2.4G, CPU2 5G)
 			*)            echo "$mask" > "$q/rps_cpus" 2>/dev/null ;;
 		esac
 	done
 	pin_irqs
+}
+
+apply_now() {
+	apply
 }
 
 start() {

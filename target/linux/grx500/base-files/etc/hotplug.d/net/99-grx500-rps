@@ -25,6 +25,6 @@ done
 # overwrite eth0/phy*-ap* rps_cpus; re-sweep after it settles.
 case "$INTERFACE" in
 	phy*-ap*)
-		( sleep 3; /etc/init.d/grx500-rps start ) >/dev/null 2>&1 &
+		( sleep 3; /etc/init.d/grx500-rps apply_now ) >/dev/null 2>&1 &
 		;;
 esac

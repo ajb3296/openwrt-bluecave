@@ -9,24 +9,27 @@ on demand via intel_clk_gate_enable().
 
 --- a/drivers/clk/intel/clk-grx500.c
 +++ b/drivers/clk/intel/clk-grx500.c
-@@ -182,6 +182,21 @@
+@@ -182,6 +182,24 @@
  				    ARRAY_SIZE(grx500_branch_clks));
  	of_clk_add_hw_provider(np, of_clk_hw_onecell_get, &ctx->clk_data);
  
 +	/*
-+	 * Gate peripheral blocks that are unused on GRX350/Blue Cave and left
-+	 * enabled by U-Boot under clk_ignore_unused. If any consumer later
-+	 * enables one via CCF, intel_clk_gate_enable() re-enables it on demand.
++	 * Gate CCF-registered peripheral blocks left enabled by U-Boot under
++	 * clk_ignore_unused; any CCF consumer re-enables them on demand.
 +	 */
 +	regmap_write(map, GRX500_CLK_GSR1 + 0x8,
-+		     BIT(G_VCODEC_SHIFT) | BIT(G_DMA0_SHIFT) |
-+		     BIT(G_SPI1_SHIFT) | BIT(G_SPI0_SHIFT) |
-+		     BIT(G_SSO_SHIFT) | BIT(G_GPTC0_SHIFT) |
-+		     BIT(G_GPTC1_SHIFT) | BIT(G_GPTC2_SHIFT) |
-+		     BIT(G_CPYTO_SHIFT) | BIT(G_MPE_SHIFT) |
-+		     BIT(G_TDM_SHIFT));
++		     BIT(G_DMA0_SHIFT) | BIT(G_SSO_SHIFT) |
++		     BIT(G_GPTC0_SHIFT) | BIT(G_GPTC1_SHIFT) |
++		     BIT(G_GPTC2_SHIFT));
 +	regmap_write(map, GRX500_CLK_GSR2 + 0x8,
 +		     BIT(G_PCIE2_SHIFT));
++
++	/* Unregistered blocks unused on ASUS Blue Cave only */
++	if (of_machine_is_compatible("asus,blue-cave"))
++		regmap_write(map, GRX500_CLK_GSR1 + 0x8,
++			     BIT(G_VCODEC_SHIFT) | BIT(G_SPI1_SHIFT) |
++			     BIT(G_SPI0_SHIFT) | BIT(G_CPYTO_SHIFT) |
++			     BIT(G_MPE_SHIFT) | BIT(G_TDM_SHIFT));
 +
  	pr_debug("%s clk init done!\n", __func__);
  }

@@ -95,6 +95,7 @@ struct wav500_chan_survey {
 
 struct wav500_sta_entry {
 	bool used;
+	bool authorized;
 	u8 mac[ETH_ALEN];
 	u16 sid;
 	u8 vap_id;
@@ -145,6 +146,13 @@ struct wav500_vif {
 	void *beacon_buf;
 	dma_addr_t beacon_dma;
 	size_t beacon_alloc_len;
+	/* Per-VAP post-CSA beacon state */
+	u8 *csa_after_head;
+	size_t csa_after_head_len;
+	u8 *csa_after_tail;
+	size_t csa_after_tail_len;
+	unsigned int csa_link_id;
+	bool csa_pending;
 };
 
 struct wav500_chi {
@@ -258,7 +266,8 @@ struct wav500_priv {
 	u32 coc_last_pkts;
 	u32 coc_last_pps;
 	u8 coc_idle_ticks;
-	/* On-chip thermal zone + TX power backoff cooling device */
+	/* On-chip thermal zone + TX power backoff cooling device + hwmon */
+	struct device *hwmon_dev;
 	struct thermal_zone_device *tzd;
 	struct thermal_cooling_device *cdev;
 	u8 tx_power_offset;
@@ -299,6 +308,9 @@ struct wav500_priv {
 	struct completion man_cfm;
 	bool man_pending;
 	u16 man_pending_idx;
+	u16 man_pending_msg_id;
+	u16 man_next_slot;
+	int man_err;
 	u8 man_cfm_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
 	u32 man_cfm_count;
 	u32 man_ind_count;
@@ -382,12 +394,17 @@ int wav500_dma_tx_eapol(struct wav500_priv *priv, u8 vap_id,
 			const u8 *buf, size_t len);
 int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		       struct sk_buff *skb);
-int wav500_sta_find_sid(struct wav500_priv *priv, const u8 *mac, u16 *sid_out);
-int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid, u8 vap_id);
-void wav500_sta_unregister(struct wav500_priv *priv, const u8 *mac);
+int wav500_sta_find_sid(struct wav500_priv *priv, u8 vap_id, const u8 *mac, u16 *sid_out);
+int wav500_sta_find_tx(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
+		       u16 *sid_out, bool *auth_out);
+int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
+			u8 vap_id, bool authorized);
+int wav500_sta_set_authorized(struct wav500_priv *priv, u8 vap_id,
+			      const u8 *mac, bool authorized);
+void wav500_sta_unregister(struct wav500_priv *priv, u8 vap_id, const u8 *mac);
 int wav500_sta_snapshot_vap(struct wav500_priv *priv, u8 vap_id,
 			    u8 (*macs)[ETH_ALEN], u16 *sids, int max_count);
-int wav500_sta_fill_sinfo(struct wav500_priv *priv, const u8 *mac,
+int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 			  struct station_info *sinfo);
 int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
 			u8 *mac_out, struct station_info *sinfo);

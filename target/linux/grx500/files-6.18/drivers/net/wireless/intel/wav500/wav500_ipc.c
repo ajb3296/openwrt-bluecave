@@ -66,12 +66,12 @@ static void wav500_shram_read_bytes(struct wav500_priv *priv, u32 off,
 static void wav500_shram_write_bytes(struct wav500_priv *priv, u32 off,
 				     const void *src, size_t len)
 {
-	const __le32 *in = src;
+	const u8 *in = src;
 	size_t words = len / 4;
 	size_t i;
 
 	for (i = 0; i < words; i++)
-		wav500_w32(priv, off + i * 4, le32_to_cpu(in[i]));
+		wav500_w32(priv, off + i * 4, get_unaligned_le32(in + i * 4));
 	wmb();
 }
 
@@ -101,7 +101,8 @@ int wav500_chi_parse(struct wav500_priv *priv)
 		 chi->man_ind_bdr_off, chi->man_ind_bdr_cnt,
 		 chi->man_req_bdr_off, chi->man_req_bdr_cnt);
 
-	if (!chi->ind_ring_cnt || !chi->req_ring_cnt || !chi->man_req_bdr_cnt) {
+	if (!chi->ind_ring_cnt || !chi->req_ring_cnt ||
+	    !chi->man_req_bdr_cnt || !chi->man_ind_bdr_cnt) {
 		dev_err(dev, "CHI ring parameters invalid\n");
 		return -EIO;
 	}
@@ -215,6 +216,11 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 			chi->ind_ring_idx = 0;
 
 		if (type == WAV500_RING_TYPE_MAN_REQ) {
+			if (idx >= chi->man_req_bdr_cnt) {
+				dev_warn_ratelimited(dev, "MAN_REQ idx %u >= %u\n",
+						     idx, chi->man_req_bdr_cnt);
+				continue;
+			}
 			u32 bdr_off = chi->man_req_bdr_off +
 				      idx * WAV500_MAN_REQ_SLOT_SIZE;
 
@@ -224,10 +230,16 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 							bdr_off + WAV500_MAN_REQ_HDR_SIZE,
 							priv->man_cfm_buf,
 							WAV500_MAN_REQ_PAYLOAD_MAX);
+				priv->man_err = 0;
 				priv->man_pending = false;
 				complete(&priv->man_cfm);
 			}
 		} else if (type == WAV500_RING_TYPE_MAN_IND) {
+			if (idx >= chi->man_ind_bdr_cnt) {
+				dev_warn_ratelimited(dev, "MAN_IND idx %u >= %u\n",
+						     idx, chi->man_ind_bdr_cnt);
+				continue;
+			}
 			u32 bdr_off = chi->man_ind_bdr_off +
 				      idx * WAV500_MAN_IND_SLOT_SIZE;
 			u32 hdr1 = wav500_r32(priv, bdr_off + 4);
@@ -268,6 +280,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					}
 				}
 				if (priv->man_pending) {
+					priv->man_err = -EIO;
 					priv->man_pending = false;
 					complete(&priv->man_cfm);
 				}
@@ -324,18 +337,29 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	struct wav500_chi *chi = &priv->chi;
 	u8 aligned_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
 	u32 slot_off, ring_word;
-	u16 slot_idx = 0;
-	unsigned long deadline;
+	u16 slot_idx;
+	unsigned long deadline, flags;
 	int ret = 0;
 
-	if (!priv->fw_ready || !chi->man_req_bdr_cnt)
+	if (!READ_ONCE(priv->fw_ready) || !chi->man_req_bdr_cnt)
 		return -ENODEV;
 	if (req_len > WAV500_MAN_REQ_PAYLOAD_MAX ||
 	    rsp_len > WAV500_MAN_REQ_PAYLOAD_MAX)
 		return -EINVAL;
 
 	mutex_lock(&priv->man_lock);
+	if (!READ_ONCE(priv->fw_ready)) {
+		mutex_unlock(&priv->man_lock);
+		return -ENODEV;
+	}
+	if ((msg_id == WAV500_UMI_MAN_GET_TEMPERATURE_REQ ||
+	     msg_id == WAV500_UMI_MAN_SET_ANTENNAS_REQ) &&
+	    !READ_ONCE(priv->radio_on)) {
+		mutex_unlock(&priv->man_lock);
+		return -ENODATA;
+	}
 
+	slot_idx = priv->man_next_slot++ % chi->man_req_bdr_cnt;
 	slot_off = chi->man_req_bdr_off + slot_idx * WAV500_MAN_REQ_SLOT_SIZE;
 
 	/* Write 16-byte BDR header (msg_id in word 1 bits [31:16]) */
@@ -351,9 +375,13 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	wav500_shram_write_bytes(priv, slot_off + WAV500_MAN_REQ_HDR_SIZE,
 				 aligned_buf, ALIGN(max_t(size_t, req_len, 4), 4));
 
+	spin_lock_irqsave(&priv->ind_lock, flags);
 	reinit_completion(&priv->man_cfm);
 	priv->man_pending_idx = slot_idx;
+	priv->man_pending_msg_id = msg_id;
+	priv->man_err = 0;
 	priv->man_pending = true;
+	spin_unlock_irqrestore(&priv->ind_lock, flags);
 
 	ring_word = WAV500_RING_TYPE_MAN_REQ |
 		    ((u32)(slot_idx & 0x3ff) << 5) |
@@ -362,22 +390,28 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 
 	/* Wait for IRQ completion, with short polling fallback for bring-up */
 	deadline = jiffies + msecs_to_jiffies(timeout_ms);
-	while (priv->man_pending && time_before(jiffies, deadline)) {
+	while (READ_ONCE(priv->man_pending) && time_before(jiffies, deadline)) {
 		if (wait_for_completion_timeout(&priv->man_cfm,
 						msecs_to_jiffies(20)))
 			break;
 		wav500_ipc_poll_rx(priv);
 	}
 
+	spin_lock_irqsave(&priv->ind_lock, flags);
 	if (priv->man_pending) {
 		priv->man_pending = false;
 		ret = -ETIMEDOUT;
-		dev_info(&priv->pdev->dev,
-			 "UMI TIMEOUT id=0x%04x vap=%u after %ums\n",
-			 msg_id, vap_idx, timeout_ms);
+	} else if (priv->man_err) {
+		ret = priv->man_err;
 	} else if (rsp && rsp_len) {
 		memcpy(rsp, priv->man_cfm_buf, rsp_len);
 	}
+	spin_unlock_irqrestore(&priv->ind_lock, flags);
+
+	if (ret == -ETIMEDOUT)
+		dev_info(&priv->pdev->dev,
+			 "UMI TIMEOUT id=0x%04x vap=%u after %ums\n",
+			 msg_id, vap_idx, timeout_ms);
 
 	mutex_unlock(&priv->man_lock);
 	return ret;
@@ -515,15 +549,8 @@ int wav500_load_cal(struct wav500_priv *priv)
 					ether_addr_copy(priv->mac_addr, &val[5]);
 					ether_addr_copy(priv->wiphy->perm_addr,
 							priv->mac_addr);
-					if (ndev) {
-						bool locked = rtnl_is_locked();
-
-						if (!locked)
-							rtnl_lock();
+					if (ndev)
 						eth_hw_addr_set(ndev, priv->mac_addr);
-						if (!locked)
-							rtnl_unlock();
-					}
 				}
 			}
 		} else if (tag == 0x84 && len >= 2) {
@@ -677,8 +704,10 @@ int wav500_load_psdb(struct wav500_priv *priv)
 
 		tr = get_unaligned_le32(d + toff + 4);
 		tc = get_unaligned_le32(d + toff + 8);
+		if (tr > 2000 || tc > 2000)
+			continue;
 		twords = 2 + tr * tc;
-		if (toff + 4 + twords * 4 > fw->size || twords * 4 > 8000)
+		if (twords > 2000 || (size_t)toff + 4 + (size_t)twords * 4 > fw->size)
 			continue;
 
 		wav500_shram_write_bytes(priv, WAV500_PM_SHRAM_OFF,
@@ -1857,7 +1886,7 @@ int wav500_umi_set_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	int ret;
 
 	if (!params || !params->key || !params->key_len)
-		return 0;
+		return -EINVAL;
 
 	/* WAV500 FW UMI_SET_KEY (0x0405) only accepts key_idx 0..3; passing
 	 * IGTK indices 4..5 trips MAC_FATAL (GroupID=87). Return 0 so hostapd
@@ -1884,7 +1913,7 @@ int wav500_umi_set_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		cipher_id = 5;
 		break;
 	default:
-		return 0;
+		return -EOPNOTSUPP;
 	}
 
 	/* [0..1] status, [2..3] sid, [4..5] key_type, [6..7] cipher,

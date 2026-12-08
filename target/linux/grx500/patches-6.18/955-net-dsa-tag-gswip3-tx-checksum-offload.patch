@@ -9,7 +9,7 @@ for unsupported protocols or offsets.
 
 --- a/net/dsa/tag_gswip3.c
 +++ b/net/dsa/tag_gswip3.c
-@@ -8,10 +8,14 @@
+@@ -8,10 +8,15 @@
  #include <linux/bitfield.h>
  #include <linux/bitops.h>
  #include <linux/etherdevice.h>
@@ -20,6 +20,7 @@ for unsupported protocols or offsets.
 +#include <linux/udp.h>
  #include <linux/unaligned.h>
  #include <net/dsa.h>
++#include <net/ip.h>
  
  #include "tag.h"
  
@@ -38,7 +39,7 @@ for unsupported protocols or offsets.
  /* Byte 2 */
  #define GSWIP3_SPPID			GENMASK(7, 4)	/* source port */
  #define  GSWIP3_SPPID_CPU		0
-@@ -40,6 +51,75 @@
+@@ -40,6 +51,95 @@
  #define GSWIP3_TX_REDIRECT		BIT(6)
  #define GSWIP3_TX_TIME_STMP		BIT(5)
  
@@ -60,27 +61,46 @@ for unsupported protocols or offsets.
 +	if (!l4_off || (l4_off & 3) || (l4_off >> 2) > 31)
 +		goto fallback;
 +
-+	if (!pskb_may_pull(skb, ip_off + l4_off))
++	/* Ensure CHECKSUM_PARTIAL targets this outer L4 header, not inner/tunneled */
++	if (skb_checksum_start_offset(skb) != ip_off + l4_off)
++		goto fallback;
++
++	if (!pskb_may_pull(skb, ip_off + 1))
 +		goto fallback;
 +
 +	iph = (struct iphdr *)(skb->data + ip_off);
 +	if (iph->version == 4) {
-+		if (iph->protocol == IPPROTO_TCP) {
++		if (l4_off < sizeof(struct iphdr) ||
++		    !pskb_may_pull(skb, ip_off + l4_off))
++			goto fallback;
++		iph = (struct iphdr *)(skb->data + ip_off);
++		if ((unsigned int)iph->ihl * 4 != l4_off ||
++		    (iph->frag_off & htons(IP_MF | IP_OFFSET)))
++			goto fallback;
++		if (iph->protocol == IPPROTO_TCP &&
++		    skb->csum_offset == offsetof(struct tcphdr, check)) {
 +			tcp_type = 0; /* TCP_OVER_IPV4 */
 +			l4_hdr_len = sizeof(struct tcphdr);
-+		} else if (iph->protocol == IPPROTO_UDP) {
++		} else if (iph->protocol == IPPROTO_UDP &&
++			   skb->csum_offset == offsetof(struct udphdr, check)) {
 +			tcp_type = 1; /* UDP_OVER_IPV4 */
 +			l4_hdr_len = sizeof(struct udphdr);
 +		} else {
 +			goto fallback;
 +		}
 +	} else if (iph->version == 6) {
-+		struct ipv6hdr *ip6h = (struct ipv6hdr *)iph;
++		struct ipv6hdr *ip6h;
 +
-+		if (ip6h->nexthdr == IPPROTO_TCP) {
++		if (l4_off != sizeof(struct ipv6hdr) ||
++		    !pskb_may_pull(skb, ip_off + l4_off))
++			goto fallback;
++		ip6h = (struct ipv6hdr *)(skb->data + ip_off);
++		if (ip6h->nexthdr == IPPROTO_TCP &&
++		    skb->csum_offset == offsetof(struct tcphdr, check)) {
 +			tcp_type = 2; /* TCP_OVER_IPV6 */
 +			l4_hdr_len = sizeof(struct tcphdr);
-+		} else if (ip6h->nexthdr == IPPROTO_UDP) {
++		} else if (ip6h->nexthdr == IPPROTO_UDP &&
++			   skb->csum_offset == offsetof(struct udphdr, check)) {
 +			tcp_type = 3; /* UDP_OVER_IPV6 */
 +			l4_hdr_len = sizeof(struct udphdr);
 +		} else {
@@ -105,6 +125,7 @@ for unsupported protocols or offsets.
 +
 +	tag[0] = GSWIP3_TX_TCP_CSUM | (ip_off & GSWIP3_TX_IP_OFF_MASK);
 +	tag[1] = ((l4_off >> 2) << GSWIP3_TX_L4_OFF_SHIFT) | tcp_type;
++	skb->ip_summed = CHECKSUM_NONE;
 +	return true;
 +
 +fallback:

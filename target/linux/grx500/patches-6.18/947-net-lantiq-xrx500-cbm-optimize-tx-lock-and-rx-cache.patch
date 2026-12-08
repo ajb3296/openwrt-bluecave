@@ -34,7 +34,91 @@ Three hot-path bottlenecks cap forwarded throughput on GRX350:
  
  /*
   * Maximum size of a single frame the receive ring can hold: the switch's
-@@ -1693,14 +1693,13 @@ static netdev_tx_t xrx500_cbm_xmit(struc
+@@ -546,10 +546,10 @@
+  * of a segment the hardware never took ownership of.
+  */
+ struct xrx500_cbm_stats {
+-	u64 pops;
+-	u64 rollbacks;
+-	u64 pool_empty;
+-	u64 stops;
++	atomic64_t pops;
++	atomic64_t rollbacks;
++	atomic64_t pool_empty;
++	atomic64_t stops;
+ 	u64 wakes;
+ 	u64 polls;
+ 	u64 noport;
+@@ -670,18 +670,18 @@ struct xrx500_cbm {
+ 	struct timer_list restart;
+ 
+ 	struct xrx500_cbm_stats stats;
+-	unsigned int force_empty;
++	atomic_t force_empty;
+ 	bool closing;
+ 
+ 	struct xrx500_cbm_rx rx;
+ 	struct list_head node;
+ };
+ 
+ /*
+  * The enqueue manager's descriptor windows and the traffic manager's
+  * indirect-table staging window are one piece of hardware each, shared by
+  * every conduit the buffer manager serves, so the locks that serialise them
+  * belong to the driver rather than to a conduit.
+  */
+-static DEFINE_SPINLOCK(xrx500_cbm_tx_lock);
++static __maybe_unused DEFINE_SPINLOCK(xrx500_cbm_tx_lock);
+ static DEFINE_SPINLOCK(xrx500_cbm_tmu_lock);
+@@ -1220,7 +1220,7 @@ static void xrx500_cbm_seg_put(struct xr
+ 	cbm_w32(priv->dqm, dqm_cpu_off(pid, CBM_DQM_EGP_PTR_RTN),
+ 		pa & FSQM_POOL_EMPTY);
+ 	wmb(); /* the return must land before the segment is reused */
+-	priv->stats.rollbacks++;
++	atomic64_inc(&priv->stats.rollbacks);
+ }
+ 
+ /**
+@@ -1249,9 +1249,8 @@ static void *xrx500_cbm_seg_get(struct x
+ 	u32 addr;
+ 	void *va;
+ 
+-	if (priv->force_empty) {
+-		priv->force_empty--;
+-		priv->stats.pool_empty++;
++	if (atomic_add_unless(&priv->force_empty, -1, 0)) {
++		atomic64_inc(&priv->stats.pool_empty);
+ 		return NULL;
+ 	}
+ 
+@@ -1263,11 +1262,11 @@ static void *xrx500_cbm_seg_get(struct x
+ 	local_irq_restore(flags);
+ 
+ 	if ((addr & FSQM_POOL_EMPTY) == FSQM_POOL_EMPTY) {
+-		priv->stats.pool_empty++;
++		atomic64_inc(&priv->stats.pool_empty);
+ 		return NULL;
+ 	}
+ 
+-	priv->stats.pops++;
++	atomic64_inc(&priv->stats.pops);
+ 	*pa = addr;
+ 
+ 	va = xrx500_cbm_seg_to_virt(priv, *pa);
+@@ -1595,11 +1594,7 @@ static void xrx500_cbm_restart(struct ti
+ 	 * so a count only that path spent would hold the queue closed for
+ 	 * every answer past the first until it was cleared by hand.
+ 	 */
+-	scoped_guard(spinlock_irqsave, &xrx500_cbm_tx_lock) {
+-		forced = priv->force_empty != 0;
+-		if (forced)
+-			priv->force_empty--;
+-	}
++	forced = atomic_add_unless(&priv->force_empty, -1, 0);
+ 
+ 	if (forced ||
+ 	    xrx500_cbm_free_segs(priv) < XRX500_CBM_RESTART_WATERMARK) {
+@@ -1693,14 +1687,13 @@ static netdev_tx_t xrx500_cbm_xmit(struc
  	if (XRX500_CBM_TX_OFFSET + total > XRX500_CBM_STD_SEG_SIZE)
  		goto drop;
  
@@ -54,7 +138,12 @@ Three hot-path bottlenecks cap forwarded throughput on GRX350:
  	pid = raw_smp_processor_id();
  	if (pid >= CBM_CPU_PORT_NUM)
  		pid = 0;
-@@ -1718,12 +1717,13 @@ static netdev_tx_t xrx500_cbm_xmit(struc
+@@ -1715,16 +1708,17 @@ static netdev_tx_t xrx500_cbm_xmit(struc
+ 		 * frame is simply dropped.
+ 		 */
+ 		if (!seg_pa) {
+-			priv->stats.stops++;
++			atomic64_inc(&priv->stats.stops);
  			netif_tx_stop_all_queues(ndev);
  			mod_timer(&priv->restart,
  				  jiffies + XRX500_CBM_RESTART_DELAY);
@@ -140,3 +229,33 @@ Three hot-path bottlenecks cap forwarded throughput on GRX350:
 +						 sync_len, DMA_FROM_DEVICE);
  
  		xrx500_cbm_rxd_arm(&rx->ring[idx], rx->buf[idx].dma, rx->boff,
+@@ -2450,11 +2444,15 @@ static void xrx500_cbm_get_ethtool_stats
+ 	}
+ 
+ 	i = 0;
+-	data[i++] = priv->stats.pops;
+-	data[i++] = priv->stats.rollbacks;
+-	data[i++] = priv->stats.pops - priv->stats.rollbacks;
+-	data[i++] = priv->stats.pool_empty;
+-	data[i++] = priv->stats.stops;
++	{
++		u64 pops = atomic64_read(&priv->stats.pops);
++		u64 rollbacks = atomic64_read(&priv->stats.rollbacks);
++		data[i++] = pops;
++		data[i++] = rollbacks;
++		data[i++] = pops - rollbacks;
++	}
++	data[i++] = atomic64_read(&priv->stats.pool_empty);
++	data[i++] = atomic64_read(&priv->stats.stops);
+ 	data[i++] = priv->stats.wakes;
+ 	data[i++] = priv->stats.polls;
+ 	data[i++] = priv->stats.noport;
+@@ -2499,7 +2496,6 @@ static int xrx500_cbm_set_force_empty(co
+ 
+ 	guard(mutex)(&xrx500_cbm_lock);
+ 	list_for_each_entry(priv, &xrx500_cbm_conduits, node)
+-		scoped_guard(spinlock_irqsave, &xrx500_cbm_tx_lock)
+-			priv->force_empty = tx_force_empty;
++		atomic_set(&priv->force_empty, tx_force_empty);
+ 	return 0;
+ }

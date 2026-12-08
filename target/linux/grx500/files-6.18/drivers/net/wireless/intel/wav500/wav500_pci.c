@@ -206,12 +206,13 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	priv->dp_irq_enabled = false;
 	priv->irq_count = 0;
 
+	/* Mask interrupts and halt CPUs BEFORE freeing DMA rings/buffers */
+	wav500_w32(priv, WAV500_IRQ_MASK, 0);
+	wav500_put_cpus_to_reset(priv);
+
 	/* Free any previous DMA ring/buffer pools before re-initializing */
 	wav500_dma_cleanup_rings(priv);
 	priv->dp_inited = false;
-
-	/* Mask interrupts during bring-up */
-	wav500_w32(priv, WAV500_IRQ_MASK, 0);
 
 	wav500_reset_and_release_ctl(priv);
 
@@ -292,7 +293,14 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 				 wav500_r32(priv, WAV500_IRQ_STATUS));
 
 		/* Vendor order: DATA_PATH_INIT -> cal -> HW_DEP_CFG -> ProgModel -> RSSI_CAL -> PSDB */
-		wav500_dma_init_rings(priv);
+		ret = wav500_dma_init_rings(priv);
+		if (ret) {
+			dev_err(dev, "wav500_dma_init_rings failed: %d\n", ret);
+			priv->fw_ready = false;
+			wav500_w32(priv, WAV500_IRQ_MASK, 0);
+			wav500_put_cpus_to_reset(priv);
+			return ret;
+		}
 		wav500_load_cal(priv);
 		wav500_umi_hw_dep_cfg(priv, priv->xtal_val ? priv->xtal_val : 0x8c);
 		ret = wav500_load_progmodel(priv,
@@ -658,6 +666,14 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	spin_lock_init(&priv->mgmt_log_lock);
 	mutex_init(&priv->man_lock);
 	init_completion(&priv->man_cfm);
+	{
+		int s;
+
+		for (s = 0; s < WAV500_MAX_STAS; s++) {
+			u64_stats_init(&priv->stas[s].rx_syncp);
+			u64_stats_init(&priv->stas[s].tx_syncp);
+		}
+	}
 
 	if (priv->bar0_len < WAV500_BAR0_MIN_LEN) {
 		wiphy_free(wiphy);
@@ -730,13 +746,15 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	if (IS_REACHABLE(CONFIG_HWMON)) {
 		struct device *hwmon_dev;
 
-		hwmon_dev = devm_hwmon_device_register_with_info(
+		hwmon_dev = hwmon_device_register_with_info(
 			&pdev->dev,
 			priv->is_5ghz ? "wav500_5g" : "wav500_2g",
 			priv, &wav500_hwmon_chip_info, NULL);
 		if (IS_ERR(hwmon_dev))
 			dev_warn(&pdev->dev, "hwmon registration failed: %ld\n",
 				 PTR_ERR(hwmon_dev));
+		else
+			priv->hwmon_dev = hwmon_dev;
 	}
 	if (IS_REACHABLE(CONFIG_THERMAL)) {
 		const char *cdev_name = priv->is_5ghz ?
@@ -774,6 +792,10 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 
 	if (!priv)
 		return;
+	if (priv->hwmon_dev) {
+		hwmon_device_unregister(priv->hwmon_dev);
+		priv->hwmon_dev = NULL;
+	}
 	if (priv->tzd) {
 		thermal_zone_device_unregister(priv->tzd);
 		priv->tzd = NULL;
@@ -796,9 +818,10 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 		priv->irq_requested = false;
 	}
 	pci_free_irq_vectors(pdev);
+	WRITE_ONCE(priv->fw_ready, false);
+	wav500_put_cpus_to_reset(priv);
 	wav500_cfg_unregister_primary_vif(priv);
 	wav500_dma_cleanup_rings(priv);
-	wav500_put_cpus_to_reset(priv);
 	if (priv->dp_rings_buf) {
 		dma_free_coherent(&pdev->dev, priv->dp_rings_len,
 				  priv->dp_rings_buf, priv->dp_rings_dma);

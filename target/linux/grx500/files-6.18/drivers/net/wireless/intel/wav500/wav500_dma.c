@@ -408,7 +408,8 @@ static void wav500_sta_touch_tx(struct wav500_priv *priv, u16 sid, u32 len)
 	}
 }
 
-static int wav500_sta_touch_rx(struct wav500_priv *priv, const u8 *mac, u32 len)
+static int wav500_sta_touch_rx(struct wav500_priv *priv, const u8 *mac, u32 len,
+			       bool *auth_out)
 {
 	int i;
 
@@ -417,6 +418,8 @@ static int wav500_sta_touch_rx(struct wav500_priv *priv, const u8 *mac, u32 len)
 		    ether_addr_equal(priv->stas[i].mac, mac)) {
 			struct wav500_sta_entry *s = &priv->stas[i];
 
+			if (auth_out)
+				*auth_out = READ_ONCE(s->authorized);
 			WRITE_ONCE(s->last_rx, jiffies);
 			u64_stats_update_begin(&s->rx_syncp);
 			s->rx_packets++;
@@ -425,6 +428,8 @@ static int wav500_sta_touch_rx(struct wav500_priv *priv, const u8 *mac, u32 len)
 			return s->vap_id;
 		}
 	}
+	if (auth_out)
+		*auth_out = false;
 	return -1;
 }
 
@@ -704,14 +709,16 @@ void wav500_dma_enable_irqs(struct wav500_priv *priv)
 	wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
 }
 
-int wav500_sta_find_sid(struct wav500_priv *priv, const u8 *mac, u16 *sid_out)
+int wav500_sta_find_sid(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
+			u16 *sid_out)
 {
 	unsigned long flags;
 	int i;
 
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
-		if (priv->stas[i].used && ether_addr_equal(priv->stas[i].mac, mac)) {
+		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
+		    ether_addr_equal(priv->stas[i].mac, mac)) {
 			*sid_out = priv->stas[i].sid;
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
 			return 0;
@@ -721,25 +728,44 @@ int wav500_sta_find_sid(struct wav500_priv *priv, const u8 *mac, u16 *sid_out)
 	return -ENOENT;
 }
 
-int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid, u8 vap_id)
+int wav500_sta_find_tx(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
+		       u16 *sid_out, bool *auth_out)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	for (i = 0; i < WAV500_MAX_STAS; i++) {
+		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
+		    ether_addr_equal(priv->stas[i].mac, mac)) {
+			*sid_out = priv->stas[i].sid;
+			if (auth_out)
+				*auth_out = priv->stas[i].authorized;
+			spin_unlock_irqrestore(&priv->sta_lock, flags);
+			return 0;
+		}
+	}
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
+	return -ENOENT;
+}
+
+int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
+			u8 vap_id, bool authorized)
 {
 	unsigned long flags;
 	int i, free_idx = -1;
 
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
-		if (priv->stas[i].used && ether_addr_equal(priv->stas[i].mac, mac)) {
+		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
+		    ether_addr_equal(priv->stas[i].mac, mac)) {
 			priv->stas[i].sid = sid;
-			priv->stas[i].vap_id = vap_id;
+			WRITE_ONCE(priv->stas[i].authorized, authorized);
 			priv->stas[i].connected_jiffies = jiffies;
-			priv->stas[i].last_rx = jiffies;
-			priv->stas[i].last_tx = jiffies;
+			WRITE_ONCE(priv->stas[i].last_rx, jiffies);
+			WRITE_ONCE(priv->stas[i].last_tx, jiffies);
 			priv->stas[i].last_notify = 0;
-			u64_stats_set(&priv->stas[i].rx_bytes, 0);
-			u64_stats_set(&priv->stas[i].tx_bytes, 0);
-			priv->stas[i].rx_packets = 0;
-			priv->stas[i].tx_packets = 0;
-			priv->stas[i].last_rssi = 0;
+			WRITE_ONCE(priv->stas[i].last_rssi, 0);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
 			return 0;
 		}
@@ -753,30 +779,54 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid, u8 vap
 	ether_addr_copy(priv->stas[free_idx].mac, mac);
 	priv->stas[free_idx].sid = sid;
 	priv->stas[free_idx].vap_id = vap_id;
+	WRITE_ONCE(priv->stas[free_idx].authorized, authorized);
 	priv->stas[free_idx].connected_jiffies = jiffies;
-	priv->stas[free_idx].last_rx = jiffies;
-	priv->stas[free_idx].last_tx = jiffies;
+	WRITE_ONCE(priv->stas[free_idx].last_rx, jiffies);
+	WRITE_ONCE(priv->stas[free_idx].last_tx, jiffies);
 	priv->stas[free_idx].last_notify = 0;
-	u64_stats_init(&priv->stas[free_idx].rx_syncp);
-	u64_stats_init(&priv->stas[free_idx].tx_syncp);
+	/* Note: rx_syncp/tx_syncp are initialized once at probe() to avoid
+	 * resetting seqcount_t to 0 while a lockless datapath writer is
+	 * inside u64_stats_update_begin/end on 32-bit MIPS.
+	 */
 	u64_stats_set(&priv->stas[free_idx].rx_bytes, 0);
 	u64_stats_set(&priv->stas[free_idx].tx_bytes, 0);
-	priv->stas[free_idx].rx_packets = 0;
-	priv->stas[free_idx].tx_packets = 0;
-	priv->stas[free_idx].last_rssi = 0;
+	WRITE_ONCE(priv->stas[free_idx].rx_packets, 0);
+	WRITE_ONCE(priv->stas[free_idx].tx_packets, 0);
+	WRITE_ONCE(priv->stas[free_idx].last_rssi, 0);
 	smp_store_release(&priv->stas[free_idx].used, true);
 	spin_unlock_irqrestore(&priv->sta_lock, flags);
 	return 0;
 }
 
-void wav500_sta_unregister(struct wav500_priv *priv, const u8 *mac)
+int wav500_sta_set_authorized(struct wav500_priv *priv, u8 vap_id,
+			      const u8 *mac, bool authorized)
 {
 	unsigned long flags;
 	int i;
 
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
-		if (priv->stas[i].used && ether_addr_equal(priv->stas[i].mac, mac)) {
+		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
+		    ether_addr_equal(priv->stas[i].mac, mac)) {
+			WRITE_ONCE(priv->stas[i].authorized, authorized);
+			spin_unlock_irqrestore(&priv->sta_lock, flags);
+			return 0;
+		}
+	}
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
+	return -ENOENT;
+}
+
+void wav500_sta_unregister(struct wav500_priv *priv, u8 vap_id, const u8 *mac)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	for (i = 0; i < WAV500_MAX_STAS; i++) {
+		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
+		    ether_addr_equal(priv->stas[i].mac, mac)) {
+			WRITE_ONCE(priv->stas[i].authorized, false);
 			WRITE_ONCE(priv->stas[i].used, false);
 			break;
 		}
@@ -836,7 +886,7 @@ static void wav500_sta_populate_sinfo(const struct wav500_sta_entry *s,
 	}
 }
 
-int wav500_sta_fill_sinfo(struct wav500_priv *priv, const u8 *mac,
+int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 			  struct station_info *sinfo)
 {
 	unsigned long flags;
@@ -844,7 +894,8 @@ int wav500_sta_fill_sinfo(struct wav500_priv *priv, const u8 *mac,
 
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
-		if (priv->stas[i].used && ether_addr_equal(priv->stas[i].mac, mac)) {
+		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
+		    ether_addr_equal(priv->stas[i].mac, mac)) {
 			wav500_sta_populate_sinfo(&priv->stas[i], sinfo);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
 			return 0;
@@ -884,6 +935,7 @@ static bool wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 	struct wav500_vif *vif;
 	struct net_device *ndev;
 	struct sk_buff *skb;
+	bool authorized = false;
 	int vap_id;
 
 	if (len < ETH_HLEN || len > XRX500_CBM_ZC_RX_MAX_LEN ||
@@ -891,18 +943,29 @@ static bool wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 	    SKB_WITH_OVERHEAD(XRX500_CBM_ZC_SEG_SIZE))
 		return false;
 
-	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len);
+	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len, &authorized);
 	vif = (vap_id >= 0) ? wav500_vif_by_vap(priv, (u8)vap_id) :
 			      READ_ONCE(priv->primary_vif);
 	if (!vif || !vif->ndev)
 		return false;
 	ndev = vif->ndev;
 
+	if (vap_id >= 0 && !authorized &&
+	    ((const struct ethhdr *)data)->h_proto != htons(ETH_P_PAE)) {
+		ndev->stats.rx_dropped++;
+		return false;
+	}
+
 	skb = build_skb(seg_va, XRX500_CBM_ZC_SEG_SIZE);
 	if (unlikely(!skb)) {
 		ndev->stats.rx_dropped++;
 		return false;
 	}
+	/* Prevent GRO / TCP coalescing from stealing this CBM segment into
+	 * shinfo->frags[] (which would bypass skb_free_head() and underflow
+	 * the reserved CBM page refcount).
+	 */
+	skb->head_frag = 0;
 	skb_reserve(skb, XRX500_CBM_ZC_RX_OFFSET + off);
 	skb_put(skb, len);
 	skb->protocol = eth_type_trans(skb, ndev);
@@ -920,17 +983,24 @@ static bool wav500_deliver_eth_zc(struct wav500_priv *priv,
 	struct wav500_vif *vif;
 	struct net_device *ndev;
 	struct sk_buff *skb;
+	bool authorized = false;
 	int vap_id;
 
 	if (len <= WAV500_RX_HDR_COPY || len > WAV500_RX_BUF_SIZE)
 		return false;
 
-	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len);
+	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len, &authorized);
 	vif = (vap_id >= 0) ? wav500_vif_by_vap(priv, (u8)vap_id) :
 			      READ_ONCE(priv->primary_vif);
 	if (!vif || !vif->ndev)
 		return false;
 	ndev = vif->ndev;
+
+	if (vap_id >= 0 && !authorized &&
+	    ((const struct ethhdr *)data)->h_proto != htons(ETH_P_PAE)) {
+		ndev->stats.rx_dropped++;
+		return false;
+	}
 
 	skb = napi_alloc_skb(&priv->napi, WAV500_RX_HDR_COPY);
 	if (unlikely(!skb)) {
@@ -983,16 +1053,22 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 	struct wav500_vif *vif;
 	struct net_device *ndev;
 	struct sk_buff *skb;
+	bool authorized = false;
 	int vap_id;
 
 	if (len < ETH_HLEN || len > WAV500_RX_BUF_SIZE)
 		return;
 
-	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len);
+	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len, &authorized);
 	vif = (vap_id >= 0) ? wav500_vif_by_vap(priv, (u8)vap_id) :
 			      READ_ONCE(priv->primary_vif);
 	if (!vif || !vif->ndev)
 		return;
+	if (vap_id >= 0 && !authorized &&
+	    ((const struct ethhdr *)data)->h_proto != htons(ETH_P_PAE)) {
+		vif->ndev->stats.rx_dropped++;
+		return;
+	}
 	ndev = vif->ndev;
 
 	skb = use_gro ? napi_alloc_skb(&priv->napi, len) :
@@ -1027,10 +1103,10 @@ static void wav500_drain_bss_rx(struct wav500_priv *priv)
 		size_t pool_off;
 		u8 *buf;
 
-		rmb();
-		w3 = le32_to_cpu(hd->w[3]);
+		w3 = le32_to_cpu(READ_ONCE(hd->w[3]));
 		if (!(w3 & WAV500_HD_OWN_BIT))
 			break;
+		dma_rmb();
 
 		w0  = le32_to_cpu(hd->w[0]);
 		w2  = le32_to_cpu(hd->w[2]);
@@ -1256,10 +1332,10 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 		u8 pkt_type;
 		bool deferred = false;
 
-		rmb();
-		w3 = le32_to_cpu(hd->w[3]);
+		w3 = le32_to_cpu(READ_ONCE(hd->w[3]));
 		if (!(w3 & WAV500_HD_OWN_BIT))
 			break;
+		dma_rmb();
 
 		rhd = *hd;
 		ring->read_idx++;
@@ -1302,6 +1378,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 							XRX500_CBM_ZC_RX_OFFSET);
 					} else {
 						xrx500_cbm_zc_seg_free(new_pa, new_gen);
+						wav500_deliver_eth_frame(priv, frame, len, true);
 						dma_cache_inv((unsigned long)frame, len);
 					}
 				} else {
@@ -1380,16 +1457,16 @@ static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 		while (batch < ARRAY_SIZE(done_skbs) &&
 		       total_consumed + batch < ring->count) {
 			struct wav500_hd *hd = &ring->hds[ring->read_idx];
-			u32 idx;
+			u32 w3, idx;
 
-			rmb();
-			if (!(le32_to_cpu(hd->w[3]) & WAV500_HD_OWN_BIT)) {
+			w3 = le32_to_cpu(READ_ONCE(hd->w[3]));
+			if (!(w3 & WAV500_HD_OWN_BIT)) {
 				done = true;
 				break;
 			}
+			dma_rmb();
 			idx = le32_to_cpu(hd->w[4]);
-			hd->w[3] = cpu_to_le32(le32_to_cpu(hd->w[3]) &
-					       ~WAV500_HD_OWN_BIT);
+			hd->w[3] = cpu_to_le32(w3 & ~WAV500_HD_OWN_BIT);
 			ring->read_idx++;
 			if (ring->read_idx >= ring->count)
 				ring->read_idx = 0;
@@ -1431,6 +1508,7 @@ static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 				    fw_hds, total_consumed, ring->read_idx);
 
 	/* Break the data-TX flow-control lost-wakeup (O(1) via in_use_cnt). */
+	smp_mb();
 	if (READ_ONCE(ring->in_use_cnt) < ring->count) {
 		int v;
 
@@ -1498,7 +1576,7 @@ static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
 	if (is_eapol) {
 		if (len < ETH_HLEN || is_multicast_ether_addr(buf))
 			return -EINVAL;
-		if (wav500_sta_find_sid(priv, buf, &sid))
+		if (wav500_sta_find_sid(priv, vap_id, buf, &sid))
 			return -ENOENT;
 		is_mcast = false;
 	} else {
@@ -1506,7 +1584,7 @@ static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
 			return -EINVAL;
 		is_mcast = is_multicast_ether_addr(buf + 4);
 		if (!is_mcast)
-			wav500_sta_find_sid(priv, buf + 4, &sid);
+			wav500_sta_find_sid(priv, vap_id, buf + 4, &sid);
 	}
 
 	spin_lock_irqsave(&priv->dp_lock, flags);
@@ -1566,10 +1644,15 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	dma_addr_t dma;
 	u32 w0, slot, skb_len;
 	u16 sid = 0;
-	bool is_mcast;
+	u8 tid, ac;
+	bool is_mcast, authorized = false;
+	static const u8 tid_to_ac[8] = { 0, 1, 1, 0, 2, 2, 3, 3 };
 
 	if (!priv->dp_inited || skb->len < ETH_HLEN || skb->len > ring->buf_stride)
 		return -EINVAL;
+
+	if (skb_is_nonlinear(skb) && skb_linearize(skb))
+		return -ENOMEM;
 
 	/* Route 802.1X EAPOL frames over BSS_TX for reliable control delivery */
 	if (skb->protocol == htons(ETH_P_PAE)) {
@@ -1581,14 +1664,19 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	}
 
 	is_mcast = is_multicast_ether_addr(skb->data);
-	if (!is_mcast && wav500_sta_find_sid(priv, skb->data, &sid)) {
-		pr_debug_ratelimited("wav500 tx: no sid for %pM vap=%u, sent=%u\n",
-				     skb->data, vap_id, priv->tx_data_count);
-		return -ENOENT;
+	if (!is_mcast) {
+		if (wav500_sta_find_tx(priv, vap_id, skb->data, &sid,
+				       &authorized)) {
+			pr_debug_ratelimited("wav500 tx: no sid for %pM vap=%u, sent=%u\n",
+					     skb->data, vap_id, priv->tx_data_count);
+			return -ENOENT;
+		}
+		if (!authorized)
+			return -EACCES;
 	}
 
-	if (skb_is_nonlinear(skb) && skb_linearize(skb))
-		return -ENOMEM;
+	tid = cfg80211_classify8021d(skb, NULL) & 0x7;
+	ac = tid_to_ac[tid];
 
 	skb_len = skb->len;
 	dma = dma_map_single(&priv->pdev->dev, skb->data, skb_len,
@@ -1651,12 +1739,11 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	 * verbatim (the FW reads the ring little-endian).
 	 */
 	if (is_mcast)
-		w0 = ((u32)(vap_id & 0xf) << 8) | 0x4000U |
-		     (u32)(skb->priority & 0x7f);
+		w0 = ((u32)(vap_id & 0xf) << 8) | 0x4000U | (u32)ac;
 	else
 		w0 = ((u32)(vap_id & 0xf) << 8) | (u32)(sid & 0xff);
 	hd.w[0] = cpu_to_le32(w0);
-	hd.w[1] = cpu_to_le32(skb->priority & 0xff);
+	hd.w[1] = cpu_to_le32(tid);
 	hd.w[2] = cpu_to_le32((u32)(dma & ~7ULL));
 	hd.w[3] = cpu_to_le32((((u32)dma & 7U) << 23) |
 			      WAV500_HD_SINGLE_FRAG | (u32)skb->len);
