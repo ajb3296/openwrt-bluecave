@@ -1555,12 +1555,16 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 		ret = wav500_umi_vap_db_op(priv, 0, true);
 		if (ret)
 			return ret;
+		ret = wav500_umi_activate_ap(priv, 0, priv->mac_addr,
+					     ssid, slen, 100);
+		if (ret) {
+			if (priv->fw_ready)
+				wav500_umi_vap_db_op(priv, 0, false);
+			if (priv->vifs[0])
+				priv->vifs[0]->vap_added = false;
+			return ret;
+		}
 	}
-
-	ret = wav500_umi_activate_ap(priv, 0, priv->mac_addr,
-				     ssid, slen, 100);
-	if (ret)
-		return ret;
 
 	if (mode != 2) {
 		ret = wav500_umi_set_radio_mode(priv, true);
@@ -1588,7 +1592,10 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 		}
 	}
 
-	wav500_umi_set_antennas(priv, 0x0f, 0x0f);
+	if (mode != 2) {
+		WRITE_ONCE(priv->radio_on, true);
+		wav500_umi_set_antennas(priv, 0x0f, 0x0f);
+	}
 	if (priv->tx_power_offset)
 		wav500_umi_set_tx_power_offset(priv, priv->tx_power_offset);
 	wav500_umi_set_tpc_config(priv, 20);
@@ -1602,6 +1609,8 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 		ret = wav500_umi_set_radio_mode(priv, true);
 		if (ret)
 			return ret;
+		WRITE_ONCE(priv->radio_on, true);
+		wav500_umi_set_antennas(priv, 0x0f, 0x0f);
 	}
 
 	/* Minimal 802.11 Beacon frame header (24B MAC + 12B fixed) */

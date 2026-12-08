@@ -732,12 +732,14 @@ static int wav500_cfg_add_station(struct wiphy *wiphy, struct net_device *dev,
 	if (!priv->fw_ready)
 		return -ENODEV;
 
-	/* Avoid duplicate UMI_STA_ADD on an already-registered station */
-	if (!wav500_sta_find_sid(priv, vif->vap_id, mac, &sid))
-		return 0;
-
 	authorized = params &&
 		     (params->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED));
+
+	/* Avoid duplicate UMI_STA_ADD on an already-registered station */
+	if (!wav500_sta_find_sid(priv, vif->vap_id, mac, &sid)) {
+		wav500_sta_set_authorized(priv, vif->vap_id, mac, authorized);
+		return 0;
+	}
 
 	ret = wav500_umi_request_sid(priv, mac, &sid);
 	if (ret)
@@ -1108,22 +1110,27 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 			if (ret)
 				return ret;
 		}
+		bool added_vap = false;
+		bool turned_radio_on = false;
+
 		if (!svif || !svif->vap_added) {
 			ret = wav500_umi_vap_db_op(priv, svap, true);
 			if (ret)
 				return ret;
+			added_vap = true;
 			ret = wav500_umi_activate_ap(priv, svap, mac, "", 0, 100);
 			if (ret)
-				return ret;
+				goto err_scan_rollback;
 		}
 		ret = wav500_umi_set_radio_mode(priv, true);
 		if (ret)
-			return ret;
+			goto err_scan_rollback;
+		turned_radio_on = true;
 		msleep(200);
 		if (!priv->calibrated) {
 			ret = wav500_umi_calibrate(priv, ch0, 0);
 			if (ret)
-				return ret;
+				goto err_scan_rollback;
 			WRITE_ONCE(priv->radio_on, true);
 			wav500_umi_set_antennas(priv, 0x0f, 0x0f);
 			if (priv->tx_power_offset)
@@ -1133,6 +1140,23 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 			WRITE_ONCE(priv->radio_on, true);
 		}
 		wav500_dma_enable_irqs(priv);
+		goto scan_radio_ready;
+
+err_scan_rollback:
+		if (turned_radio_on) {
+			WRITE_ONCE(priv->radio_on, false);
+			if (priv->fw_ready)
+				wav500_umi_set_radio_mode(priv, false);
+		}
+		if (added_vap) {
+			if (priv->fw_ready)
+				wav500_umi_vap_db_op(priv, svap, false);
+			if (svif)
+				svif->vap_added = false;
+		}
+		return ret;
+scan_radio_ready:
+		;
 	}
 
 	spin_lock_irqsave(&priv->dp_lock, flags);
@@ -1515,23 +1539,28 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 			if (ret)
 				return ret;
 		}
+		bool added_vap = false;
+		bool turned_radio_on = false;
+
 		if (!vif->vap_added) {
 			ret = wav500_umi_vap_db_op(priv, vif->vap_id, true);
 			if (ret)
 				return ret;
+			added_vap = true;
 			ret = wav500_umi_activate_ap(priv, vif->vap_id,
 						     dev->dev_addr, "", 0, 100);
 			if (ret)
-				return ret;
+				goto err_cac_rollback;
 		}
 		ret = wav500_umi_set_radio_mode(priv, true);
 		if (ret)
-			return ret;
+			goto err_cac_rollback;
+		turned_radio_on = true;
 		msleep(200);
 		if (!priv->calibrated) {
 			ret = wav500_umi_calibrate(priv, ch, width);
 			if (ret)
-				return ret;
+				goto err_cac_rollback;
 			WRITE_ONCE(priv->radio_on, true);
 			wav500_umi_set_antennas(priv, 0x0f, 0x0f);
 			if (priv->tx_power_offset)
@@ -1542,6 +1571,22 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 		}
 		wav500_umi_set_tpc_config(priv, chandef->chan->max_power ?: 20);
 		wav500_umi_set_tpc_gen5(priv, ch);
+		goto cac_radio_ready;
+
+err_cac_rollback:
+		if (turned_radio_on) {
+			WRITE_ONCE(priv->radio_on, false);
+			if (priv->fw_ready)
+				wav500_umi_set_radio_mode(priv, false);
+		}
+		if (added_vap) {
+			if (priv->fw_ready)
+				wav500_umi_vap_db_op(priv, vif->vap_id, false);
+			vif->vap_added = false;
+		}
+		return ret;
+cac_radio_ready:
+		;
 	}
 
 	ret = wav500_umi_set_chan(priv, freq, width, center_freq);
