@@ -1,0 +1,27 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: skbuff: return CBM zero-copy build_skb heads to CBM pool
+
+When build_skb() wraps a 2 KiB xRX500 CBM standard segment, free it via
+xrx500_cbm_zc_try_free_head() at the very end of skb_release_data() (inside
+skb_free_head()) instead of page_frag_free()/kfree(). This matches vendor
+3.10 cbm_alloc_skb/build_skb lifetime without touching shinfo early.
+
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -78,6 +78,7 @@
+ #include <linux/user_namespace.h>
+ #include <linux/indirect_call_wrapper.h>
+ #include <linux/textsearch.h>
++#include <linux/xrx500_cbm_zc.h>
+ 
+ #include <net/protocol.h>
+ #include <net/dst.h>
+@@ -1072,6 +1073,8 @@
+ {
+ 	unsigned char *head = skb->head;
+ 
++	if (unlikely(xrx500_cbm_zc_try_free_head(head)))
++		return;
+ 	if (skb->head_frag) {
+ 		if (skb_pp_recycle(skb, head))
+ 			return;

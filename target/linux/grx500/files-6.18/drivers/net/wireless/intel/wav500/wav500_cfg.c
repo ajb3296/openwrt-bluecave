@@ -1541,11 +1541,45 @@ static void wav500_coc_work(struct work_struct *work)
 	priv->coc_last_pkts = pkts;
 	priv->coc_last_pps = pps;
 
-	/* Hold full 4x4 during scan, CSA, or DFS CAC */
+	/* Hold full 4x4 during scan, CSA, DFS CAC, or when 5GHz has active STAs.
+	 * Dropping 5GHz to 1x1 (0x01/0x01) while clients are associated breaks
+	 * MIMO RX recovery on subsequent 4x4 wakeups (~630 -> 113 Mbps).
+	 */
 	if (priv->scanning || priv->csa_active || priv->cac_active) {
 		priv->coc_idle_ticks = 0;
 		if (priv->cur_tx_ant != 0x0f || priv->cur_rx_ant != 0x0f)
 			wav500_umi_set_antennas(priv, 0x0f, 0x0f);
+		schedule_delayed_work(&priv->coc_work, WAV500_COC_POLL_INTERVAL);
+		return;
+	}
+
+	if (priv->is_5ghz) {
+		bool has_sta = false;
+		int i;
+
+		for (i = 0; i < WAV500_MAX_STAS; i++) {
+			if (READ_ONCE(priv->stas[i].used)) {
+				has_sta = true;
+				break;
+			}
+		}
+		if (has_sta) {
+			priv->coc_idle_ticks = 0;
+			if (priv->cur_tx_ant != 0x0f || priv->cur_rx_ant != 0x0f) {
+				if (wav500_umi_set_antennas(priv, 0x0f, 0x0f) == 0)
+					dev_info(dev, "CoC: 5GHz STA active -> 4x4 full-power (0x0f/0x0f)\n");
+			}
+			schedule_delayed_work(&priv->coc_work, WAV500_COC_POLL_INTERVAL);
+			return;
+		}
+		/* No 5GHz STAs: step down to 2x2 only (never 1x1 on 5GHz). */
+		if (priv->cur_tx_ant == 0x0f && priv->cur_rx_ant == 0x0f) {
+			if (++priv->coc_idle_ticks >= WAV500_COC_IDLE_TICKS) {
+				priv->coc_idle_ticks = 0;
+				if (wav500_umi_set_antennas(priv, 0x03, 0x03) == 0)
+					dev_info(dev, "CoC: 5GHz idle (0 STA) -> 2x2 mid-power (0x03/0x03)\n");
+			}
+		}
 		schedule_delayed_work(&priv->coc_work, WAV500_COC_POLL_INTERVAL);
 		return;
 	}

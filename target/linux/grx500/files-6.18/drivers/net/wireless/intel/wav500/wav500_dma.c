@@ -877,45 +877,19 @@ int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
 }
 
 static bool wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
-				      void *seg_va, u32 off, size_t len)
+				      void *seg_va, u32 seg_pa, u16 seg_gen,
+				      u32 off, size_t len)
 {
 	const u8 *data = (const u8 *)seg_va + XRX500_CBM_ZC_RX_OFFSET + off;
-	struct page *page = virt_to_page(seg_va);
-	size_t hdr_len = WAV500_RX_HDR_COPY;
-	u32 p_off;
 	struct wav500_vif *vif;
 	struct net_device *ndev;
 	struct sk_buff *skb;
 	int vap_id;
 
-	if (len <= WAV500_RX_HDR_COPY || len > XRX500_CBM_ZC_RX_MAX_LEN)
+	if (len < ETH_HLEN || len > XRX500_CBM_ZC_RX_MAX_LEN ||
+	    XRX500_CBM_ZC_RX_OFFSET + off + len >
+	    SKB_WITH_OVERHEAD(XRX500_CBM_ZC_SEG_SIZE))
 		return false;
-
-	/*
-	 * Split at the exact L2+L3+L4 header boundary for TCP/IPv4 so the
-	 * entire TCP payload sits in frag[0] (inside the CBM segment). That
-	 * lets GRO merge and skb_gso_segment() split with nr_frags == 1 per
-	 * segment, enabling direct 0-copy TX in xrx500_cbm_xmit().
-	 */
-	if (data[12] == 0x08 && data[13] == 0x00 &&
-	    len > ETH_HLEN + sizeof(struct iphdr)) {
-		const struct iphdr *iph = (const struct iphdr *)(data + ETH_HLEN);
-		u32 ihl = iph->ihl * 4;
-
-		if (iph->version == 4 && ihl >= 20 &&
-		    iph->protocol == IPPROTO_TCP &&
-		    ETH_HLEN + ihl + sizeof(struct tcphdr) < len) {
-			const struct tcphdr *th =
-				(const struct tcphdr *)(data + ETH_HLEN + ihl);
-			u32 thl = th->doff * 4;
-
-			if (thl >= 20 && ETH_HLEN + ihl + thl < len &&
-			    ETH_HLEN + ihl + thl <= WAV500_RX_HDR_COPY)
-				hdr_len = ETH_HLEN + ihl + thl;
-		}
-	}
-
-	p_off = offset_in_page(seg_va) + XRX500_CBM_ZC_RX_OFFSET + off + hdr_len;
 
 	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len);
 	vif = (vap_id >= 0) ? wav500_vif_by_vap(priv, (u8)vap_id) :
@@ -924,51 +898,19 @@ static bool wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 		return false;
 	ndev = vif->ndev;
 
-	skb = napi_alloc_skb(&priv->napi, hdr_len);
+	skb = build_skb(seg_va, XRX500_CBM_ZC_SEG_SIZE);
 	if (unlikely(!skb)) {
 		ndev->stats.rx_dropped++;
 		return false;
 	}
-	skb_put_data(skb, data, hdr_len);
-	get_page(page);
-	skb_add_rx_frag(skb, 0, page, p_off, len - hdr_len, len - hdr_len);
+	skb_reserve(skb, XRX500_CBM_ZC_RX_OFFSET + off);
+	skb_put(skb, len);
 	skb->protocol = eth_type_trans(skb, ndev);
 	ndev->stats.rx_packets++;
 	ndev->stats.rx_bytes += len;
 	priv->rx_data_count++;
 	napi_gro_receive(&priv->napi, skb);
 	return true;
-}
-
-static void wav500_reclaim_cbm_inflight(struct wav500_priv *priv)
-{
-	struct wav500_dp_ring *ring = &priv->rx_ring;
-	u16 i = 0;
-
-	while (i < ring->rx_cbm_inf_cnt) {
-		void *va = ring->rx_cbm_inf_va[i];
-		u32 pa = ring->rx_cbm_inf_pa[i];
-		u16 gen = ring->rx_cbm_inf_gen[i];
-
-		if (!xrx500_cbm_zc_seg_is_sw_owned(pa, gen)) {
-			/* Handed to CBM EQM HW (or already reclaimed) */
-			u16 last = --ring->rx_cbm_inf_cnt;
-
-			ring->rx_cbm_inf_va[i] = ring->rx_cbm_inf_va[last];
-			ring->rx_cbm_inf_pa[i] = ring->rx_cbm_inf_pa[last];
-			ring->rx_cbm_inf_gen[i] = ring->rx_cbm_inf_gen[last];
-		} else if (page_ref_count(virt_to_page(va)) == 1) {
-			/* Dropped or consumed locally: return to CBM pool */
-			u16 last = --ring->rx_cbm_inf_cnt;
-
-			xrx500_cbm_zc_seg_free(pa, gen);
-			ring->rx_cbm_inf_va[i] = ring->rx_cbm_inf_va[last];
-			ring->rx_cbm_inf_pa[i] = ring->rx_cbm_inf_pa[last];
-			ring->rx_cbm_inf_gen[i] = ring->rx_cbm_inf_gen[last];
-		} else {
-			i++;
-		}
-	}
 }
 
 static bool wav500_deliver_eth_zc(struct wav500_priv *priv,
@@ -1299,9 +1241,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 	u32 consumed = 0, returned = 0;
 	u32 limit = min_t(u32, budget, ring->count);
 
-	if (ring->rx_cbm)
-		wav500_reclaim_cbm_inflight(priv);
-	else
+	if (!ring->rx_cbm)
 		returned += wav500_reclaim_deferred_rx(priv);
 
 	/* NAPI poll is strictly serialized and only this path touches rx_ring,
@@ -1341,8 +1281,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			u16 old_gen = ring->rx_cbm_gen[idx];
 			u8 *frame = (u8 *)old_va + XRX500_CBM_ZC_RX_OFFSET + off;
 
-			if (len > WAV500_RX_COPYBREAK &&
-			    ring->rx_cbm_inf_cnt < WAV500_DP_RING_SIZE) {
+			if (len > WAV500_RX_COPYBREAK) {
 				u32 new_pa = 0;
 				u16 new_gen = 0;
 				void *new_va = xrx500_cbm_zc_seg_alloc(&new_pa, &new_gen);
@@ -1351,12 +1290,9 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 					dma_cache_inv((unsigned long)((u8 *)new_va +
 						      XRX500_CBM_ZC_RX_OFFSET),
 						      XRX500_CBM_ZC_RX_MAX_LEN);
-					if (wav500_deliver_eth_cbm_zc(priv, old_va, off, len)) {
-						u16 slot = ring->rx_cbm_inf_cnt++;
-
-						ring->rx_cbm_inf_va[slot] = old_va;
-						ring->rx_cbm_inf_pa[slot] = old_pa;
-						ring->rx_cbm_inf_gen[slot] = old_gen;
+					if (wav500_deliver_eth_cbm_zc(priv, old_va,
+								      old_pa, old_gen,
+								      off, len)) {
 						ring->rx_cbm_va[idx] = new_va;
 						ring->rx_cbm_pa[idx] = new_pa;
 						ring->rx_cbm_gen[idx] = new_gen;
@@ -1411,9 +1347,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 		}
 	}
 
-	if (ring->rx_cbm)
-		wav500_reclaim_cbm_inflight(priv);
-	else
+	if (!ring->rx_cbm)
 		returned += wav500_reclaim_deferred_rx(priv);
 
 	if (returned)
