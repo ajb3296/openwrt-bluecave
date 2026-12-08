@@ -46,7 +46,7 @@ payload.
 +static u32 xrx500_cbm_zc_segs;
 +static bool zc_tx_enable = true;
 +module_param(zc_tx_enable, bool, 0644);
-+static u32 zc_tx_stride = 2;
++static u32 zc_tx_stride = 0;
 +module_param(zc_tx_stride, uint, 0644);
 +static u32 zc_tx_seq;
 +static u32 zc_tx_hits;
