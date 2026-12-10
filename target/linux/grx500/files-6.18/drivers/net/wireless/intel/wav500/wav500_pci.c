@@ -269,6 +269,7 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		int ipc_ret;
 
 		priv->fw_ready = true;
+		priv->fw_booted_once = true;
 		dev_info(dev,
 			 "FW BOOT SUCCESS! CHI_MAGIC=0x%08x irqs=%u irq_stat=0x%08x\n",
 			 magic, priv->irq_count,
@@ -330,9 +331,23 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 
 int wav500_boot_fw(struct wav500_priv *priv)
 {
-	if (priv->fw_ready)
-		return 0;
-	return wav500_boot_firmware(priv, true);
+	int ret;
+
+	mutex_lock(&priv->fw_boot_lock);
+	if (priv->fw_ready) {
+		ret = 0;
+		goto out;
+	}
+	if (priv->fw_booted_once) {
+		dev_err(&priv->pdev->dev,
+			"fw_boot: refusing runtime re-boot after firmware fault; reboot the device instead\n");
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = wav500_boot_firmware(priv, true);
+out:
+	mutex_unlock(&priv->fw_boot_lock);
+	return ret;
 }
 
 static ssize_t fw_boot_store(struct device *dev, struct device_attribute *attr,
@@ -346,16 +361,19 @@ static ssize_t fw_boot_store(struct device *dev, struct device_attribute *attr,
 		val = 1;
 	/*
 	 * Re-running the full boot sequence (PLL, FW image, CHI rings,
-	 * datapath setup, calibration) after the firmware is already running
+	 * datapath setup, calibration) after the firmware has already booted
 	 * faults in the calibration loader (observed MIPS do_ade livelock even
 	 * when the netdev is down). Require a full reboot once booted.
 	 */
-	if (priv->fw_ready) {
+	mutex_lock(&priv->fw_boot_lock);
+	if (priv->fw_ready || priv->fw_booted_once) {
 		dev_err(dev,
-			"fw_boot: refusing runtime re-boot while firmware is already running; reboot the device instead\n");
+			"fw_boot: refusing runtime re-boot while firmware has already booted; reboot the device instead\n");
+		mutex_unlock(&priv->fw_boot_lock);
 		return -EBUSY;
 	}
 	ret = wav500_boot_firmware(priv, val != 2);
+	mutex_unlock(&priv->fw_boot_lock);
 	return ret ? ret : count;
 }
 
@@ -664,6 +682,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	spin_lock_init(&priv->tx_lock);
 	spin_lock_init(&priv->sta_lock);
 	spin_lock_init(&priv->mgmt_log_lock);
+	mutex_init(&priv->fw_boot_lock);
 	mutex_init(&priv->man_lock);
 	init_completion(&priv->man_cfm);
 	{

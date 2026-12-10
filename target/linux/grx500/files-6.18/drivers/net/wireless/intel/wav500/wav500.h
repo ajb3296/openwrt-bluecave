@@ -210,7 +210,9 @@ struct wav500_priv {
 		u8 raw[20];
 	} tpc_entries[48];
 	u8 mac_addr[ETH_ALEN];
+	struct mutex fw_boot_lock;
 	bool fw_ready;
+	bool fw_booted_once;
 	int irq;
 	bool irq_requested;
 	bool pre_activated;
