@@ -694,7 +694,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  	size_t rlen;
  	struct ft_rrb_frame *frame;
  	u8 *pos;
-@@ -4408,32 +4565,52 @@ static int wpa_ft_send_rrb_auth_resp(str
+@@ -4408,32 +4565,54 @@ static int wpa_ft_send_rrb_auth_resp(str
  		   status2str(status));
  	wpa_hexdump(MSG_DEBUG, "FT: Response IEs", resp_ies, resp_ies_len);
  
@@ -705,9 +705,11 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 +		if (!mle)
 +			return -1;
 +		put_basic_mle_mld_addr(mle, own_addr);
++#ifdef CONFIG_IEEE80211BE
 +		if (wpa_auth->cb->ft_ds_resp_mld)
 +			wpa_auth->cb->ft_ds_resp_mld(wpa_auth->cb_ctx, sm->addr,
 +						     status);
++#endif
 +	}
 +
  	/* RRB - Forward action frame response to the Current AP */
