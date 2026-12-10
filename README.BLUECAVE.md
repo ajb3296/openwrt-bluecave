@@ -70,7 +70,7 @@ make -j$(nproc)
 You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUSWRT over SSH without opening the case (keeping your stock firmware in the other bank as an automatic fallback):
 
 1. In the stock ASUSWRT web UI, enable SSH (`Administration → System → Enable SSH` → LAN only) and log in (`ssh admin@192.168.50.1`).
-2. Copy `openwrt-grx500-asus_blue-cave-squashfs-sysupgrade.bin` to `/tmp/sysupgrade.bin` via `scp` and extract it:
+2. Copy `openwrt-grx500--asus_blue-cave-squashfs-sysupgrade.bin` to `/tmp/sysupgrade.bin` via `scp -O` (legacy SCP protocol for Dropbear/BusyBox) and extract it:
    ```sh
    mkdir -p /tmp/owrt && tar -xf /tmp/sysupgrade.bin -C /tmp/owrt
    ```
@@ -103,16 +103,17 @@ You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUS
    reboot
    ```
    > **Safety note**: `update_chk=1` tries Bank B once and automatically resets to Bank A on failure. If your stock ASUSWRT lacks `fw_setenv`, use **Option B (UART + TFTP)** below to set `loadaddr=0x82000000`.
-5. Once OpenWrt boots on `192.168.1.1`, lock Bank B permanently:
+5. Once OpenWrt boots on `192.168.1.1`, `/etc/init.d/bluecave-bank-commit` automatically commits the active bank in U-Boot (`update_chk=0` for Bank A, `2` for Bank B) so normal reboots never revert to the old kernel. You can optionally verify via SSH:
    ```sh
-   ssh root@192.168.1.1 'fw_setenv update_chk 2'
+   ssh root@192.168.1.1 'fw_printenv active_bank update_chk'
    ```
 
 ### Option B: First-Time Install / Recovery via U-Boot TFTP + UART
 
 1. Boot the initramfs image via U-Boot TFTP:
    ```sh
-   tftp 0x82000000 openwrt-grx500-asus_blue-cave-initramfs.uImage
+   run run_bootcore
+   tftpboot 0x82000000 openwrt-grx500--asus_blue-cave-initramfs-kernel.bin
    bootm 0x82000000
    ```
 2. Upload `openwrt-grx500--asus_blue-cave-squashfs-sysupgrade.bin` to `/tmp/sysupgrade.bin` on the router (`192.168.1.1`).
@@ -125,10 +126,8 @@ You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUS
    ```sh
    sysupgrade -n /tmp/sysupgrade.bin
    ```
-5. After standalone NAND boot succeeds, lock the active bank permanently:
-   - If `fw_printenv active_bank` is `B`: `fw_setenv update_chk 2`
-   - If `fw_printenv active_bank` is `A`: `fw_setenv update_chk 0`
+5. After standalone NAND boot succeeds, `/etc/init.d/bluecave-bank-commit` automatically commits `update_chk` (`0` for Bank A, `2` for Bank B). Verify with `fw_printenv active_bank update_chk`.
 
 ### Upgrading from an Existing OpenWrt Install
 
-Upload `openwrt-grx500-asus_blue-cave-squashfs-sysupgrade.bin` via LuCI (`System → Backup / Flash Firmware`) or SSH (`sysupgrade /tmp/sysupgrade.bin`).
+Upload `openwrt-grx500--asus_blue-cave-squashfs-sysupgrade.bin` via LuCI (`System → Backup / Flash Firmware`) or SSH (`sysupgrade /tmp/sysupgrade.bin`). The A/B bank switch and post-boot `update_chk` commit are handled automatically.
