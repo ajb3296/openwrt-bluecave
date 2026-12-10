@@ -6,11 +6,8 @@ board_config_update
 
 case "$(board_name)" in
 asus,blue-cave)
-	ucidef_set_led_default "front_red" "Front Red" "red:status" "0"
-	ucidef_set_led_default "front_blue" "Front Blue" "blue:status" "1"
-	ucidef_set_led_default "central_low" "Central Brightness Low" "blue:central-low" "0"
-	ucidef_set_led_default "central_mid" "Central Brightness Mid" "blue:central-mid" "1"
-	ucidef_set_led_default "central_high" "Central Brightness High" "blue:central-high" "0"
+	ucidef_set_led_default "front_blue" "Front Status" "blue:status" "1"
+	_ucidef_set_led_trigger "central" "Central LED" "blue:central" "central-mid"
 	;;
 esac
 

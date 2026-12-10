@@ -206,24 +206,16 @@
 			gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
 			default-state = "on";
 		};
+	};
 
-		led_central_low: led-central-low {
-			label = "blue:central-low";
-			gpios = <&gpio1 10 GPIO_ACTIVE_HIGH>;
-			default-state = "off";
-		};
-
-		led_central_mid: led-central-mid {
-			label = "blue:central-mid";
-			gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
-			default-state = "on";
-		};
-
-		led_central_high: led-central-high {
-			label = "blue:central-high";
-			gpios = <&gpio0 1 GPIO_ACTIVE_HIGH>;
-			default-state = "off";
-		};
+	/* The central hole LED uses 3 discrete GPIOs for low/mid/high levels. */
+	led_central: central-led {
+		compatible = "asus,bluecave-central-led";
+		label = "blue:central";
+		gpios = <&gpio1 10 GPIO_ACTIVE_HIGH>,
+			<&gpio0 8 GPIO_ACTIVE_HIGH>,
+			<&gpio0 1 GPIO_ACTIVE_HIGH>;
+		linux,default-trigger = "central-mid";
 	};
 
 	/* Vbus switches for the two USB hosts, one per front-panel socket. */

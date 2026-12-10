@@ -1,0 +1,33 @@
+From: Blue Cave OpenWrt Bringup
+Subject: [PATCH] leds: wire ASUS Blue Cave 3-level central LED driver
+
+--- a/drivers/leds/Kconfig
++++ b/drivers/leds/Kconfig
+@@ -1020,6 +1020,15 @@ config LEDS_ACER_A500
+ 	  This option enables support for the Power Button LED of
+ 	  Acer Iconia Tab A500.
+ 
++config LEDS_BLUECAVE_CENTRAL
++	tristate "LED support for ASUS Blue Cave 3-level central LED"
++	depends on LEDS_CLASS && GPIOLIB && OF
++	select LEDS_TRIGGERS
++	help
++	  This option enables support for the 3-level GPIO-driven central
++	  ambient LED on the ASUS Blue Cave router, exposing a single LED
++	  device with private brightness-level triggers.
++
+ source "drivers/leds/blink/Kconfig"
+ 
+ comment "Flash and Torch LED drivers"
+--- a/drivers/leds/Makefile
++++ b/drivers/leds/Makefile
+@@ -108,6 +108,9 @@ obj-$(CONFIG_LEDS_DAC124S085)		+= leds-dac124s085.o
+ obj-$(CONFIG_LEDS_EL15203000)		+= leds-el15203000.o
+ obj-$(CONFIG_LEDS_SPI_BYTE)		+= leds-spi-byte.o
+ 
++# Board-specific GPIO level LED Drivers
++obj-$(CONFIG_LEDS_BLUECAVE_CENTRAL)	+= leds-bluecave-central.o
++
+ # LED Userspace Drivers
+ obj-$(CONFIG_LEDS_USER)			+= uleds.o
+ 
