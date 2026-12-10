@@ -1362,9 +1362,6 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			u8 *buf_base = (u8 *)old_va + XRX500_CBM_ZC_RX_OFFSET;
 			u8 *frame = buf_base + off;
 
-			/* Invalidate any speculatively prefetched cache lines before CPU reads */
-			dma_cache_inv((unsigned long)buf_base, off + len);
-
 			if (len > WAV500_RX_COPYBREAK) {
 				u32 new_pa = 0;
 				u16 new_gen = 0;
@@ -1404,9 +1401,6 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 		    len >= ETH_HLEN && off + len <= ring->buf_stride &&
 		    ring->rx_pages[idx]) {
 			struct page *page = ring->rx_pages[idx];
-
-			dma_sync_single_for_cpu(dev, ring->rx_dmas[idx] + off,
-						len, DMA_FROM_DEVICE);
 
 			if (len > WAV500_RX_COPYBREAK &&
 			    ring->rx_def_cnt < WAV500_RX_DEF_MAX &&
