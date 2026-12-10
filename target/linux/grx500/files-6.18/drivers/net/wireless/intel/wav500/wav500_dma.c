@@ -1359,7 +1359,11 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			void *old_va = ring->rx_cbm_va[idx];
 			u32 old_pa = ring->rx_cbm_pa[idx];
 			u16 old_gen = ring->rx_cbm_gen[idx];
-			u8 *frame = (u8 *)old_va + XRX500_CBM_ZC_RX_OFFSET + off;
+			u8 *buf_base = (u8 *)old_va + XRX500_CBM_ZC_RX_OFFSET;
+			u8 *frame = buf_base + off;
+
+			/* Invalidate any speculatively prefetched cache lines before CPU reads */
+			dma_cache_inv((unsigned long)buf_base, off + len);
 
 			if (len > WAV500_RX_COPYBREAK) {
 				u32 new_pa = 0;
@@ -1386,20 +1390,23 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 						xrx500_cbm_zc_seg_free(new_pa, new_gen);
 						if (zc_ret == 0)
 							wav500_deliver_eth_frame(priv, frame, len, true);
-						dma_cache_inv((unsigned long)frame, len);
+						dma_cache_inv((unsigned long)buf_base, off + len);
 					}
 				} else {
 					wav500_deliver_eth_frame(priv, frame, len, true);
-					dma_cache_inv((unsigned long)frame, len);
+					dma_cache_inv((unsigned long)buf_base, off + len);
 				}
 			} else {
 				wav500_deliver_eth_frame(priv, frame, len, true);
-				dma_cache_inv((unsigned long)frame, len);
+				dma_cache_inv((unsigned long)buf_base, off + len);
 			}
 		} else if (!ring->rx_cbm && idx < ring->buf_count && pkt_type != 0x80 &&
 		    len >= ETH_HLEN && off + len <= ring->buf_stride &&
 		    ring->rx_pages[idx]) {
 			struct page *page = ring->rx_pages[idx];
+
+			dma_sync_single_for_cpu(dev, ring->rx_dmas[idx] + off,
+						len, DMA_FROM_DEVICE);
 
 			if (len > WAV500_RX_COPYBREAK &&
 			    ring->rx_def_cnt < WAV500_RX_DEF_MAX &&
