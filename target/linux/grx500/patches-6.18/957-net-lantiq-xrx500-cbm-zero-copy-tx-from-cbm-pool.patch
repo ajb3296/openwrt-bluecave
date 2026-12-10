@@ -35,12 +35,14 @@ payload.
 +#define TMU_QTHT2_DEFAULT		0x0100
  #define TMU_QTHT3_DEFAULT		0x0FFF
  #define TMU_QTHT4_0_DEFAULT		0x0004
-@@ -688,6 +690,25 @@
+@@ -688,6 +690,27 @@
  static __maybe_unused DEFINE_SPINLOCK(xrx500_cbm_tx_lock);
  static DEFINE_SPINLOCK(xrx500_cbm_tmu_lock);
  
 +/* Zero-copy external RX pool (shared across cbm0/cbm1) */
 +static struct xrx500_cbm *xrx500_cbm_zc_priv;
++static uintptr_t xrx500_cbm_zc_va_lo;
++static uintptr_t xrx500_cbm_zc_va_hi;
 +static atomic_t *xrx500_cbm_zc_state;
 +static u16 *xrx500_cbm_zc_gen;
 +static u32 xrx500_cbm_zc_segs;
@@ -61,7 +63,7 @@ payload.
  /*
   * Take ownership of the buffer manager: seed both segment pools, program the
   * pool bases and enable both managers. Off by default, because the shipped
-@@ -1261,6 +1291,133 @@
+@@ -1261,6 +1291,134 @@
  	return va;
  }
  
@@ -159,20 +161,21 @@ payload.
 +
 +bool xrx500_cbm_zc_try_free_head(void *head)
 +{
-+	struct xrx500_cbm *priv = READ_ONCE(xrx500_cbm_zc_priv);
++	struct xrx500_cbm *priv;
 +	unsigned long flags;
 +	uintptr_t addr, lo, hi;
 +	u32 seg_idx, seg_pa, pid;
 +	int cur;
 +
-+	if (unlikely(!priv))
-+		return false;
-+
 +	addr = (uintptr_t)head;
-+	lo = (uintptr_t)priv->std.virt;
-+	hi = lo + (uintptr_t)xrx500_cbm_zc_segs * XRX500_CBM_STD_SEG_SIZE;
++	lo = READ_ONCE(xrx500_cbm_zc_va_lo);
++	hi = READ_ONCE(xrx500_cbm_zc_va_hi);
 +	if (likely(addr < lo || addr >= hi))
 +		return false;
++
++	priv = READ_ONCE(xrx500_cbm_zc_priv);
++	if (unlikely(!priv))
++		return true;
 +
 +	seg_idx = (u32)(addr - lo) >> 11;
 +	cur = atomic_read_acquire(&xrx500_cbm_zc_state[seg_idx]);
@@ -195,7 +198,7 @@ payload.
  /* Manager port bring-up */
  
  /* Arm one CPU ingress port of the enqueue manager. */
-@@ -1687,6 +1845,84 @@
+@@ -1687,6 +1845,88 @@
  		goto drop;
  
 +	bool zc_skb_freed = false;
@@ -262,12 +265,16 @@ payload.
 +				    atomic_cmpxchg(&xrx500_cbm_zc_state[seg_idx], cur,
 +						   (cur & ~3) | 2) == cur) {
 +					u32 d_off = f_off - hlen;
++					u32 flen = skb_frag_size(f);
 +					u8 *hdr_dst = (u8 *)priv->std.virt +
 +						      (f_seg_pa - (u32)lo) + d_off;
 +
 +					memcpy(hdr_dst, skb->data, hlen);
++					get_page(skb_frag_page(f));
++					dev_consume_skb_any(skb);
++					zc_skb_freed = true;
 +					dma_cache_wback_inv((unsigned long)hdr_dst,
-+							    hlen + skb_frag_size(f));
++							    hlen + flen);
 +					data_pa = f_seg_pa + d_off;
 +					zc_tx_hits++;
 +					goto enqueue_hw;
@@ -349,12 +356,15 @@ payload.
  	ndev->needed_headroom = 0;
  	ndev->min_mtu = ETH_MIN_MTU;
  	ndev->max_mtu = XRX500_CBM_MAX_MTU;
-@@ -2872,6 +3044,15 @@
+@@ -2872,6 +3044,18 @@
  	scoped_guard(mutex, &xrx500_cbm_lock)
  		list_add_tail(&priv->node, &xrx500_cbm_conduits);
  
 +	if (!READ_ONCE(xrx500_cbm_zc_priv) && xrx500_cbm_zc_segs &&
 +	    xrx500_cbm_zc_state && xrx500_cbm_zc_gen) {
++		WRITE_ONCE(xrx500_cbm_zc_va_lo, (uintptr_t)priv->std.virt);
++		WRITE_ONCE(xrx500_cbm_zc_va_hi, (uintptr_t)priv->std.virt +
++			   (uintptr_t)xrx500_cbm_zc_segs * XRX500_CBM_STD_SEG_SIZE);
 +		smp_wmb();
 +		WRITE_ONCE(xrx500_cbm_zc_priv, priv);
 +		dev_info(dev,

@@ -135,12 +135,14 @@ for unsupported protocols or offsets.
  static struct sk_buff *gswip3_tag_xmit(struct sk_buff *skb,
  				       struct net_device *dev)
  {
-@@ -71,6 +143,9 @@
+@@ -71,6 +143,11 @@
  	/* Destination port map, ports 0 to 7 in byte 7 and 8 to 15 in byte 6 */
  	put_unaligned_be16(dsa_xmit_port_mask(skb, dev), &gswip3_tag[6]);
  
-+	if (unlikely(!gswip3_tx_csum(skb)))
++	if (unlikely(!gswip3_tx_csum(skb))) {
++		kfree_skb(skb);
 +		return NULL;
++	}
 +
  	return skb;
  }

@@ -63,7 +63,7 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
  };
  
  static void pcie_update_bits(void __iomem *base, u32 ofs, u32 mask, u32 val)
-@@ -625,12 +655,175 @@
+@@ -625,12 +655,176 @@
  	.init = intel_pcie_rc_init,
  };
  
@@ -145,7 +145,8 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +	    !gic_d->chip->irq_set_affinity)
 +		return -EINVAL;
 +
-+	raw_spin_lock_irqsave(&gic_desc->lock, flags);
++	raw_spin_lock_irqsave_nested(&gic_desc->lock, flags,
++				     SINGLE_DEPTH_NESTING);
 +	ret = gic_d->chip->irq_set_affinity(gic_d, mask, force);
 +	if (ret >= 0) {
 +		const struct cpumask *eff =
