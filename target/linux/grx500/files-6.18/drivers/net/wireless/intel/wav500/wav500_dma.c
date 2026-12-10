@@ -731,21 +731,22 @@ int wav500_sta_find_sid(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 int wav500_sta_find_tx(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 		       u16 *sid_out, bool *auth_out)
 {
-	unsigned long flags;
 	int i;
 
-	spin_lock_irqsave(&priv->sta_lock, flags);
+	/* Lockless hot-path scan paired with smp_store_release() in
+	 * wav500_sta_register() and WRITE_ONCE() in wav500_sta_unregister().
+	 */
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
-		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
+		if (!smp_load_acquire(&priv->stas[i].used))
+			continue;
+		if (READ_ONCE(priv->stas[i].vap_id) == vap_id &&
 		    ether_addr_equal(priv->stas[i].mac, mac)) {
-			*sid_out = priv->stas[i].sid;
+			*sid_out = READ_ONCE(priv->stas[i].sid);
 			if (auth_out)
-				*auth_out = priv->stas[i].authorized;
-			spin_unlock_irqrestore(&priv->sta_lock, flags);
+				*auth_out = READ_ONCE(priv->stas[i].authorized);
 			return 0;
 		}
 	}
-	spin_unlock_irqrestore(&priv->sta_lock, flags);
 	return -ENOENT;
 }
 
@@ -1448,7 +1449,7 @@ static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 	dma_addr_t done_dmas[64];
 	u16 done_lens[64];
 	u32 total_consumed = 0;
-	u32 fw_hds = wav500_ring_get_hds(priv, ring);
+	u32 wake_thresh;
 	unsigned long flags;
 	bool done = false;
 
@@ -1509,13 +1510,14 @@ static void wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 			break;
 	}
 
-	if (fw_hds && total_consumed < fw_hds)
-		pr_info_ratelimited("wav500 tx ack gap: fw_hds=%u reclaimed=%u r=%u\n",
-				    fw_hds, total_consumed, ring->read_idx);
-
-	/* Break the data-TX flow-control lost-wakeup (O(1) via in_use_cnt). */
+	/* Break the data-TX flow-control lost-wakeup (O(1) via in_use_cnt)
+	 * with wake hysteresis so we do not thrash stop/wake on single slots.
+	 */
+	wake_thresh = ring->count > WAV500_TX_WAKE_HEADROOM ?
+		      ring->count - WAV500_TX_WAKE_HEADROOM :
+		      ring->count - 1;
 	smp_mb();
-	if (READ_ONCE(ring->in_use_cnt) < ring->count) {
+	if (READ_ONCE(ring->in_use_cnt) <= wake_thresh) {
 		int v;
 
 		for (v = 0; v < WAV500_MAX_VAPS; v++) {
@@ -1641,8 +1643,23 @@ int wav500_dma_tx_eapol(struct wav500_priv *priv, u8 vap_id,
 	return wav500_bss_tx_submit(priv, vap_id, buf, len, true, 0);
 }
 
+void wav500_dma_tx_flush_db(struct wav500_priv *priv)
+{
+	struct wav500_dp_ring *ring = &priv->tx_ring;
+	unsigned long flags;
+
+	if (!READ_ONCE(ring->tx_pending_db))
+		return;
+	spin_lock_irqsave(&priv->tx_lock, flags);
+	if (ring->tx_pending_db) {
+		wav500_ring_doorbell_n(priv, ring, ring->tx_pending_db);
+		ring->tx_pending_db = 0;
+	}
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
+}
+
 int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
-		       struct sk_buff *skb)
+		       struct sk_buff *skb, bool xmit_more)
 {
 	struct wav500_dp_ring *ring = &priv->tx_ring;
 	unsigned long flags;
@@ -1664,6 +1681,8 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	if (skb->protocol == htons(ETH_P_PAE)) {
 		int eret = wav500_dma_tx_eapol(priv, vap_id, skb->data, skb->len);
 
+		if (!xmit_more)
+			wav500_dma_tx_flush_db(priv);
 		if (!eret)
 			dev_consume_skb_any(skb);
 		return eret;
@@ -1720,6 +1739,10 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 				own_bm |= BIT_ULL(k);
 		}
 
+		if (ring->tx_pending_db) {
+			wav500_ring_doorbell_n(priv, ring, ring->tx_pending_db);
+			ring->tx_pending_db = 0;
+		}
 		spin_unlock_irqrestore(&priv->tx_lock, flags);
 		dma_unmap_single(&priv->pdev->dev, dma, skb->len, DMA_TO_DEVICE);
 		pr_debug_ratelimited("wav500 tx ring full: %u/%u w=%u r=%u hds=%u sent=%u head_own=%u head_sid=0x%x own_bm=%#llx\n",
@@ -1756,7 +1779,13 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	hd.w[4] = cpu_to_le32(slot);
 
 	priv->tx_data_count++;
-	wav500_ring_push_hd(priv, ring, &hd);
+	wav500_ring_push_hd_nobell(ring, &hd);
+	ring->tx_pending_db++;
+	if (!xmit_more || ring->tx_pending_db >= WAV500_TX_DB_BATCH ||
+	    ring->in_use_cnt + WAV500_TX_STOP_HEADROOM >= ring->count) {
+		wav500_ring_doorbell_n(priv, ring, ring->tx_pending_db);
+		ring->tx_pending_db = 0;
+	}
 	spin_unlock_irqrestore(&priv->tx_lock, flags);
 	if (!is_mcast)
 		wav500_sta_touch_tx(priv, sid, skb_len);

@@ -11,7 +11,7 @@ esac
 [ "$INTERFACE" = lo ] && exit 0
 
 case "$INTERFACE" in
-	phy1*|wlan1*) mask=3 ;;
+	phy1*|wlan1*) mask=b ;;
 	phy0*|wlan0*) mask=8 ;;
 	*)            mask=a ;;
 esac
@@ -24,7 +24,12 @@ done
 # packet-steering.uc runs asynchronously on netifd Wi-Fi bring-up and can
 # overwrite eth0/phy*-ap* rps_cpus; re-sweep after it settles.
 case "$INTERFACE" in
-	phy*-ap*)
-		( sleep 3; /etc/init.d/grx500-rps apply_now ) >/dev/null 2>&1 &
+	phy*-ap*|cbm*|wan)
+		(
+			sleep 3
+			/etc/init.d/grx500-rps apply_now
+			sleep 5
+			/etc/init.d/grx500-rps apply_now
+		) >/dev/null 2>&1 &
 		;;
 esac

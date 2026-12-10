@@ -50,7 +50,7 @@ apply() {
 		dev=${dev%%/*}
 		case "$dev" in
 			lo)           continue ;;
-			phy1*|wlan1*) echo 3 > "$q/rps_cpus" 2>/dev/null ;; # Core 0 (off Core 1 5G IRQ)
+			phy1*|wlan1*) echo b > "$q/rps_cpus" 2>/dev/null ;; # CPU0+1+3 (off CPU2 5G IRQ)
 			phy0*|wlan0*) echo 8 > "$q/rps_cpus" 2>/dev/null ;; # CPU3 (off CPU0 DMA RX, CPU1 2.4G, CPU2 5G)
 			*)            echo "$mask" > "$q/rps_cpus" 2>/dev/null ;;
 		esac
@@ -74,7 +74,10 @@ start() {
 	# the boot sequence for ~25s.
 	(
 		for i in 1 2 3 4 5 6 7 8 9 10; do
-			[ "$(cat /sys/class/net/cbm0/carrier 2>/dev/null)" = 1 ] && break
+			if [ "$(cat /sys/class/net/cbm1/carrier 2>/dev/null)" = 1 ] ||
+			   [ "$(cat /sys/class/net/cbm0/carrier 2>/dev/null)" = 1 ]; then
+				break
+			fi
 			sleep 2
 		done
 		sleep 5

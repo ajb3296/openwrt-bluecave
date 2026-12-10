@@ -28,6 +28,9 @@
  * wrap-boundary events 16x.  BSS (mgmt) rings stay shallow.
  */
 #define WAV500_DP_RING_SIZE	1024
+#define WAV500_TX_STOP_HEADROOM	16
+#define WAV500_TX_WAKE_HEADROOM	64
+#define WAV500_TX_DB_BATCH	16
 #define WAV500_BSS_RING_SIZE	64
 #define WAV500_DP_HD_SIZE	20
 #define WAV500_RX_BUF_SIZE	2048
@@ -76,6 +79,7 @@ struct wav500_dp_ring {
 	unsigned long in_use[BITS_TO_LONGS(WAV500_DP_RING_SIZE)];
 	u32 alloc_hint;
 	u32 in_use_cnt;
+	u32 tx_pending_db;
 	struct sk_buff *tx_skbs[WAV500_DP_RING_SIZE];
 	dma_addr_t tx_dmas[WAV500_DP_RING_SIZE];
 	u64 cookies[WAV500_DP_RING_SIZE];
@@ -393,7 +397,8 @@ int wav500_dma_tx_mgmt(struct wav500_priv *priv, u8 vap_id,
 int wav500_dma_tx_eapol(struct wav500_priv *priv, u8 vap_id,
 			const u8 *buf, size_t len);
 int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
-		       struct sk_buff *skb);
+		       struct sk_buff *skb, bool xmit_more);
+void wav500_dma_tx_flush_db(struct wav500_priv *priv);
 int wav500_sta_find_sid(struct wav500_priv *priv, u8 vap_id, const u8 *mac, u16 *sid_out);
 int wav500_sta_find_tx(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 		       u16 *sid_out, bool *auth_out);

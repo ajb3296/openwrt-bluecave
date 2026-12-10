@@ -190,36 +190,59 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 {
 	struct wav500_vif *vif = netdev_priv(ndev);
 	struct wav500_priv *priv = vif->priv;
+	bool xmit_more = netdev_xmit_more();
+	u32 len = skb->len;
 	int ret;
 
 	if (!priv->dp_inited || !vif->ap_started) {
+		wav500_dma_tx_flush_db(priv);
 		ndev->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
 
-	{
-		u32 len = skb->len;
+	ret = wav500_dma_tx_data(priv, vif->vap_id, skb, xmit_more);
+	if (ret == -EBUSY) {
+		u32 wake_thresh = priv->tx_ring.count > WAV500_TX_WAKE_HEADROOM ?
+				  priv->tx_ring.count - WAV500_TX_WAKE_HEADROOM :
+				  priv->tx_ring.count - 1;
 
-		ret = wav500_dma_tx_data(priv, vif->vap_id, skb);
-		if (ret) {
-			ndev->stats.tx_dropped++;
-			if (ret == -EBUSY) {
-				/* Ring full: pause queue before barrier+recheck so
-				 * a concurrent NAPI drain cannot lose the wakeup.
-				 */
-				netif_stop_queue(ndev);
-				smp_mb();
-				if (READ_ONCE(priv->tx_ring.in_use_cnt) <
-				    priv->tx_ring.count)
-					netif_wake_queue(ndev);
-				napi_schedule(&priv->napi);
-			}
-			dev_kfree_skb_any(skb);
-		} else {
-			ndev->stats.tx_packets++;
-			ndev->stats.tx_bytes += len;
-		}
+		/* Ring full: pause queue and return NETDEV_TX_BUSY so the qdisc
+		 * requeues the skb instead of dropping TCP packets.  Barrier +
+		 * recheck prevents a lost wakeup with concurrent NAPI drain.
+		 */
+		wav500_dma_tx_flush_db(priv);
+		netif_stop_queue(ndev);
+		smp_mb();
+		if (READ_ONCE(priv->tx_ring.in_use_cnt) <= wake_thresh)
+			netif_wake_queue(ndev);
+		napi_schedule(&priv->napi);
+		return NETDEV_TX_BUSY;
+	}
+	if (ret) {
+		wav500_dma_tx_flush_db(priv);
+		ndev->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+	ndev->stats.tx_packets++;
+	ndev->stats.tx_bytes += len;
+
+	/* Proactively pause before the ring completely fills so backpressure
+	 * engages smoothly without hitting the -EBUSY slow path.
+	 */
+	if (READ_ONCE(priv->tx_ring.in_use_cnt) + WAV500_TX_STOP_HEADROOM >=
+	    priv->tx_ring.count) {
+		u32 wake_thresh = priv->tx_ring.count > WAV500_TX_WAKE_HEADROOM ?
+				  priv->tx_ring.count - WAV500_TX_WAKE_HEADROOM :
+				  priv->tx_ring.count - 1;
+
+		netif_stop_queue(ndev);
+		smp_mb();
+		if (READ_ONCE(priv->tx_ring.in_use_cnt) <= wake_thresh)
+			netif_wake_queue(ndev);
+		napi_schedule(&priv->napi);
 	}
 	return NETDEV_TX_OK;
 }
