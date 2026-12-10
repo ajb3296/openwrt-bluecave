@@ -16,8 +16,8 @@ asus,blue-cave)
 	# Redundant U-Boot environment: two consecutive entries are treated
 	# as redundant copies by the fw tools; map by partition name so the
 	# mapping survives DTS partition renumbering.
-	ubootenv_add_mtd "ubootconfigA" "0x0" "0x4000" "0x20000" "1"
-	ubootenv_add_mtd "ubootconfigB" "0x0" "0x4000" "0x20000" "1"
+	ubootenv_add_mtd "ubootconfigA" "0x0" "0x4000" "0x20000" "2"
+	ubootenv_add_mtd "ubootconfigB" "0x0" "0x4000" "0x20000" "2"
 	;;
 esac
 

@@ -24,6 +24,14 @@ boot() {
 	command -v fw_setenv >/dev/null 2>&1 || return 0
 	[ -s /etc/fw_env.config ] || return 0
 
+	# Skip bank commit when booted from initramfs (e.g. TFTP test boot).
+	local rootfs_type
+	rootfs_type="$(awk '$2 == "/" { t=$3 } END { print t }' /proc/mounts 2>/dev/null)"
+	case "$rootfs_type" in
+	overlay|ubifs|squashfs) ;;
+	*) return 0 ;;
+	esac
+
 	local bank want cur
 	bank="$(sed -n 's/.*active_bank=\([AB]\).*/\1/p' /proc/cmdline)"
 	[ -n "$bank" ] || bank="$(fw_printenv -n active_bank 2>/dev/null)"
