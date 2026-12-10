@@ -26,8 +26,9 @@ start() {
 			[ -f /lib/firmware/wav500/ap_upper_gen5b_wrx_514.bin ] || continue
 			;;
 		esac
-		echo 1 > "$dev/fw_boot"
+		echo 1 > "$dev/fw_boot" &
 	done
+	wait
 }
 
 boot() {
