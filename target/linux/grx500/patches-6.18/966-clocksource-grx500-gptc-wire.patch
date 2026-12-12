@@ -1,0 +1,25 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] clocksource: wire Intel/Lantiq GRX500 GPTC fixed clocksource
+
+--- a/drivers/clocksource/Kconfig
++++ b/drivers/clocksource/Kconfig
+@@ -762,4 +762,13 @@ config NXP_STM_TIMER
+           Enables the support for NXP System Timer Module found in the
+           s32g NXP platform series.
+ 
++config GRX500_GPTC_TIMER
++	bool "Intel/Lantiq GRX350/GRX500 GPTC fixed clocksource"
++	depends on OF && COMMON_CLK
++	help
++	  Use GPTC0 Timer 3A/3B in 32-bit free-running mode on the fixed
++	  200 MHz SSX4 peripheral clock as a cpufreq-invariant clocksource
++	  and sched_clock on Intel/Lantiq GRX350/GRX500 SoCs.
++
+ endmenu
+--- a/drivers/clocksource/Makefile
++++ b/drivers/clocksource/Makefile
+@@ -91,3 +91,4 @@ obj-$(CONFIG_CLKSRC_LOONGSON1_PWM)	+= ti
+ obj-$(CONFIG_EP93XX_TIMER)		+= timer-ep93xx.o
+ obj-$(CONFIG_RALINK_TIMER)		+= timer-ralink.o
+ obj-$(CONFIG_NXP_STM_TIMER)		+= timer-nxp-stm.o
++obj-$(CONFIG_GRX500_GPTC_TIMER)		+= timer-grx500-gptc.o

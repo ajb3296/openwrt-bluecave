@@ -88,6 +88,19 @@
 			reg = <0x24a00000 0x800000>;
 			no-map;
 		};
+
+		/*
+		 * Persistent crash and console log across warm reboots
+		 * (pstore/ramoops). Placed right after cbm_jbo_pool inside
+		 * the first 256 MiB window so it stays untouched by U-Boot.
+		 */
+		ramoops@25200000 {
+			compatible = "ramoops";
+			reg = <0x25200000 0x40000>;
+			record-size = <0x8000>;
+			console-size = <0x20000>;
+			no-map;
+		};
 	};
 
 	/*
@@ -101,6 +114,19 @@
 		compatible = "lantiq,grx500-cpu-clk";
 		reg = <0x16200008 0x4>;
 		#clock-cells = <0>;
+	};
+
+	/*
+	 * Fixed 200 MHz (SSX4) GPTC0 hardware timer used as a cpufreq-invariant
+	 * 32-bit clocksource and sched_clock so ondemand scaling (150..800 MHz)
+	 * does not skew system timekeeping or break ntpd.
+	 */
+	gptc0: timer@16b00000 {
+		compatible = "intel,grx500-gptc";
+		reg = <0x16b00000 0x100>;
+		clocks = <&cgu GCLK_GPTC0>, <&cgu CLK_SSX4>;
+		clock-names = "gate", "freq";
+		clock-frequency = <200000000>;
 	};
 
 	cpu_opp_table: opp-table {
