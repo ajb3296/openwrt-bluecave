@@ -3,7 +3,7 @@ Subject: [PATCH] clocksource: wire Intel/Lantiq GRX500 GPTC fixed clocksource
 
 --- a/drivers/clocksource/Kconfig
 +++ b/drivers/clocksource/Kconfig
-@@ -762,4 +762,13 @@ config NXP_STM_TIMER
+@@ -782,4 +782,12 @@
            Enables the support for NXP System Timer Module found in the
            s32g NXP platform series.
  
@@ -18,7 +18,7 @@ Subject: [PATCH] clocksource: wire Intel/Lantiq GRX500 GPTC fixed clocksource
  endmenu
 --- a/drivers/clocksource/Makefile
 +++ b/drivers/clocksource/Makefile
-@@ -91,3 +91,4 @@ obj-$(CONFIG_CLKSRC_LOONGSON1_PWM)	+= ti
+@@ -95,3 +95,4 @@
  obj-$(CONFIG_EP93XX_TIMER)		+= timer-ep93xx.o
  obj-$(CONFIG_RALINK_TIMER)		+= timer-ralink.o
  obj-$(CONFIG_NXP_STM_TIMER)		+= timer-nxp-stm.o
