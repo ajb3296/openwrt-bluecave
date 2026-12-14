@@ -129,6 +129,8 @@ static int wav500_ring_alloc_rx_pages(struct wav500_priv *priv,
 	struct device *dev = &priv->pdev->dev;
 	u32 i;
 
+	BUILD_BUG_ON(WAV500_RX_BUF_SIZE > PAGE_SIZE);
+
 	if (buf_count > WAV500_DP_RING_SIZE)
 		buf_count = WAV500_DP_RING_SIZE;
 
@@ -168,6 +170,8 @@ err:
 
 static bool rx_cbm_enable = true;
 module_param(rx_cbm_enable, bool, 0644);
+MODULE_PARM_DESC(rx_cbm_enable,
+		 "Use 2048B CBM zero-copy segments for 5GHz RX at offset 160 (1888B remaining > stock 1728B RX buffer; build_skb capped at 1568B)");
 
 static int wav500_ring_alloc_rx_cbm(struct wav500_priv *priv,
 				    struct wav500_dp_ring *ring,

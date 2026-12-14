@@ -138,7 +138,7 @@ static struct ieee80211_supported_band wav500_band_5ghz = {
 	},
 	.vht_cap = {
 		.vht_supported = true,
-		.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454 |
+		.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_3895 |
 		       IEEE80211_VHT_CAP_RXLDPC |
 		       IEEE80211_VHT_CAP_SHORT_GI_80 |
 		       IEEE80211_VHT_CAP_TXSTBC |

@@ -1,0 +1,35 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] watchdog: intel_grx500: do not feed watchdog on CPU clk rate changes
+
+With ondemand cpufreq scaling between 150/300/600/800 MHz multiple times
+per second, calling grx500_wdt_feed_all() inside grx500_wdt_clk_notify()
+reloads every VP's watchdog countdown independently of userspace pings,
+preventing the watchdog from resetting when userspace hangs.
+
+Since wdd->max_hw_heartbeat_ms is already computed against max_rate
+(800 MHz) at probe time, the watchdog core's keepalive worker feeds within
+the worst-case hardware window without needing clk_notify() to feed.
+
+--- a/drivers/watchdog/intel_grx500_wdt.c
++++ b/drivers/watchdog/intel_grx500_wdt.c
+@@ -538,13 +538,13 @@
+ 			 cnd->new_rate, wdd->max_hw_heartbeat_ms);
+ 
+ 	/*
+-	 * Reload in the new tick domain -- but only if the countdown is armed.
+-	 * The core clears WDOG_HW_RUNNING before it calls .stop, so arming
+-	 * unconditionally here would restart a watchdog that userspace had
+-	 * stopped.
+-	 */
+-	if (watchdog_hw_running(wdd))
+-		grx500_wdt_feed_all(wdt);
++	 * Do NOT feed the watchdog here: wdd->max_hw_heartbeat_ms is already
++	 * bounded to the worst-case (highest) CPU clock rate at probe, so the
++	 * watchdog core's keepalive worker always feeds within the minimum
++	 * hardware window across any cpufreq transition. Calling feed_all()
++	 * on POST_RATE_CHANGE would reset all VPs on every ondemand scaling
++	 * step and indefinitely mask a hung userspace daemon.
++	 */
+ 
+ 	return NOTIFY_OK;
+ }

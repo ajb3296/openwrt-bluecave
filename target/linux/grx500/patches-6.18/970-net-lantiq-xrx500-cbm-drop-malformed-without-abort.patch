@@ -1,0 +1,39 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: xrx500-cbm: drop malformed RX descriptors without stopping the ring
+
+Previously, rx_errcap defaulted to 32 cumulative malformed RX descriptors
+over the entire interface lifetime, after which xrx500_cbm_rx_abort()
+permanently halted RX until the interface was cycled down/up.
+
+Default rx_errcap to 0 (disabled) so malformed descriptors are dropped,
+accounted, ratelimit-logged, and cleanly rearmed, while preserving
+opt-in stopping when rx_errcap > 0 is explicitly requested.
+
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -775,10 +775,10 @@
+ module_param(rx_boff, uint, 0644);
+ MODULE_PARM_DESC(rx_boff, "byte offset requested of the receive engine");
+ 
+-/* Give up consuming the ring after this many malformed descriptors. */
+-static unsigned int rx_errcap = 32;
++/* Give up consuming the ring after this many malformed descriptors (0 = never). */
++static unsigned int rx_errcap = 0;
+ module_param(rx_errcap, uint, 0644);
+-MODULE_PARM_DESC(rx_errcap, "stop consuming after this many bad descriptors");
++MODULE_PARM_DESC(rx_errcap, "stop consuming after this many bad descriptors (0 = never stop)");
+ 
+ /*
+  * Writing N makes the next N answers about the pool report it as exhausted.
+@@ -2261,7 +2261,10 @@
+ 				rx->traced++;
+ 				xrx500_cbm_rx_trace(priv, idx, &d);
+ 			}
+-			if (rx->stats.malformed >= rx_errcap) {
++			net_warn_ratelimited("%s: dropping malformed rx desc[%u] ctl=0x%08x (total=%llu)\n",
++					     netdev_name(priv->ndev), idx, d.ctl,
++					     rx->stats.malformed);
++			if (rx_errcap && rx->stats.malformed >= rx_errcap) {
+ 				xrx500_cbm_rx_abort(priv,
+ 						    "too many bad descriptors");
+ 				break;

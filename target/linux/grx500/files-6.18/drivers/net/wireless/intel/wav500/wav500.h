@@ -37,7 +37,8 @@
 #define WAV500_TX_DB_BATCH	16
 #define WAV500_BSS_RING_SIZE	64
 #define WAV500_DP_HD_SIZE	20
-#define WAV500_RX_BUF_SIZE	2048
+/* Covers IEEE 802.11 max 2304B MSDU + DMA offset/headers inside one 4KiB page */
+#define WAV500_RX_BUF_SIZE	2560
 #define WAV500_RX_HDR_COPY	128
 #define WAV500_RX_COPYBREAK	256
 #define WAV500_RX_DEF_MAX	512
