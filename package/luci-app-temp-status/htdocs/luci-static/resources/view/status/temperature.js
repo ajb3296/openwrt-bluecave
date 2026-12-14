@@ -17,7 +17,7 @@ document.head.append(E('style', {'type': 'text/css'},
 	width: 100%;
 	height: 300px;
 	border: 1px solid #000;
-	background: #fff';
+	background: #fff;
 }
 [data-darkmode="true"] .svg_background {
 	background-color: var(--background-color-high) !important;
@@ -107,7 +107,7 @@ return view.extend({
 		return this.callSensors().then(data => {
 			if(data) {
 				this.sensorsData = data.sensors;
-				this.sensorsPath = new Array(...Object.keys(data.temp));
+				this.sensorsPath = data.temp ? new Array(...Object.keys(data.temp)) : [];
 				let tempData     = data.temp;
 				if(this.sensorsData && tempData) {
 					for(let e of Object.values(this.sensorsData)) {

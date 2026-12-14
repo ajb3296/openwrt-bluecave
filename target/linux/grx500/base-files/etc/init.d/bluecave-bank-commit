@@ -34,11 +34,13 @@ boot() {
 
 	local bank want cur
 	bank="$(sed -n 's/.*active_bank=\([AB]\).*/\1/p' /proc/cmdline)"
-	[ -n "$bank" ] || bank="$(fw_printenv -n active_bank 2>/dev/null)"
 	case "$bank" in
 	A) want=0 ;;
 	B) want=2 ;;
-	*) return 0 ;;
+	*)
+		logger -t bluecave-bank-commit "active_bank missing from /proc/cmdline; skipping bank commit"
+		return 0
+		;;
 	esac
 
 	cur="$(fw_printenv -n update_chk 2>/dev/null)"

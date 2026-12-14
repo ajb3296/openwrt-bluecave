@@ -27,7 +27,7 @@ endef
 define Device/Default
   FILESYSTEMS := squashfs
   DEVICE_DTS_DIR := ../dts
-  KERNEL_DEPENDS = $$(wildcard $$(DTS_DIR)/$$(DEVICE_DTS).dts)
+  KERNEL_DEPENDS = $$(wildcard $$(DEVICE_DTS_DIR)/$$(DEVICE_DTS).dts)
   KERNEL_INITRAMFS_NAME = $$(KERNEL_NAME)-initramfs
   KERNEL := kernel-bin | append-dtb | lzma | grx500-uImage lzma
   KERNEL_INITRAMFS := kernel-bin | append-dtb | lzma | grx500-uImage lzma
@@ -39,7 +39,7 @@ define Device/asus_blue-cave
   DEVICE_VENDOR := ASUS
   DEVICE_MODEL := Blue Cave
   DEVICE_DTS := grx350_asus_bluecave
-  DEVICE_PACKAGES := kmod-ath3k kmod-dsa-lantiq-gswip-xrx500 xrx500-phy11g-firmware uboot-envtools
+  DEVICE_PACKAGES := kmod-ath3k kmod-dsa-lantiq-gswip-xrx500 xrx500-phy11g-firmware
   BLOCKSIZE := 128k
   PAGESIZE := 2048
   UBINIZE_OPTS := -E 5

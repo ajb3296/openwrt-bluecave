@@ -55,12 +55,12 @@ static void wav500_umi_hexdump(struct wav500_priv *priv, const char *tag,
 static void wav500_shram_read_bytes(struct wav500_priv *priv, u32 off,
 				    void *dst, size_t len)
 {
-	__le32 *out = dst;
+	u8 *out = dst;
 	size_t words = len / 4;
 	size_t i;
 
 	for (i = 0; i < words; i++)
-		out[i] = cpu_to_le32(wav500_r32(priv, off + i * 4));
+		put_unaligned_le32(wav500_r32(priv, off + i * 4), out + i * 4);
 }
 
 static void wav500_shram_write_bytes(struct wav500_priv *priv, u32 off,
@@ -223,9 +223,12 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 			}
 			u32 bdr_off = chi->man_req_bdr_off +
 				      idx * WAV500_MAN_REQ_SLOT_SIZE;
+			u32 hdr1 = wav500_r32(priv, bdr_off + 4);
+			u16 msg_id = (hdr1 >> 16) & 0xffff;
 
 			priv->man_cfm_count++;
-			if (priv->man_pending && idx == priv->man_pending_idx) {
+			if (priv->man_pending && idx == priv->man_pending_idx &&
+			    (msg_id & 0x0fff) == (priv->man_pending_msg_id & 0x0fff)) {
 				wav500_shram_read_bytes(priv,
 							bdr_off + WAV500_MAN_REQ_HDR_SIZE,
 							priv->man_cfm_buf,
@@ -288,14 +291,20 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				u8 chan = p0 & 0xff;
 				u8 rtype = (p0 >> 8) & 0xff;
 				struct cfg80211_chan_def chandef = { };
+				struct net_device *cac_ndev = NULL;
+				unsigned int cac_link_id = 0;
 				bool have_chandef = false;
 
 				dev_info(dev, "RADAR detected ch=%u type=%u\n",
 					 chan, rtype);
 				if (priv->cac_active && priv->cac_chandef.chan) {
 					priv->cac_active = false;
+					cac_ndev = priv->cac_ndev;
+					cac_link_id = priv->cac_link_id;
+					priv->cac_ndev = NULL;
 					chandef = priv->cac_chandef;
 					have_chandef = true;
+					cancel_delayed_work(&priv->cac_work);
 				} else {
 					struct ieee80211_channel *ch =
 						ieee80211_get_channel(priv->wiphy,
@@ -311,6 +320,10 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 						have_chandef = true;
 					}
 				}
+				if (cac_ndev && have_chandef)
+					cfg80211_cac_event(cac_ndev, &chandef,
+							   NL80211_RADAR_CAC_ABORTED,
+							   GFP_ATOMIC, cac_link_id);
 				if (have_chandef)
 					cfg80211_radar_event(priv->wiphy,
 							     &chandef, GFP_ATOMIC);
@@ -353,7 +366,8 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		return -ENODEV;
 	}
 	if ((msg_id == WAV500_UMI_MAN_GET_TEMPERATURE_REQ ||
-	     msg_id == WAV500_UMI_MAN_SET_ANTENNAS_REQ) &&
+	     msg_id == WAV500_UMI_MAN_SET_ANTENNAS_REQ ||
+	     msg_id == WAV500_UMI_MAN_SET_TX_PWR_LIM) &&
 	    !READ_ONCE(priv->radio_on)) {
 		mutex_unlock(&priv->man_lock);
 		return -ENODATA;
@@ -532,25 +546,33 @@ int wav500_load_cal(struct wav500_priv *priv)
 			break;
 
 		if (tag == 0x80 && len >= 13) {
+			u8 cal_mac[ETH_ALEN];
+
 			priv->hw_type = val[0];
 			priv->hw_rev = val[1];
-			if (is_valid_ether_addr(&val[5])) {
-				struct net_device *ndev = priv->primary_vif ?
-					priv->primary_vif->ndev : NULL;
+			memcpy(cal_mac, &val[5], ETH_ALEN);
+			if (is_valid_ether_addr(cal_mac)) {
+				struct wav500_vif *pvif = READ_ONCE(priv->primary_vif);
+				struct net_device *ndev = pvif ? pvif->ndev : NULL;
 
 				/*
 				 * Only adopt calibration MAC when the interface is
 				 * not yet UP; changing dev_addr mid-start_ap breaks
 				 * hostapd's SA check in cfg80211_mlme_mgmt_tx().
+				 * Use rtnl_trylock() so we never invert fw_boot_lock/wiphy_lock
+				 * against rtnl_lock.
 				 */
 				if (ndev && netif_running(ndev)) {
 					ether_addr_copy(priv->mac_addr, ndev->dev_addr);
 				} else {
-					ether_addr_copy(priv->mac_addr, &val[5]);
+					ether_addr_copy(priv->mac_addr, cal_mac);
 					ether_addr_copy(priv->wiphy->perm_addr,
 							priv->mac_addr);
-					if (ndev)
-						eth_hw_addr_set(ndev, priv->mac_addr);
+					if (ndev && rtnl_trylock()) {
+						if (!netif_running(ndev))
+							eth_hw_addr_set(ndev, priv->mac_addr);
+						rtnl_unlock();
+					}
 				}
 			}
 		} else if (tag == 0x84 && len >= 2) {
@@ -624,6 +646,7 @@ int wav500_load_psdb(struct wav500_priv *priv)
 	const struct firmware *fw;
 	const u8 *d;
 	size_t off, blk_off = 0;
+	bool found = false;
 	u32 nrows = 0, ncols = 0, r;
 	u8 target_type = priv->hw_type ? priv->hw_type : (priv->is_5ghz ? 'P' : 'V');
 	u8 target_rev = priv->hw_rev ? priv->hw_rev : (priv->is_5ghz ? 'S' : 'C');
@@ -665,11 +688,12 @@ int wav500_load_psdb(struct wav500_priv *priv)
 		}
 		if (cid == priv->chip_id && ht == target_type && hr == target_rev) {
 			blk_off = off;
+			found = true;
 			break;
 		}
 	}
 
-	if (!blk_off) {
+	if (!found) {
 		dev_err(dev, "PSD.bin: no block for chip=0x%04x type=0x%02x rev=0x%02x\n",
 			priv->chip_id, target_type, target_rev);
 		release_firmware(fw);
@@ -697,7 +721,7 @@ int wav500_load_psdb(struct wav500_priv *priv)
 
 		if (key < 0x10000 || !toff)
 			continue;
-		if (toff + 12 > fw->size)
+		if (toff > fw->size || fw->size - toff < 12)
 			continue;
 		if (get_unaligned_le32(d + toff) != 0x66669999)
 			continue;
@@ -707,7 +731,7 @@ int wav500_load_psdb(struct wav500_priv *priv)
 		if (tr > 2000 || tc > 2000)
 			continue;
 		twords = 2 + tr * tc;
-		if (twords > 2000 || (size_t)toff + 4 + (size_t)twords * 4 > fw->size)
+		if (twords > 2000 || (size_t)twords * 4 > fw->size - (size_t)toff - 4)
 			continue;
 
 		wav500_shram_write_bytes(priv, WAV500_PM_SHRAM_OFF,
@@ -1613,11 +1637,12 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 		wav500_umi_set_antennas(priv, 0x0f, 0x0f);
 	}
 
+	priv->test_ap_active = true;
 	/* Minimal 802.11 Beacon frame header (24B MAC + 12B fixed) */
 	bcn[0] = 0x80; bcn[1] = 0x00;			/* Frame Control: Beacon */
 	memset(&bcn[4], 0xff, 6);			/* DA: Broadcast */
-	ether_addr_copy(&bcn[10], priv->mac_addr);	/* SA */
-	ether_addr_copy(&bcn[16], priv->mac_addr);	/* BSSID */
+	memcpy(&bcn[10], priv->mac_addr, ETH_ALEN);	/* SA */
+	memcpy(&bcn[16], priv->mac_addr, ETH_ALEN);	/* BSSID */
 	/* Fixed fields: timestamp(8B=0), beacon_int(100 TU), cap(ESS) */
 	bcn[32] = 100; bcn[33] = 0;
 	bcn[34] = 0x01; bcn[35] = 0x04;			/* ESS | Short Slot */
@@ -1775,7 +1800,7 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	else
 		put_unaligned_le16(sid + 1, &req[8]);
 
-	ether_addr_copy(&req[10], mac);
+	memcpy(&req[10], mac, ETH_ALEN);
 
 	/* Supported rates (strip 0x80 basic bit) */
 	if (params && params->link_sta_params.supported_rates &&

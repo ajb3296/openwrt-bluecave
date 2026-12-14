@@ -66,14 +66,18 @@ static unsigned long grx500_cpu_clk_recalc_rate(struct clk_hw *hw,
 	u8 div = FIELD_GET(GRX500_CPU0_DIV_MASK, val);
 	int i;
 
-	if (val & GRX500_CPU_MUX_BIT)
+	if (val & GRX500_CPU_MUX_BIT) {
+		pr_warn_once("grx500-cpu-clk: CPU mux is on PLL0B; reporting 800 MHz fallback\n");
 		return 800000000UL;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(grx500_cpu_rates); i++) {
 		if (grx500_cpu_rates[i].div == div)
 			return grx500_cpu_rates[i].rate;
 	}
 
+	pr_warn_once("grx500-cpu-clk: unrecognized CPU0 divider %u; reporting 800 MHz fallback\n",
+		     div);
 	return 800000000UL;
 }
 

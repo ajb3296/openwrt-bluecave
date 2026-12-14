@@ -77,8 +77,9 @@
 		/*
 		 * The buffer manager's standard and jumbo segment pools:
 		 * the vendor's sizes, 9216 standard segments of 2 KiB and
-		 * 1024 jumbo segments of 8 KiB. no-map, because the driver
-		 * takes the only mapping of them itself.
+		 * 1024 jumbo segments of 8 KiB. cbm_std_pool omits no-map so
+		 * phys_to_virt()/build_skb() zero-copy works; cbm_jbo_pool
+		 * keeps no-map since the driver maps it directly.
 		 */
 		cbm_std_pool: cbm-std-pool@23800000 {
 			reg = <0x23800000 0x1200000>;

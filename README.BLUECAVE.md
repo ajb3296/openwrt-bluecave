@@ -47,13 +47,7 @@ make menuconfig
 #                     [*] squashfs (for sysupgrade.bin)
 #   LuCI -> Collections -> [*] luci (recommended)
 
-# 3. Enable 802.11ac (VHT80) support in wpad-basic-mbedtls
-#    (Note: CONFIG_DRIVER_11AC_SUPPORT is a hidden bool in hostapd;
-#     ensure it is set to =y in .config before compiling.)
-sed -i 's/^# CONFIG_DRIVER_11AC_SUPPORT is not set/CONFIG_DRIVER_11AC_SUPPORT=y/' .config
-grep -q '^CONFIG_DRIVER_11AC_SUPPORT=y' .config || echo 'CONFIG_DRIVER_11AC_SUPPORT=y' >> .config
-
-# 4. Build images
+# 3. Build images (CONFIG_DRIVER_11AC_SUPPORT=y is auto-selected for TARGET_grx500)
 make -j$(nproc)
 ```
 
@@ -117,8 +111,9 @@ You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUS
    bootm 0x82000000
    ```
 2. Upload `openwrt-grx500--asus_blue-cave-squashfs-sysupgrade.bin` to `/tmp/sysupgrade.bin` on the router (`192.168.1.1`).
-3. Update U-Boot `loadaddr` and `bootcmd`:
+3. Free the inactive stock rootfs volume so `sysupgrade` has enough UBI space (assuming `active_bank=A`; if `B`, remove `rootfsA` instead), and update U-Boot `loadaddr` and `bootcmd`:
    ```sh
+   ubirmvol /dev/ubi0 -N rootfsB 2>/dev/null || true
    fw_setenv loadaddr 0x82000000
    fw_setenv bootcmd "run flash_flash"
    ```

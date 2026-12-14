@@ -268,7 +268,6 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		u8 mib_val[8] = { };
 		int ipc_ret;
 
-		priv->fw_ready = true;
 		priv->fw_booted_once = true;
 		dev_info(dev,
 			 "FW BOOT SUCCESS! CHI_MAGIC=0x%08x irqs=%u irq_stat=0x%08x\n",
@@ -276,8 +275,12 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 			 wav500_r32(priv, WAV500_IRQ_STATUS));
 
 		ret = wav500_chi_parse(priv);
-		if (ret)
+		if (ret) {
+			wav500_w32(priv, WAV500_IRQ_MASK, 0);
+			wav500_put_cpus_to_reset(priv);
 			return ret;
+		}
+		WRITE_ONCE(priv->fw_ready, true);
 
 		ipc_ret = wav500_umi_get_mib(priv, 0x0020, &mib_st,
 					     mib_val, sizeof(mib_val));
@@ -383,15 +386,27 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct wav500_priv *priv = pci_get_drvdata(pdev);
 
+	if (!READ_ONCE(priv->dp_inited)) {
+		return sysfs_emit(buf,
+			"ready=%d chi_magic=0x%08x irqs=%u rx_mgmt=%u tx_mgmt=%u rx_data=%u tx_data=%u\n",
+			READ_ONCE(priv->fw_ready), priv->chi_magic_seen,
+			priv->irq_count, priv->rx_mgmt_count,
+			priv->tx_mgmt_count, priv->rx_data_count,
+			priv->tx_data_count);
+	}
+
 	{
 		struct wav500_dp_ring *r = &priv->bss_tx_ring;
 		struct wav500_dp_ring *d = &priv->tx_ring;
+		struct wav500_vif *pvif = READ_ONCE(priv->primary_vif);
+		u32 r_read = READ_ONCE(r->read_idx);
+		u32 d_read = READ_ONCE(d->read_idx);
 		u32 gh = r->get_hds_off ? wav500_r32(priv, r->get_hds_off) : 0;
-		u32 own = r->hds ?
-			(le32_to_cpu(r->hds[r->read_idx].w[3]) >> 31) & 1U : 0;
+		u32 own = (r->hds && r_read < r->count) ?
+			(le32_to_cpu(r->hds[r_read].w[3]) >> 31) & 1U : 0;
 		u32 dgh = d->get_hds_off ? wav500_r32(priv, d->get_hds_off) : 0;
-		u32 dhead_own = d->hds ?
-			(le32_to_cpu(d->hds[d->read_idx].w[3]) >> 31) & 1U : 0;
+		u32 dhead_own = (d->hds && d_read < d->count) ?
+			(le32_to_cpu(d->hds[d_read].w[3]) >> 31) & 1U : 0;
 		unsigned int d_own_count = 0;
 		u32 di;
 
@@ -404,17 +419,16 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 			"ready=%d chi_magic=0x%08x irqs=%u rx_mgmt=%u tx_mgmt=%u rx_data=%u tx_data=%u\n"
 			"bss_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u db=0x%x gh_off=0x%x\n"
 			"data_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u own_bm=%u qstop=%d done=%u\n",
-			priv->fw_ready, priv->chi_magic_seen, priv->irq_count,
+			READ_ONCE(priv->fw_ready), priv->chi_magic_seen, priv->irq_count,
 			priv->rx_mgmt_count, priv->tx_mgmt_count,
 			priv->rx_data_count, priv->tx_data_count,
-			gh, r->write_idx, r->read_idx,
+			gh, READ_ONCE(r->write_idx), r_read,
 			bitmap_weight(r->in_use, r->count), r->count, own,
 			r->doorbell_off, r->get_hds_off,
-			dgh, d->write_idx, d->read_idx,
+			dgh, READ_ONCE(d->write_idx), d_read,
 			bitmap_weight(d->in_use, d->count), d->count, dhead_own,
 			d_own_count,
-			(priv->primary_vif && priv->primary_vif->ndev) ?
-				netif_queue_stopped(priv->primary_vif->ndev) : -1,
+			(pvif && pvif->ndev) ? netif_queue_stopped(pvif->ndev) : -1,
 			priv->tx_done_count);
 	}
 }
@@ -427,7 +441,11 @@ static ssize_t test_ap_store(struct device *dev, struct device_attribute *attr,
 
 	if (kstrtoint(buf, 0, &mode))
 		mode = 0;
+	wiphy_lock(priv->wiphy);
+	mutex_lock(&priv->fw_boot_lock);
 	ret = wav500_start_test_ap(priv, mode);
+	mutex_unlock(&priv->fw_boot_lock);
+	wiphy_unlock(priv->wiphy);
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(test_ap);
@@ -585,10 +603,12 @@ static int wav500_cdev_set_cur_state(struct thermal_cooling_device *cdev,
 	if (offset == priv->tx_power_offset)
 		return 0;
 
-	if (priv->fw_ready && priv->radio_on)
+	if (READ_ONCE(priv->fw_ready) && READ_ONCE(priv->radio_on))
 		ret = wav500_umi_set_tx_power_offset(priv, offset);
-	if (!ret)
-		priv->tx_power_offset = offset;
+	if (!ret || ret == -ENODATA) {
+		WRITE_ONCE(priv->tx_power_offset, offset);
+		ret = 0;
+	}
 	return ret;
 }
 
@@ -731,7 +751,16 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	}
 
 	set_wiphy_dev(wiphy, &pdev->dev);
-	wav500_cfg_init_wiphy(priv);
+	ret = wav500_cfg_init_wiphy(priv);
+	if (ret) {
+		if (priv->irq_requested) {
+			devm_free_irq(&pdev->dev, priv->irq, priv);
+			priv->irq_requested = false;
+		}
+		pci_free_irq_vectors(pdev);
+		wiphy_free(wiphy);
+		return ret;
+	}
 
 	ret = wiphy_register(wiphy);
 	if (ret) {
@@ -828,8 +857,7 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	device_remove_file(&pdev->dev, &dev_attr_coc_enable);
 	device_remove_file(&pdev->dev, &dev_attr_test_ap);
 	device_remove_file(&pdev->dev, &dev_attr_fw_boot);
-	wav500_coc_stop(priv);
-	priv->radio_on = false;
+	WRITE_ONCE(priv->radio_on, false);
 	priv->dp_irq_enabled = false;
 	wav500_w32(priv, WAV500_IRQ_MASK, 0);
 	if (priv->irq_requested) {
@@ -839,7 +867,9 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	pci_free_irq_vectors(pdev);
 	WRITE_ONCE(priv->fw_ready, false);
 	wav500_put_cpus_to_reset(priv);
+	wav500_coc_stop(priv);
 	wav500_cfg_unregister_primary_vif(priv);
+	wiphy_unregister(priv->wiphy);
 	wav500_dma_cleanup_rings(priv);
 	if (priv->dp_rings_buf) {
 		dma_free_coherent(&pdev->dev, priv->dp_rings_len,
@@ -849,7 +879,6 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	if (priv->cal_buf)
 		dma_free_coherent(&pdev->dev, priv->cal_alloc_len,
 				  priv->cal_buf, priv->cal_dma);
-	wiphy_unregister(priv->wiphy);
 	wiphy_free(priv->wiphy);
 }
 

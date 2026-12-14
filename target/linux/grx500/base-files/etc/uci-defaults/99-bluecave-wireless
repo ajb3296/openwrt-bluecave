@@ -3,8 +3,13 @@
 # Default Wi-Fi setup for ASUS Blue Cave on first boot:
 #   - 2.4 GHz: SSID "OpenWrt_2.4G", channel auto, enabled
 #   - 5 GHz:   SSID "OpenWrt_5G",   channel auto, enabled
+# Only runs when /etc/config/wireless does not yet exist so config-preserving
+# sysupgrades never overwrite user Wi-Fi settings.
 
-[ -s /etc/config/wireless ] || /sbin/wifi config
+[ -s /etc/config/wireless ] && exit 0
+
+/sbin/wifi config
+[ -s /etc/config/wireless ] || exit 0
 
 for r in radio0 radio1; do
 	band="$(uci -q get wireless.$r.band)"

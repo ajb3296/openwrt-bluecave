@@ -1,8 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Re-apply cross-core RPS masks after OpenWrt's packet-steering.uc runs when
-# interfaces (especially phy*-ap* after ACS/DFS) are added or moved.
+# Apply cross-core RPS masks when interfaces (especially phy*-ap* after
+# ACS/DFS) are added or moved. packet_steering reloads are handled directly
+# via /usr/libexec/platform/packet-steering.sh.
 
 case "$ACTION" in
 add|move) ;;
@@ -20,16 +21,3 @@ for q in /sys/class/net/"$INTERFACE"/queues/rx-*; do
 	[ -e "$q/rps_cpus" ] || continue
 	echo "$mask" > "$q/rps_cpus" 2>/dev/null
 done
-
-# packet-steering.uc runs asynchronously on netifd Wi-Fi bring-up and can
-# overwrite eth0/phy*-ap* rps_cpus; re-sweep after it settles.
-case "$INTERFACE" in
-	phy*-ap*|cbm*|wan)
-		(
-			sleep 3
-			/etc/init.d/grx500-rps apply_now
-			sleep 5
-			/etc/init.d/grx500-rps apply_now
-		) >/dev/null 2>&1 &
-		;;
-esac

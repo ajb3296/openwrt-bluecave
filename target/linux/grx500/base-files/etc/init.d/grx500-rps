@@ -5,13 +5,13 @@
 # /etc/sysctl.d/99-grx500-rps.conf and the hotplug.d/net/99-grx500-rps hook.
 #
 # rps_default_mask only reaches RX queues created *after* the sysctl init
-# (START=11) runs.  eth0 (the datapath CPU conduit) and the DSA switch ports
-# are created by the kernel early in boot, sometimes before that sysctl has
-# been applied, and their net "add" uevents can be emitted before procd's
+# (START=11) runs.  cbm0/cbm1 (the datapath CPU conduits) and the DSA switch
+# ports are created by the kernel early in boot, sometimes before that sysctl
+# has been applied, and their net "add" uevents can be emitted before procd's
 # uevent handler is up, so those interfaces are missed by both the default
 # mask and the hotplug hook.  This script re-applies the mask after the
-# datapath driver has registered eth0, guaranteeing the WAN/lan datapath gets
-# RPS.  It runs last (START=99) and waits for the driver before the second
+# datapath driver has registered cbm0/cbm1, guaranteeing the WAN/LAN datapath
+# gets RPS.  It runs last (START=99) and waits for the driver before the second
 # pass so it never races driver probe.
 
 START=99
@@ -64,14 +64,14 @@ apply_now() {
 
 start() {
 	apply
-	# eth0 is registered by the datapath driver several seconds into boot,
-	# brought UP by netifd a little later, and its RX queue is (re)initialised
-	# when the datapath seeds its RX buffers -- which can happen after the
+	# cbm0/cbm1 are registered by the datapath driver into boot, brought UP by
+	# netifd a little later, and their RX queues are (re)initialised when
+	# the datapath seeds its RX buffers -- which can happen after the
 	# interface reports carrier.  An RX queue written before that final RX
 	# bring-up is reset, so wait for the datapath RX path to settle, then
-	# re-sweep so the WAN conduit keeps RPS.  Run the wait in the background:
-	# this script is START=99, and a link that never comes up must not stall
-	# the boot sequence for ~25s.
+	# re-sweep so the WAN/LAN conduits keep RPS.  Run the wait in the
+	# background: this script is START=99, and a link that never comes up
+	# must not stall the boot sequence for ~25s.
 	(
 		for i in 1 2 3 4 5 6 7 8 9 10; do
 			if [ "$(cat /sys/class/net/cbm1/carrier 2>/dev/null)" = 1 ] ||

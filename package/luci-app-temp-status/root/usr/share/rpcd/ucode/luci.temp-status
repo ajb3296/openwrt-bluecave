@@ -182,6 +182,10 @@ const methods = {
 			let tData    = {};
 			if(tpaths && length(tpaths) > 0) {
 				for(let i in tpaths) {
+					if(type(i) != 'string' ||
+					   !match(i, /^\/sys\/class\/(hwmon|thermal)\//) ||
+					   index(i, '..') >= 0)
+						continue;
 					let t    = readFile(i);
 					tData[i] = (t && int(t));
 				}

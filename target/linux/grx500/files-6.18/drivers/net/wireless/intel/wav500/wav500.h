@@ -100,7 +100,7 @@ struct wav500_chan_survey {
 struct wav500_sta_entry {
 	bool used;
 	bool authorized;
-	u8 mac[ETH_ALEN];
+	u8 mac[ETH_ALEN] __aligned(2);
 	u16 sid;
 	u8 vap_id;
 	s8 last_rssi;
@@ -131,8 +131,8 @@ struct wav500_mgmt_evt {
 	u16 fc;
 	u8 cat;		/* action category (0 when not an action frame) */
 	u8 act;		/* action code (ADDBA=0, DELBA=6) */
-	u8 da[ETH_ALEN];
-	u8 sa[ETH_ALEN];
+	u8 da[ETH_ALEN] __aligned(2);
+	u8 sa[ETH_ALEN] __aligned(2);
 	u8 vap;
 };
 
@@ -209,10 +209,11 @@ struct wav500_priv {
 		u8 bw;
 		u8 raw[20];
 	} tpc_entries[48];
-	u8 mac_addr[ETH_ALEN];
+	u8 mac_addr[ETH_ALEN] __aligned(2);
 	struct mutex fw_boot_lock;
 	bool fw_ready;
 	bool fw_booted_once;
+	bool test_ap_active;
 	int irq;
 	bool irq_requested;
 	bool pre_activated;

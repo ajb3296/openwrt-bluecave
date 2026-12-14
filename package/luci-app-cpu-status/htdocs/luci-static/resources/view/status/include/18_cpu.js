@@ -88,7 +88,7 @@ return baseclass.extend({
 			    loadIrq  = 0,
 			    loadSirq = 0,
 			    loadAvg  = 0;
-			if(this.lastStatArray !== null && this.lastStatArray.cpuNum == c.cpuNum) {
+			if(this.lastStatArray !== null && this.lastStatArray[i] && this.lastStatArray[i][0] === c[0]) {
 				let user = c[1] - this.lastStatArray[i][1],
 				    nice = c[2] - this.lastStatArray[i][2],
 				    sys  = c[3] - this.lastStatArray[i][3],
@@ -97,14 +97,16 @@ return baseclass.extend({
 				    irq  = c[6] - this.lastStatArray[i][6],
 				    sirq = c[7] - this.lastStatArray[i][7];
 				let sum  = user + nice + sys + idle + io + irq + sirq;
-				loadUser = Number((100 * user / sum).toFixed(1));
-				loadNice = Number((100 * nice / sum).toFixed(1));
-				loadSys  = Number((100 * sys / sum).toFixed(1));
-				loadIdle = Number((100 * idle / sum).toFixed(1));
-				loadIo   = Number((100 * io / sum).toFixed(1));
-				loadIrq  = Number((100 * irq / sum).toFixed(1));
-				loadSirq = Number((100 * sirq / sum).toFixed(1));
-				loadAvg  = Math.round(100 * (user + nice + sys + io + irq + sirq) / sum);
+				if (sum > 0) {
+					loadUser = Number((100 * user / sum).toFixed(1));
+					loadNice = Number((100 * nice / sum).toFixed(1));
+					loadSys  = Number((100 * sys / sum).toFixed(1));
+					loadIdle = Number((100 * idle / sum).toFixed(1));
+					loadIo   = Number((100 * io / sum).toFixed(1));
+					loadIrq  = Number((100 * irq / sum).toFixed(1));
+					loadSirq = Number((100 * sirq / sum).toFixed(1));
+					loadAvg  = Math.round(100 * (user + nice + sys + io + irq + sirq) / sum);
+				}
 			};
 			retArray.push(
 				{cpuNum: c[0], loadUser, loadNice, loadSys, loadIdle, loadIo, loadIrq, loadSirq, loadAvg});

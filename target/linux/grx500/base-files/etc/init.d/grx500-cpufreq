@@ -2,7 +2,7 @@
 # Tune ondemand CPUfreq governor on GRX350/GRX500:
 # - Idle stays at 150 MHz (1-2% load) to minimize fanless heat.
 # - Under RPS-balanced Wi-Fi/NAT transfers (65-85% per-VPE load), ramp to
-#   800 MHz promptly (up_threshold=60) and hold turbo across short inter-burst
+#   800 MHz promptly (up_threshold=50) and hold turbo across short inter-burst
 #   gaps (sampling_down_factor=4) instead of dropping to 600 MHz mid-transfer.
 
 START=10

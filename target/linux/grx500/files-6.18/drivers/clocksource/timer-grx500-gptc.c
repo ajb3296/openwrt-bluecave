@@ -20,6 +20,7 @@
 #include <linux/types.h>
 
 #define GPTC_CLC		0x00
+#define GPTC_CLC_DISS		BIT(1)
 #define GPTC_CLC_RMC		BIT(8)
 #define GPTC_CLC_SMC		BIT(16)
 #define GPTC_ID			0x08
@@ -42,18 +43,19 @@
 #define GPTC_RUN_RL		BIT(2)
 
 #define GPTC_TIMER3_A		4
+#define GPTC_TIMER3_B		5
 #define GPTC_DEFAULT_FREQ	200000000U
 
 static void __iomem *grx500_gptc_cnt_reg;
 
 static u64 notrace grx500_gptc_sched_read(void)
 {
-	return (u64)readl(grx500_gptc_cnt_reg);
+	return (u64)readl_relaxed(grx500_gptc_cnt_reg);
 }
 
 static u64 grx500_gptc_cs_read(struct clocksource *cs)
 {
-	return (u64)readl(grx500_gptc_cnt_reg);
+	return (u64)readl_relaxed(grx500_gptc_cnt_reg);
 }
 
 static struct clocksource grx500_gptc_cs = {
@@ -96,15 +98,26 @@ static int grx500_gptc_probe(struct platform_device *pdev)
 	if (!freq)
 		freq = GPTC_DEFAULT_FREQ;
 
+	writel(GPTC_CLC_SMC | GPTC_CLC_RMC, base + GPTC_CLC);
+	ret = readl_poll_timeout_atomic(base + GPTC_CLC, val,
+					!(val & GPTC_CLC_DISS), 1, 10000);
+	if (ret) {
+		dev_err(dev, "timed out enabling GPTC CLC (0x%08x)\n", val);
+		return ret;
+	}
+
 	writel(0, base + GPTC_IRNEN);
 	writel(0xff, base + GPTC_IRNCR);
-	writel(GPTC_CLC_SMC | GPTC_CLC_RMC, base + GPTC_CLC);
 
 	id = readl(base + GPTC_ID);
 	if (((id >> 8) & 0xff) != GPTC_ID_MAGIC) {
 		dev_err(dev, "unexpected GPTC ID 0x%08x\n", id);
 		return -ENODEV;
 	}
+
+	writel(GPTC_RUN_STOP, base + GPTC_RUN(GPTC_TIMER3_B));
+	writel(0, base + GPTC_CON(GPTC_TIMER3_B));
+	writel(0, base + GPTC_RLD(GPTC_TIMER3_B));
 
 	writel(GPTC_RUN_STOP, base + GPTC_RUN(GPTC_TIMER3_A));
 	writel(GPTC_CON_DIR | GPTC_CON_EXT, base + GPTC_CON(GPTC_TIMER3_A));
@@ -122,6 +135,7 @@ static int grx500_gptc_probe(struct platform_device *pdev)
 
 	ret = clocksource_register_hz(&grx500_gptc_cs, freq);
 	if (ret) {
+		writel(GPTC_RUN_STOP, base + GPTC_RUN(GPTC_TIMER3_A));
 		grx500_gptc_cnt_reg = NULL;
 		return ret;
 	}

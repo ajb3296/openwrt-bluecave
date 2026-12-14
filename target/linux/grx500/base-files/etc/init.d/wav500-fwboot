@@ -14,6 +14,7 @@ start() {
 	# non-functional. See docs/roadmap.md.
 	for dev in /sys/bus/pci/drivers/wav500/*; do
 		[ -w "$dev/fw_boot" ] || continue
+		grep -q "ready=1" "$dev/fw_boot" 2>/dev/null && continue
 		case "$(basename "$dev")" in
 		0000:*)
 			[ -f /lib/firmware/wav500/ap_upper_gen5b_wrx_514.bin ] || continue

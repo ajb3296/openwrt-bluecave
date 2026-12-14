@@ -11,7 +11,6 @@ CPU_TYPE:=24kc
 KERNEL_PATCHVER:=6.18
 
 DEFAULT_PACKAGES += \
-	apk-mbedtls \
 	block-mount \
 	iw \
 	kmod-button-hotplug \

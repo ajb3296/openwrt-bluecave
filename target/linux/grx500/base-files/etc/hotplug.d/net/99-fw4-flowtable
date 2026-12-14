@@ -3,8 +3,8 @@
 #
 # Wi-Fi AP interfaces (especially 5 GHz after ACS or 60s DFS CAC) can join
 # br-lan after fw4 has already built its nft flowtable, leaving them out of
-# software flow offloading. Reload fw4 once when a phy*-ap* interface comes
-# up if flow_offloading is enabled and the interface is missing from ft.
+# software flow offloading. Wait until the interface is enslaved to its bridge
+# (covering 60s DFS CAC + ACS) and reload fw4 if missing from nft flowtables.
 
 case "$ACTION" in
 add|move) ;;
@@ -19,4 +19,30 @@ esac
 command -v nft >/dev/null 2>&1 || exit 0
 nft list flowtables 2>/dev/null | grep -q "\"$INTERFACE\"" && exit 0
 
-( sleep 2; /etc/init.d/firewall reload ) >/dev/null 2>&1 &
+(
+	if_lock="/var/run/fw4-flowtable-${INTERFACE}.lock"
+	rl_lock="/var/run/fw4-flowtable-reload.lock"
+
+	mkdir "$if_lock" 2>/dev/null || exit 0
+	trap 'rmdir "$if_lock" 2>/dev/null' EXIT
+
+	i=0
+	while [ "$i" -lt 15 ]; do
+		[ -e "/sys/class/net/$INTERFACE/master" ] && break
+		[ -d "/sys/class/net/$INTERFACE" ] || exit 0
+		sleep 5
+		i=$((i + 1))
+	done
+	[ -e "/sys/class/net/$INTERFACE/master" ] || exit 0
+
+	j=0
+	while ! mkdir "$rl_lock" 2>/dev/null; do
+		[ "$j" -ge 30 ] && exit 0
+		sleep 1
+		j=$((j + 1))
+	done
+	if ! nft list flowtables 2>/dev/null | grep -q "\"$INTERFACE\""; then
+		/etc/init.d/firewall reload
+	fi
+	rmdir "$rl_lock" 2>/dev/null
+) >/dev/null 2>&1 &

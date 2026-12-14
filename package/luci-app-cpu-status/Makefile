@@ -10,10 +10,12 @@ PKG_NAME:=luci-app-cpu-status
 PKG_VERSION:=0.6.3
 PKG_RELEASE:=1
 LUCI_TITLE:=CPU utilization info for the LuCI status page
+LUCI_DEPENDS:=+luci-base +rpcd-mod-file
 LUCI_PKGARCH:=all
 PKG_LICENSE:=MIT
 
-#include ../../luci.mk
+ifneq ($(wildcard $(TOPDIR)/feeds/luci/luci.mk),)
 include $(TOPDIR)/feeds/luci/luci.mk
+endif
 
 # call BuildPackage - OpenWrt buildroot signature

@@ -1,0 +1,109 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] watchdog: intel_grx500: bound max_hw_heartbeat_ms to worst-case CPU rate
+
+At 150 MHz ondemand idle, grx500_wdt_apply_rate() previously set
+max_hw_heartbeat_ms=25769 ms, arming watchdog_dev's keepalive hrtimer
+for ~12.9 s. When ondemand jumps 150 -> 800 MHz, the hardware pretimeout
+drops to 5.37 s (reset at 10.74 s) while the kernel keepalive hrtimer
+remained scheduled up to 12.9 s out, and wdd->max_hw_heartbeat_ms /
+wdd->pretimeout were mutated without wd_data->lock.
+
+Compute max_hw_heartbeat_ms and pretimeout once at probe time against
+the worst-case (highest) CPU clock rate returned by clk_round_rate(),
+and in the clk notifier only update internal rate/window tracking and
+re-arm the hardware counter.
+
+--- a/drivers/watchdog/intel_grx500_wdt.c
++++ b/drivers/watchdog/intel_grx500_wdt.c
+@@ -500,32 +500,12 @@
+  */
+ static void grx500_wdt_apply_rate(struct grx500_wdt *wdt, unsigned long rate)
+ {
+-	struct watchdog_device *wdd = &wdt->wdd;
+ 	unsigned int window_ms;
+ 
+ 	window_ms = div_u64((u64)GRX500_WDT_COUNT_MAX * 1000, rate);
+ 
+ 	WRITE_ONCE(wdt->rate, rate);
+ 	WRITE_ONCE(wdt->window_ms, window_ms);
+-	wdd->max_hw_heartbeat_ms = window_ms * GRX500_WDT_WINDOW_MARGIN_PCT / 100;
+-}
+-
+-/*
+- * Reported, not settable. The core's nominal meaning for this field is
+- * "seconds before the timeout"; here it is the gap the hardware puts
+- * between the warning and the reset, because both countdowns are the same
+- * fixed length. It has to stay below wdd->timeout, both to satisfy
+- * watchdog_pretimeout_invalid() and because watchdog_set_timeout() zeroes
+- * it otherwise.
+- *
+- * So the two halves cannot be merged in either order.
+- */
+-static void grx500_wdt_apply_pretimeout(struct grx500_wdt *wdt)
+-{
+-	struct watchdog_device *wdd = &wdt->wdd;
+-
+-	wdd->pretimeout = min(READ_ONCE(wdt->window_ms) / 1000,
+-			      wdd->timeout - 1);
+ }
+ 
+ /*
+@@ -546,14 +526,13 @@
+ 		return NOTIFY_OK;
+ 
+ 	grx500_wdt_apply_rate(wdt, cnd->new_rate);
+-	grx500_wdt_apply_pretimeout(wdt);
+ 
+ 	dev_dbg(wdd->parent,
+ 		"counter clock %lu -> %lu Hz, window %u ms, max_hw_heartbeat_ms=%u\n",
+ 		cnd->old_rate, cnd->new_rate, wdt->window_ms,
+ 		wdd->max_hw_heartbeat_ms);
+ 
+-	if (wdd->max_hw_heartbeat_ms < GRX500_WDT_MIN_WINDOW_MS)
++	if (READ_ONCE(wdt->window_ms) * GRX500_WDT_WINDOW_MARGIN_PCT / 100 < GRX500_WDT_MIN_WINDOW_MS)
+ 		dev_warn(wdd->parent,
+ 			 "counter rate %lu Hz leaves a %u ms window\n",
+ 			 cnd->new_rate, wdd->max_hw_heartbeat_ms);
+@@ -604,8 +583,10 @@
+ 	struct device *dev = &pdev->dev;
+ 	struct watchdog_device *wdd;
+ 	struct grx500_wdt *wdt;
+-	unsigned long clk_rate, rate;
++	unsigned long clk_rate, rate, max_rate;
++	long rounded;
+ 	u32 config0, rst_en, stat;
++	unsigned int max_window_ms;
+ 	s64 delta_ppm;
+ 	int cpu, ret;
+ 
+@@ -678,20 +659,26 @@
+ 	 * the counter runs.
+ 	 */
+ 	grx500_wdt_apply_rate(wdt, rate);
++	rounded = clk_round_rate(wdt->clk, ULONG_MAX);
++	max_rate = (rounded > 0 && (unsigned long)rounded > rate) ?
++		   (unsigned long)rounded : rate;
++	max_window_ms = div_u64((u64)GRX500_WDT_COUNT_MAX * 1000, max_rate);
++	wdd->max_hw_heartbeat_ms =
++		max_window_ms * GRX500_WDT_WINDOW_MARGIN_PCT / 100;
+ 	if (wdd->max_hw_heartbeat_ms < GRX500_WDT_MIN_WINDOW_MS)
+ 		return dev_err_probe(dev, -ERANGE,
+ 				     "counter rate %lu Hz leaves a %u ms window\n",
+-				     rate, wdd->max_hw_heartbeat_ms);
++				     max_rate, wdd->max_hw_heartbeat_ms);
+ 
+ 	wdd->timeout = GRX500_WDT_DEFAULT_TIMEOUT;
+ 	ret = watchdog_init_timeout(wdd, timeout, dev);
+ 	if (ret)
+ 		dev_warn(dev, "using the default %u s timeout\n", wdd->timeout);
+ 
+-	grx500_wdt_apply_pretimeout(wdt);
++	wdd->pretimeout = min(max_window_ms / 1000, wdd->timeout - 1);
+ 
+-	pr_info("max_hw_heartbeat_ms=%u pretimeout=%u initial0=0x%08x\n",
+-		wdd->max_hw_heartbeat_ms, wdd->pretimeout,
++	pr_info("max_hw_heartbeat_ms=%u (max_rate=%lu Hz) pretimeout=%u initial0=0x%08x\n",
++		wdd->max_hw_heartbeat_ms, max_rate, wdd->pretimeout,
+ 		GRX500_WDT_COUNT_MAX);
+ 
+ 	watchdog_set_nowayout(wdd, nowayout);

@@ -10,11 +10,12 @@ PKG_NAME:=luci-app-temp-status
 PKG_VERSION:=0.8.1
 PKG_RELEASE:=1
 LUCI_TITLE:=Temperature sensors data for the LuCI status page
-LUCI_DEPENDS:=+ucode +ucode-mod-fs
+LUCI_DEPENDS:=+luci-base +rpcd-mod-ucode +ucode +ucode-mod-fs
 LUCI_PKGARCH:=all
 PKG_LICENSE:=MIT
 
-#include ../../luci.mk
+ifneq ($(wildcard $(TOPDIR)/feeds/luci/luci.mk),)
 include $(TOPDIR)/feeds/luci/luci.mk
+endif
 
 # call BuildPackage - OpenWrt buildroot signature

@@ -33,6 +33,9 @@
 
 #define GRX500_TS_DATA_VALID		BIT(31)
 #define GRX500_TS_CODE_MASK		GENMASK(11, 0)
+/* Valid ADC codes (~ -86 C to +180 C); rejects 0/4095 and glitch spikes */
+#define GRX500_TS_CODE_MIN		3100
+#define GRX500_TS_CODE_MAX		3950
 
 struct grx500_thermal {
 	struct device *dev;
@@ -42,22 +45,26 @@ struct grx500_thermal {
 	struct mutex lock;
 };
 
-static int grx500_thermal_read_mc(struct grx500_thermal *priv, int *temp_mc)
+static int grx500_thermal_sample_once(struct grx500_thermal *priv, u32 *code_out)
 {
 	u32 val = 0;
 	int ret;
-	s64 v, dv1, dv2, micro_c;
 
 	mutex_lock(&priv->lock);
 
-	/* Select channel 1, power up sensor (clear SHUNT) with SOC_START=0
-	 * first so there is always a clean 0->1 conversion start edge even
-	 * if the bootloader left SOC_START=1 and DATA_VALID=1.
+	/* Ensure EN_SHUNT=1, SOC_START=0 first so any latched DATA_VALID=1
+	 * from the bootloader is cleared before powering up channel 1.
 	 */
 	ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
 				 GRX500_TS_CH_SEL_MASK | GRX500_TS_EN_SHUNT |
 				 GRX500_TS_SOC_START,
-				 GRX500_TS_CH_SEL_1);
+				 GRX500_TS_CH_SEL_1 | GRX500_TS_EN_SHUNT);
+	if (!ret) {
+		udelay(10);
+		ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
+					 GRX500_TS_EN_SHUNT | GRX500_TS_SOC_START,
+					 0);
+	}
 	if (!ret) {
 		udelay(50);
 		ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
@@ -80,7 +87,32 @@ static int grx500_thermal_read_mc(struct grx500_thermal *priv, int *temp_mc)
 	if (ret)
 		return ret;
 
-	v = (s64)(val & GRX500_TS_CODE_MASK);
+	*code_out = val & GRX500_TS_CODE_MASK;
+	return 0;
+}
+
+static int grx500_thermal_read_mc(struct grx500_thermal *priv, int *temp_mc)
+{
+	u32 code = 0;
+	int attempt, ret;
+	s64 v, dv1, dv2, micro_c;
+
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = grx500_thermal_sample_once(priv, &code);
+		if (ret)
+			return ret;
+		if (code >= GRX500_TS_CODE_MIN && code <= GRX500_TS_CODE_MAX)
+			break;
+	}
+
+	if (code < GRX500_TS_CODE_MIN || code > GRX500_TS_CODE_MAX) {
+		dev_warn_ratelimited(priv->dev,
+				     "ignoring out-of-range thermal ADC code %u\n",
+				     code);
+		return -EIO;
+	}
+
+	v = (s64)code;
 	dv1 = v - 3800;
 	dv2 = v - 3421;
 	micro_c = (-40LL * 1000000LL) - (435356LL * dv1) - (360LL * dv1 * dv2) + 1LL;
