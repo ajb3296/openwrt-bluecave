@@ -1,5 +1,5 @@
 From: Blue Cave OpenWrt Bringup
-Subject: [PATCH] wireless: intel: wire clean-room wav500 driver
+Subject: [PATCH] wireless: intel: wire wav500 driver
 
 --- a/drivers/net/wireless/intel/Kconfig
 +++ b/drivers/net/wireless/intel/Kconfig

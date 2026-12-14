@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Intel / Lantiq WAV500 (WAV514/WAV524, gen5b) clean-room DMA data-path layer.
+ * Copyright (C) 2026 Blue Cave OpenWrt Bringup Contributors
+ *
+ * Intel / Lantiq WAV500 (WAV514/WAV524, gen5b) DMA data-path layer.
+ * Hardware register, CHI, and UMI protocol details derived from
+ * Intel/Lantiq/ASUS GPL-2.0 vendor sources.
  *
  * Implements SW internal rings (mode 0) for TX data, RX data, BSS/Mgmt TX,
- * and BSS/Mgmt RX, plus station SID lookup and tasklet-based completion/RX.
+ * and BSS/Mgmt RX, plus station SID lookup and NAPI completion/RX.
  */
 
 #include <linux/bitops.h>
@@ -426,27 +430,31 @@ static void wav500_sta_touch_tx(struct wav500_priv *priv, u16 sid, u32 len)
 	}
 }
 
-static int wav500_sta_touch_rx(struct wav500_priv *priv, const u8 *mac, u32 len,
-			       __be16 proto, bool *auth_out)
+static int wav500_sta_touch_rx(struct wav500_priv *priv,
+			       u8 hw_vap_id, u8 hw_sid,
+			       u32 len, __be16 proto, bool *auth_out)
 {
-	int i;
+	int idx = (hw_sid < WAV500_MAX_SID) ?
+		  READ_ONCE(priv->sta_by_sid[hw_sid]) : -1;
 
-	for (i = 0; i < WAV500_MAX_STAS; i++) {
-		if (smp_load_acquire(&priv->stas[i].used) &&
-		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
-			struct wav500_sta_entry *s = &priv->stas[i];
+	if (idx >= 0 && idx < WAV500_MAX_STAS) {
+		struct wav500_sta_entry *s = &priv->stas[idx];
+
+		if (smp_load_acquire(&s->used) &&
+		    READ_ONCE(s->sid) == hw_sid &&
+		    READ_ONCE(s->vap_id) == hw_vap_id) {
 			bool auth = READ_ONCE(s->authorized);
 
 			if (auth_out)
 				*auth_out = auth;
 			if (!auth && proto != htons(ETH_P_PAE))
-				return s->vap_id;
+				return hw_vap_id;
 			WRITE_ONCE(s->last_rx, jiffies);
 			u64_stats_update_begin(&s->rx_syncp);
 			s->rx_packets++;
 			u64_stats_add(&s->rx_bytes, len);
 			u64_stats_update_end(&s->rx_syncp);
-			return s->vap_id;
+			return hw_vap_id;
 		}
 	}
 	if (auth_out)
@@ -468,8 +476,8 @@ static void wav500_sta_touch_rssi(struct wav500_priv *priv, const u8 *mac,
 	}
 }
 
-/* Resolve the vif/netdev for a vap_id; fall back to the primary vif. */
-static struct wav500_vif *wav500_vif_by_vap(struct wav500_priv *priv, u8 vap_id)
+static struct wav500_vif *wav500_vif_by_vap_strict(struct wav500_priv *priv,
+						 u8 vap_id)
 {
 	struct wav500_vif *vif;
 
@@ -478,7 +486,15 @@ static struct wav500_vif *wav500_vif_by_vap(struct wav500_priv *priv, u8 vap_id)
 		if (vif && vif->ndev)
 			return vif;
 	}
-	return READ_ONCE(priv->primary_vif);
+	return NULL;
+}
+
+/* Resolve the vif/netdev for a vap_id; fall back to the primary vif. */
+static struct wav500_vif *wav500_vif_by_vap(struct wav500_priv *priv, u8 vap_id)
+{
+	struct wav500_vif *vif = wav500_vif_by_vap_strict(priv, vap_id);
+
+	return vif ?: READ_ONCE(priv->primary_vif);
 }
 
 static struct net_device *wav500_vif_ndev_by_vap(struct wav500_priv *priv,
@@ -781,6 +797,11 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
 		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
+			u16 old_sid = priv->stas[i].sid;
+
+			if (old_sid < WAV500_MAX_SID &&
+			    priv->sta_by_sid[old_sid] == i)
+				WRITE_ONCE(priv->sta_by_sid[old_sid], -1);
 			priv->stas[i].sid = sid;
 			WRITE_ONCE(priv->stas[i].authorized, authorized);
 			priv->stas[i].connected_jiffies = jiffies;
@@ -788,6 +809,8 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			WRITE_ONCE(priv->stas[i].last_tx, jiffies);
 			priv->stas[i].last_notify = 0;
 			WRITE_ONCE(priv->stas[i].last_rssi, 0);
+			if (sid < WAV500_MAX_SID)
+				WRITE_ONCE(priv->sta_by_sid[sid], i);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
 			return 0;
 		}
@@ -816,6 +839,8 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	u64_stats_update_end(&priv->stas[free_idx].tx_syncp);
 	WRITE_ONCE(priv->stas[free_idx].last_rssi, 0);
 	smp_store_release(&priv->stas[free_idx].used, true);
+	if (sid < WAV500_MAX_SID)
+		WRITE_ONCE(priv->sta_by_sid[sid], free_idx);
 	spin_unlock_irqrestore(&priv->sta_lock, flags);
 	return 0;
 }
@@ -849,6 +874,11 @@ void wav500_sta_unregister(struct wav500_priv *priv, u8 vap_id, const u8 *mac)
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
 		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
+			u16 old_sid = priv->stas[i].sid;
+
+			if (old_sid < WAV500_MAX_SID &&
+			    priv->sta_by_sid[old_sid] == i)
+				WRITE_ONCE(priv->sta_by_sid[old_sid], -1);
 			WRITE_ONCE(priv->stas[i].authorized, false);
 			WRITE_ONCE(priv->stas[i].used, false);
 			removed = true;
@@ -959,6 +989,7 @@ int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
  * or negative errno if the frame was already accounted/dropped.
  */
 static int wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
+				     u8 hw_vap_id, u8 hw_sid,
 				     void *seg_va, u32 seg_pa, u16 seg_gen,
 				     u32 off, size_t len)
 {
@@ -976,10 +1007,11 @@ static int wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 		return 0;
 
 	proto = get_unaligned((const __be16 *)(data + 2 * ETH_ALEN));
-	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len, proto,
+	vap_id = wav500_sta_touch_rx(priv, hw_vap_id, hw_sid, (u32)len, proto,
 				     &authorized);
-	vif = (vap_id >= 0) ? wav500_vif_by_vap(priv, (u8)vap_id) :
-			      READ_ONCE(priv->primary_vif);
+	vif = wav500_vif_by_vap_strict(priv, hw_vap_id);
+	if (!vif && READ_ONCE(priv->test_ap_active))
+		vif = READ_ONCE(priv->primary_vif);
 	if (!vif || !vif->ndev)
 		return -ENOENT;
 	ndev = vif->ndev;
@@ -1010,8 +1042,9 @@ static int wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 	return 1;
 }
 
-static bool wav500_deliver_eth_zc(struct wav500_priv *priv,
-				  struct page *page, u32 off, size_t len)
+static int wav500_deliver_eth_zc(struct wav500_priv *priv,
+				 u8 hw_vap_id, u8 hw_sid,
+				 struct page *page, u32 off, size_t len)
 {
 	const u8 *data = (const u8 *)page_address(page) + off;
 	struct wav500_vif *vif;
@@ -1022,27 +1055,28 @@ static bool wav500_deliver_eth_zc(struct wav500_priv *priv,
 	int vap_id;
 
 	if (len <= WAV500_RX_HDR_COPY || len > WAV500_RX_BUF_SIZE)
-		return false;
+		return 0;
 
 	proto = get_unaligned((const __be16 *)(data + 2 * ETH_ALEN));
-	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len, proto,
+	vap_id = wav500_sta_touch_rx(priv, hw_vap_id, hw_sid, (u32)len, proto,
 				     &authorized);
-	vif = (vap_id >= 0) ? wav500_vif_by_vap(priv, (u8)vap_id) :
-			      READ_ONCE(priv->primary_vif);
+	vif = wav500_vif_by_vap_strict(priv, hw_vap_id);
+	if (!vif && READ_ONCE(priv->test_ap_active))
+		vif = READ_ONCE(priv->primary_vif);
 	if (!vif || !vif->ndev)
-		return false;
+		return -ENOENT;
 	ndev = vif->ndev;
 
 	if ((vap_id < 0 && !READ_ONCE(priv->test_ap_active)) ||
 	    (vap_id >= 0 && !authorized && proto != htons(ETH_P_PAE))) {
 		ndev->stats.rx_dropped++;
-		return false;
+		return -EACCES;
 	}
 
 	skb = napi_alloc_skb(&priv->napi, WAV500_RX_HDR_COPY);
 	if (unlikely(!skb)) {
 		ndev->stats.rx_dropped++;
-		return false;
+		return -ENOMEM;
 	}
 	skb_put_data(skb, data, WAV500_RX_HDR_COPY);
 	get_page(page);
@@ -1053,7 +1087,7 @@ static bool wav500_deliver_eth_zc(struct wav500_priv *priv,
 	ndev->stats.rx_bytes += len;
 	priv->rx_data_count++;
 	napi_gro_receive(&priv->napi, skb);
-	return true;
+	return 1;
 }
 
 static u32 wav500_reclaim_deferred_rx(struct wav500_priv *priv)
@@ -1084,6 +1118,7 @@ static u32 wav500_reclaim_deferred_rx(struct wav500_priv *priv)
 }
 
 static void wav500_deliver_eth_frame(struct wav500_priv *priv,
+				     u8 hw_vap_id, u8 hw_sid,
 				     const u8 *data, size_t len,
 				     bool use_gro)
 {
@@ -1098,10 +1133,11 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 		return;
 
 	proto = get_unaligned((const __be16 *)(data + 2 * ETH_ALEN));
-	vap_id = wav500_sta_touch_rx(priv, data + ETH_ALEN, (u32)len, proto,
+	vap_id = wav500_sta_touch_rx(priv, hw_vap_id, hw_sid, (u32)len, proto,
 				     &authorized);
-	vif = (vap_id >= 0) ? wav500_vif_by_vap(priv, (u8)vap_id) :
-			      READ_ONCE(priv->primary_vif);
+	vif = wav500_vif_by_vap_strict(priv, hw_vap_id);
+	if (!vif && READ_ONCE(priv->test_ap_active))
+		vif = READ_ONCE(priv->primary_vif);
 	if (!vif || !vif->ndev)
 		return;
 	if ((vap_id < 0 && !READ_ONCE(priv->test_ap_active)) ||
@@ -1173,7 +1209,10 @@ static void wav500_drain_bss_rx(struct wav500_priv *priv)
 
 			if (((w0 >> 15) & 3) == 3 && ((w0 >> 24) & 3) == 2) {
 				/* EAPOL 802.3 frame */
-				wav500_deliver_eth_frame(priv, buf, len, false);
+				wav500_deliver_eth_frame(priv,
+							 (u8)((w0 >> 8) & 0xf),
+							 (u8)(w0 & 0xff),
+							 buf, len, false);
 			} else if (len > WAV500_BSS_RX_HDR_LEN && vif) {
 				size_t flen = len - WAV500_BSS_RX_HDR_LEN;
 				s8 rssi = (s8)buf[0x50];
@@ -1381,7 +1420,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 		struct wav500_hd *hd = &ring->hds[ring->read_idx];
 		struct wav500_hd rhd;
 		u32 w0, w3, idx, off, len;
-		u8 pkt_type;
+		u8 hw_sid, hw_vap_id;
 		bool deferred = false;
 
 		w3 = le32_to_cpu(READ_ONCE(hd->w[3]));
@@ -1399,9 +1438,10 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 		idx = le32_to_cpu(rhd.w[4]);
 		off = (w3 >> 23) & 0x7;
 		len = w3 & 0xffff;
-		pkt_type = w0 & 0xff;
+		hw_sid = w0 & 0xff;
+		hw_vap_id = (w0 >> 8) & 0xf;
 
-		if (ring->rx_cbm && idx < ring->buf_count && pkt_type != 0x80 &&
+		if (ring->rx_cbm && idx < ring->buf_count && hw_sid != 0x80 &&
 		    len >= ETH_HLEN && off + len <= ring->buf_stride &&
 		    ring->rx_cbm_va[idx]) {
 			void *old_va = ring->rx_cbm_va[idx];
@@ -1420,7 +1460,8 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 						      XRX500_CBM_ZC_RX_OFFSET),
 						      XRX500_CBM_ZC_RX_MAX_LEN);
 					int zc_ret = wav500_deliver_eth_cbm_zc(
-						priv, old_va, old_pa, old_gen,
+						priv, hw_vap_id, hw_sid,
+						old_va, old_pa, old_gen,
 						off, len);
 
 					if (zc_ret > 0) {
@@ -1434,18 +1475,21 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 					} else {
 						xrx500_cbm_zc_seg_free(new_pa, new_gen);
 						if (zc_ret == 0)
-							wav500_deliver_eth_frame(priv, frame, len, true);
+							wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
+										 frame, len, true);
 						dma_cache_inv((unsigned long)buf_base, off + len);
 					}
 				} else {
-					wav500_deliver_eth_frame(priv, frame, len, true);
+					wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
+								 frame, len, true);
 					dma_cache_inv((unsigned long)buf_base, off + len);
 				}
 			} else {
-				wav500_deliver_eth_frame(priv, frame, len, true);
+				wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
+							 frame, len, true);
 				dma_cache_inv((unsigned long)buf_base, off + len);
 			}
-		} else if (!ring->rx_cbm && idx < ring->buf_count && pkt_type != 0x80 &&
+		} else if (!ring->rx_cbm && idx < ring->buf_count && hw_sid != 0x80 &&
 		    len >= ETH_HLEN && off + len <= ring->buf_stride &&
 		    ring->rx_pages[idx]) {
 			struct page *page = ring->rx_pages[idx];
@@ -1455,13 +1499,20 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			if (len > WAV500_RX_COPYBREAK &&
 			    ring->rx_def_cnt < def_cap &&
 			    page_ref_count(page) == 1) {
-				if (wav500_deliver_eth_zc(priv, page, off, len)) {
+				int zc_ret = wav500_deliver_eth_zc(priv, hw_vap_id, hw_sid,
+								   page, off, len);
+
+				if (zc_ret > 0) {
 					ring->rx_def_hd[idx] = rhd;
 					ring->rx_def_off[idx] = (u8)off;
 					ring->rx_def_len[idx] = (u16)len;
 					ring->rx_def_list[ring->rx_def_cnt++] = (u16)idx;
 					deferred = true;
 				} else {
+					if (zc_ret == 0)
+						wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
+									 (const u8 *)page_address(page) + off,
+									 len, true);
 					dma_sync_single_for_device(dev,
 						ring->rx_dmas[idx] + off, len,
 						DMA_FROM_DEVICE);
@@ -1469,7 +1520,8 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			} else {
 				const u8 *buf = (const u8 *)page_address(page) + off;
 
-				wav500_deliver_eth_frame(priv, buf, len, true);
+				wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
+							 buf, len, true);
 				dma_sync_single_for_device(dev,
 					ring->rx_dmas[idx] + off, len,
 					DMA_FROM_DEVICE);

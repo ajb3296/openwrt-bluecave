@@ -3,7 +3,42 @@
 
 START=19
 
+extract_caldata() {
+	local mtd tmp f
+
+	[ -s /lib/firmware/wav500/cal_wlan0.bin ] && \
+	[ -s /lib/firmware/wav500/cal_wlan1.bin ] && return 0
+
+	mtd="$(awk -F: '/"calibration"/{print $1; exit}' /proc/mtd 2>/dev/null)"
+	if [ -z "$mtd" ] || [ ! -r "/dev/${mtd}ro" ]; then
+		logger -t wav500-fwboot "calibration MTD partition not found"
+		return 0
+	fi
+
+	tmp="/tmp/wav500-cal.$$"
+	mkdir -p "$tmp" /lib/firmware/wav500
+
+	dd if="/dev/${mtd}ro" bs=65536 count=4 2>/dev/null | \
+		tar -xzf - -C "$tmp" 2>/dev/null || true
+	if [ -s "$tmp/wlanconfig.gz" ]; then
+		zcat "$tmp/wlanconfig.gz" 2>/dev/null | \
+			tar -xf - -C "$tmp" cal_wlan0.bin cal_wlan1.bin 2>/dev/null || true
+	fi
+
+	for f in cal_wlan0.bin cal_wlan1.bin; do
+		if [ ! -s "/lib/firmware/wav500/$f" ] && [ -s "$tmp/$f" ]; then
+			cp "$tmp/$f" "/lib/firmware/wav500/${f}.tmp" && \
+			chmod 0644 "/lib/firmware/wav500/${f}.tmp" && \
+			mv "/lib/firmware/wav500/${f}.tmp" "/lib/firmware/wav500/$f"
+		fi
+	done
+
+	rm -rf "$tmp"
+}
+
 start() {
+	extract_caldata
+
 	# Load regulatory.db now that rootfs is mounted (cfg80211 is built-in)
 	[ -f /lib/firmware/regulatory.db ] && iw reg reload 2>/dev/null || true
 

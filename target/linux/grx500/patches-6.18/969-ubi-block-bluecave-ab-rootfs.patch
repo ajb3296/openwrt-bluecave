@@ -1,0 +1,84 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] ubi: block: select bank-matched rootfsA/rootfsB on active_bank=A/B
+
+Stock ASUS Blue Cave U-Boot maintains dual A/B firmware banks and passes
+active_bank=A or active_bank=B on the kernel command line alongside UBI
+volume pairs kernelA/rootfsA and kernelB/rootfsB.
+
+Prefer the active bank's squashfs volume (rootfsA or rootfsB) when
+auto-creating ubiblock root devices and assigning ROOT_DEV, while
+falling back to a legacy shared "rootfs" volume when the per-bank
+volume is absent.
+
+--- a/drivers/mtd/ubi/block.c
++++ b/drivers/mtd/ubi/block.c
+@@ -52,6 +52,28 @@
+ /* Maximum length of the 'block=' parameter */
+ #define UBIBLOCK_PARAM_LEN 63
+ 
++static bool ubiblock_root_from_fallback;
++
++static const char *ubiblock_active_bank_rootfs(void)
++{
++	const char *p = saved_command_line;
++
++	while (p && *p) {
++		if ((p == saved_command_line || p[-1] == ' ') &&
++		    !strncmp(p, "active_bank=", 12)) {
++			p += 12;
++			if (p[0] == 'A' && (p[1] == '\0' || p[1] == ' '))
++				return "rootfsA";
++			if (p[0] == 'B' && (p[1] == '\0' || p[1] == ' '))
++				return "rootfsB";
++		}
++		p = strchr(p, ' ');
++		if (p)
++			p++;
++	}
++	return NULL;
++}
++
+ /* Maximum number of comma-separated items in the 'block=' parameter */
+ #define UBIBLOCK_PARAM_COUNT 2
+ 
+@@ -433,12 +455,21 @@
+ 		 dev->ubi_num, dev->vol_id, vi->name);
+ 	mutex_unlock(&devices_mutex);
+ 
+-	if (!strcmp(vi->name, "rootfs") &&
+-	    IS_ENABLED(CONFIG_MTD_ROOTFS_ROOT_DEV) &&
+-	    ROOT_DEV == 0) {
+-		pr_notice("ubiblock: device ubiblock%d_%d (%s) set to be root filesystem\n",
+-			  dev->ubi_num, dev->vol_id, vi->name);
+-		ROOT_DEV = MKDEV(gd->major, gd->first_minor);
++	if (IS_ENABLED(CONFIG_MTD_ROOTFS_ROOT_DEV)) {
++		const char *bank_root = ubiblock_active_bank_rootfs();
++
++		if (bank_root && !strcmp(vi->name, bank_root) &&
++		    (ROOT_DEV == 0 || ubiblock_root_from_fallback)) {
++			pr_notice("ubiblock: device ubiblock%d_%d (%s) set to be root filesystem\n",
++				  dev->ubi_num, dev->vol_id, vi->name);
++			ROOT_DEV = MKDEV(gd->major, gd->first_minor);
++			ubiblock_root_from_fallback = false;
++		} else if (!strcmp(vi->name, "rootfs") && ROOT_DEV == 0) {
++			pr_notice("ubiblock: device ubiblock%d_%d (%s) set to be root filesystem\n",
++				  dev->ubi_num, dev->vol_id, vi->name);
++			ROOT_DEV = MKDEV(gd->major, gd->first_minor);
++			ubiblock_root_from_fallback = true;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -601,9 +632,11 @@
+ {
+ 	int ret, is_ubifs;
+ 	struct ubi_volume_desc *desc;
++	const char *bank_root = ubiblock_active_bank_rootfs();
+ 
+ 	if (strcmp(vi->name, "rootfs") &&
+-	    strcmp(vi->name, "fit"))
++	    strcmp(vi->name, "fit") &&
++	    !(bank_root && !strcmp(vi->name, bank_root)))
+ 		return;
+ 
+ 	desc = ubi_open_volume(vi->ubi_num, vi->vol_id, UBI_READONLY);

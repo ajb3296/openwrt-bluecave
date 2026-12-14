@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Intel / Lantiq WAV500 (WAV514/WAV524, gen5b) clean-room cfg80211 driver.
+ * Copyright (C) 2026 Blue Cave OpenWrt Bringup Contributors
  *
- * Stage 5-2 Step 2: PCIe probe, BAR0 MMIO, hardware reset/PLL bring-up,
+ * Intel / Lantiq WAV500 (WAV514/WAV524, gen5b) cfg80211 driver.
+ * Hardware register, CHI, and UMI protocol details derived from
+ * Intel/Lantiq/ASUS GPL-2.0 vendor sources.
+ *
+ * PCIe probe, BAR0 MMIO, hardware reset/PLL bring-up,
  * runtime firmware loader (/lib/firmware/wav500/), and CHI_MAGIC handshake.
  */
 
@@ -702,6 +706,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	spin_lock_init(&priv->tx_lock);
 	spin_lock_init(&priv->sta_lock);
 	spin_lock_init(&priv->mgmt_log_lock);
+	memset(priv->sta_by_sid, -1, sizeof(priv->sta_by_sid));
 	mutex_init(&priv->fw_boot_lock);
 	mutex_init(&priv->man_lock);
 	init_completion(&priv->man_cfm);
@@ -897,5 +902,5 @@ static struct pci_driver wav500_pci_driver = {
 };
 module_pci_driver(wav500_pci_driver);
 
-MODULE_DESCRIPTION("Intel/Lantiq WAV500 (gen5b) clean-room cfg80211 Wi-Fi driver");
+MODULE_DESCRIPTION("Intel/Lantiq WAV500 (gen5b) cfg80211 Wi-Fi driver");
 MODULE_LICENSE("GPL");

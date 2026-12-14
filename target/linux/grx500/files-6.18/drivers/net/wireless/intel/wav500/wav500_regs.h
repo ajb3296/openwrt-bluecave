@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
+ * Copyright (C) 2026 Blue Cave OpenWrt Bringup Contributors
+ *
  * Intel / Lantiq WAV500 (gen5b: WAV514/WAV524, PCI ID 1bef:0810)
- * Clean-room hardware register, CHI, and UMI protocol definitions.
+ * Hardware register, CHI, and UMI protocol definitions.
+ * Hardware register, CHI, and UMI protocol details derived from
+ * Intel/Lantiq/ASUS GPL-2.0 vendor sources.
  */
 #ifndef _WAV500_REGS_H_
 #define _WAV500_REGS_H_

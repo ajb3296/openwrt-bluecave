@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Intel / Lantiq WAV500 (WAV514/WAV524, gen5b) clean-room cfg80211 layer.
+ * Copyright (C) 2026 Blue Cave OpenWrt Bringup Contributors
+ *
+ * Intel / Lantiq WAV500 (WAV514/WAV524, gen5b) cfg80211 layer.
+ * Hardware register, CHI, and UMI protocol details derived from
+ * Intel/Lantiq/ASUS GPL-2.0 vendor sources.
  *
  * Registers 2.4 GHz (phy0 / wlan0) and 5 GHz (phy1 / wlan1) FullMAC wiphys
  * and wires cfg80211_ops to the WAV500 UMI management IPC.
  */
 
+#include <crypto/aes.h>
 #include <linux/etherdevice.h>
 #include <linux/ieee80211.h>
 #include <linux/netdevice.h>
+#include <linux/string.h>
+#include <linux/unaligned.h>
 #include <net/cfg80211.h>
 
 #include "wav500.h"
@@ -37,18 +44,9 @@ static void wav500_csa_cancel_vif(struct wav500_vif *vif);
 	.max_power = 23, \
 }
 
-/* DFS (radar) channels require CAC before use; hostapd/cfg80211 enforce
- * this once the channel carries IEEE80211_CHAN_RADAR and the wiphy declares
- * radar_detect_widths in its interface combinations.
+/* DFS/NO_IR flags and per-channel regulatory limits come from cfg80211 /
+ * wireless-regdb (/lib/firmware/regulatory.db).
  */
-#define CHAN5G_DFS(_ch, _freq) { \
-	.band = NL80211_BAND_5GHZ, \
-	.center_freq = (_freq), \
-	.hw_value = (_ch), \
-	.max_power = 23, \
-	.flags = IEEE80211_CHAN_RADAR, \
-}
-
 static struct ieee80211_channel wav500_2ghz_channels[] = {
 	CHAN2G(1, 2412),  CHAN2G(2, 2417),  CHAN2G(3, 2422),  CHAN2G(4, 2427),
 	CHAN2G(5, 2432),  CHAN2G(6, 2437),  CHAN2G(7, 2442),  CHAN2G(8, 2447),
@@ -57,11 +55,11 @@ static struct ieee80211_channel wav500_2ghz_channels[] = {
 };
 
 static struct ieee80211_channel wav500_5ghz_channels[] = {
-	CHAN5G(36, 5180),  CHAN5G(40, 5200),  CHAN5G(44, 5220), CHAN5G(48, 5240),
-	CHAN5G_DFS(52, 5260),  CHAN5G_DFS(56, 5280),  CHAN5G_DFS(60, 5300),  CHAN5G_DFS(64, 5320),
-	CHAN5G_DFS(100, 5500), CHAN5G_DFS(104, 5520), CHAN5G_DFS(108, 5540), CHAN5G_DFS(112, 5560),
-	CHAN5G_DFS(116, 5580), CHAN5G_DFS(120, 5600), CHAN5G_DFS(124, 5620), CHAN5G_DFS(128, 5640),
-	CHAN5G_DFS(132, 5660), CHAN5G_DFS(136, 5680), CHAN5G_DFS(140, 5700), CHAN5G_DFS(144, 5720),
+	CHAN5G(36, 5180),  CHAN5G(40, 5200),  CHAN5G(44, 5220),  CHAN5G(48, 5240),
+	CHAN5G(52, 5260),  CHAN5G(56, 5280),  CHAN5G(60, 5300),  CHAN5G(64, 5320),
+	CHAN5G(100, 5500), CHAN5G(104, 5520), CHAN5G(108, 5540), CHAN5G(112, 5560),
+	CHAN5G(116, 5580), CHAN5G(120, 5600), CHAN5G(124, 5620), CHAN5G(128, 5640),
+	CHAN5G(132, 5660), CHAN5G(136, 5680), CHAN5G(140, 5700), CHAN5G(144, 5720),
 	CHAN5G(149, 5745), CHAN5G(153, 5765), CHAN5G(157, 5785), CHAN5G(161, 5805),
 	CHAN5G(165, 5825),
 };
@@ -370,10 +368,8 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	/* Serialize against an in-flight scan or CAC before touching SET_CHAN /
 	 * activate, so they never race on the man-req ring.
 	 */
-	if (priv->scanning) {
-		cancel_delayed_work_sync(&priv->scan_work);
-		wav500_scan_finish(priv, true);
-	}
+	if (priv->scanning)
+		return -EBUSY;
 	wav500_cac_abort(priv, true);
 	wav500_csa_cancel(priv);
 
@@ -521,6 +517,18 @@ static int wav500_cfg_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 	return 0;
 }
 
+static void wav500_vif_clear_igtk(struct wav500_vif *vif)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&vif->igtk_lock, flags);
+	memzero_explicit(vif->igtk, sizeof(vif->igtk));
+	memset(vif->igtk_ipn, 0, sizeof(vif->igtk_ipn));
+	memset(vif->igtk_valid, 0, sizeof(vif->igtk_valid));
+	vif->igtk_active = 0;
+	spin_unlock_irqrestore(&vif->igtk_lock, flags);
+}
+
 static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 			      unsigned int link_id)
 {
@@ -532,6 +540,7 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 
 	vif->ap_started = false;
 	WRITE_ONCE(priv->test_ap_active, false);
+	wav500_vif_clear_igtk(vif);
 	netif_carrier_off(dev);
 
 	if (priv->cac_active && priv->cac_ndev == dev)
@@ -598,6 +607,7 @@ wav500_cfg_add_virtual_intf(struct wiphy *wiphy, const char *name,
 	vif->ndev = ndev;
 	vif->priv = priv;
 	vif->vap_id = (u8)vap_id;
+	spin_lock_init(&vif->igtk_lock);
 	vif->wdev.wiphy = wiphy;
 	vif->wdev.netdev = ndev;
 	vif->wdev.iftype = type;
@@ -693,6 +703,7 @@ static int wav500_cfg_del_virtual_intf(struct wiphy *wiphy,
 		WRITE_ONCE(priv->primary_vif, next);
 	}
 
+	wav500_vif_clear_igtk(vif);
 	wav500_vif_free_beacon(vif);
 	dev_info(&priv->pdev->dev, "removed vif %s (vap=%u)\n",
 		 ndev->name, vap_id);
@@ -710,6 +721,36 @@ static int wav500_cfg_add_key(struct wiphy *wiphy, struct net_device *netdev,
 
 	if (!priv->fw_ready || !vif->vap_added)
 		return -ENODEV;
+
+	/* IEEE 802.11w broadcast management key (IGTK, key_idx 4..5) is handled
+	 * in software via BIP-CMAC-128; FW UMI_SET_KEY crashes on idx > 3.
+	 */
+	if (!pairwise && params &&
+	    params->cipher == WLAN_CIPHER_SUITE_AES_CMAC) {
+		unsigned long flags;
+		u64 ipn = 0;
+		u8 slot;
+
+		if ((key_index != 4 && key_index != 5) ||
+		    !params->key || params->key_len != 16)
+			return -EINVAL;
+		slot = key_index - 4;
+		if (params->seq && params->seq_len >= 6) {
+			int i;
+
+			for (i = 0; i < 6; i++)
+				ipn |= (u64)params->seq[i] << (8 * i);
+		}
+		spin_lock_irqsave(&vif->igtk_lock, flags);
+		memcpy(vif->igtk[slot], params->key, 16);
+		vif->igtk_ipn[slot] = ipn;
+		vif->igtk_valid[slot] = true;
+		spin_unlock_irqrestore(&vif->igtk_lock, flags);
+		return 0;
+	}
+	if (key_index > 3)
+		return -EINVAL;
+
 	if (pairwise) {
 		if (!mac_addr || wav500_sta_find_sid(priv, vif->vap_id, mac_addr, &sid))
 			return -ENOENT;
@@ -722,11 +763,25 @@ static int wav500_cfg_del_key(struct wiphy *wiphy, struct net_device *netdev,
 			      int link_id, u8 key_index, bool pairwise,
 			      const u8 *mac_addr)
 {
-	/* WAV500 UMI_SET_KEY (0x0405) has no CIPHER_NONE value: cipher=0 is
-	 * TKIP, not NONE. Sending cipher=0 installs an all-zero TKIP key on
-	 * the STA right before the 4-way handshake (hostapd clears stale keys
-	 * after add_station), breaking WPA2-PSK. FW clears pairwise keys on
-	 * STA_REMOVE and overwrites them on SET_KEY.
+	struct wav500_vif *vif = netdev_priv(netdev);
+
+	if (!pairwise && (key_index == 4 || key_index == 5)) {
+		unsigned long flags;
+		u8 slot = key_index - 4;
+
+		spin_lock_irqsave(&vif->igtk_lock, flags);
+		memzero_explicit(vif->igtk[slot], sizeof(vif->igtk[slot]));
+		vif->igtk_ipn[slot] = 0;
+		vif->igtk_valid[slot] = false;
+		if (vif->igtk_active == key_index)
+			vif->igtk_active = 0;
+		spin_unlock_irqrestore(&vif->igtk_lock, flags);
+		return 0;
+	}
+
+	/* Confirmed against vendor mtlk.ko (_del_key): WAV500 FW has no
+	 * UMI_CLEAR_KEY command (cipher=0 in UMI_SET_KEY is TKIP, not NONE).
+	 * FW clears pairwise keys on STA_REMOVE and overwrites on SET_KEY.
 	 */
 	return 0;
 }
@@ -749,9 +804,15 @@ static int wav500_cfg_set_default_mgmt_key(struct wiphy *wiphy,
 					   struct net_device *netdev,
 					   int link_id, u8 key_index)
 {
-	/* Broadcast management frame protection (IGTK, key_idx 4..5) is
-	 * handled in software by hostapd; WAV500 FW only accepts key_idx 0..3.
-	 */
+	struct wav500_vif *vif = netdev_priv(netdev);
+	unsigned long flags;
+
+	if (key_index != 4 && key_index != 5)
+		return -EINVAL;
+
+	spin_lock_irqsave(&vif->igtk_lock, flags);
+	vif->igtk_active = key_index;
+	spin_unlock_irqrestore(&vif->igtk_lock, flags);
 	return 0;
 }
 
@@ -847,6 +908,113 @@ static int wav500_cfg_del_station(struct wiphy *wiphy, struct net_device *dev,
 	return 0;
 }
 
+static void wav500_cmac_gf_mul_x(u8 *out, const u8 *in)
+{
+	u8 carry = 0;
+	int i;
+
+	for (i = 15; i >= 0; i--) {
+		out[i] = (in[i] << 1) | carry;
+		carry = (in[i] >> 7) & 1;
+	}
+	if (in[0] & 0x80)
+		out[15] ^= 0x87;
+}
+
+struct wav500_cmac_stream {
+	struct crypto_aes_ctx ctx;
+	u8 x[AES_BLOCK_SIZE];
+	u8 buf[AES_BLOCK_SIZE];
+	size_t buf_len;
+};
+
+static void wav500_cmac_xor_block(u8 *dst, const u8 *src)
+{
+	int i;
+
+	for (i = 0; i < AES_BLOCK_SIZE; i++)
+		dst[i] ^= src[i];
+}
+
+static void wav500_cmac_update(struct wav500_cmac_stream *s,
+			       const u8 *data, size_t len)
+{
+	while (len > 0) {
+		size_t take;
+
+		if (s->buf_len == AES_BLOCK_SIZE) {
+			wav500_cmac_xor_block(s->x, s->buf);
+			aes_encrypt(&s->ctx, s->x, s->x);
+			s->buf_len = 0;
+		}
+		take = min_t(size_t, len, AES_BLOCK_SIZE - s->buf_len);
+		memcpy(s->buf + s->buf_len, data, take);
+		s->buf_len += take;
+		data += take;
+		len -= take;
+	}
+}
+
+static int wav500_aes128_cmac_bip(const u8 key[16],
+				  const u8 aad[20],
+				  const u8 *body, size_t body_len,
+				  const u8 mmie[18], u8 mic_out[8])
+{
+	struct wav500_cmac_stream s;
+	u8 k1[AES_BLOCK_SIZE], k2[AES_BLOCK_SIZE], l[AES_BLOCK_SIZE] = { };
+	int ret;
+
+	memset(&s, 0, sizeof(s));
+	ret = aes_expandkey(&s.ctx, key, AES_KEYSIZE_128);
+	if (ret)
+		return ret;
+
+	aes_encrypt(&s.ctx, l, l);
+	wav500_cmac_gf_mul_x(k1, l);
+	wav500_cmac_gf_mul_x(k2, k1);
+
+	wav500_cmac_update(&s, aad, 20);
+	if (body && body_len)
+		wav500_cmac_update(&s, body, body_len);
+	wav500_cmac_update(&s, mmie, 18);
+
+	if (s.buf_len == AES_BLOCK_SIZE) {
+		wav500_cmac_xor_block(s.buf, k1);
+	} else {
+		s.buf[s.buf_len++] = 0x80;
+		while (s.buf_len < AES_BLOCK_SIZE)
+			s.buf[s.buf_len++] = 0x00;
+		wav500_cmac_xor_block(s.buf, k2);
+	}
+	wav500_cmac_xor_block(s.x, s.buf);
+	aes_encrypt(&s.ctx, s.x, s.x);
+	memcpy(mic_out, s.x, 8);
+
+	memzero_explicit(&s, sizeof(s));
+	memzero_explicit(k1, sizeof(k1));
+	memzero_explicit(k2, sizeof(k2));
+	memzero_explicit(l, sizeof(l));
+	return 0;
+}
+
+static bool wav500_is_robust_mgmt_bcast(const u8 *buf, size_t len)
+{
+	const struct ieee80211_hdr *hdr;
+
+	if (len < 24)
+		return false;
+	hdr = (const struct ieee80211_hdr *)buf;
+	if (!is_multicast_ether_addr(hdr->addr1))
+		return false;
+	if (ieee80211_is_deauth(hdr->frame_control) ||
+	    ieee80211_is_disassoc(hdr->frame_control))
+		return true;
+	if (ieee80211_is_action(hdr->frame_control) &&
+	    len >= IEEE80211_MIN_ACTION_SIZE)
+		return _ieee80211_is_robust_mgmt_frame((struct ieee80211_hdr *)hdr);
+	return false;
+}
+
 static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 			      struct cfg80211_mgmt_tx_params *params,
 			      u64 *cookie)
@@ -857,6 +1025,80 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 
 	if (!priv->dp_inited || !params->buf || !params->len)
 		return -ENODEV;
+
+	if (wav500_is_robust_mgmt_bcast(params->buf, params->len)) {
+		unsigned long flags;
+		u8 key[16];
+		u64 ipn = 0;
+		u8 key_idx = 0;
+		bool have_igtk = false;
+
+		spin_lock_irqsave(&vif->igtk_lock, flags);
+		if (vif->igtk_active == 4 || vif->igtk_active == 5) {
+			u8 slot = vif->igtk_active - 4;
+
+			if (vif->igtk_valid[slot]) {
+				memcpy(key, vif->igtk[slot], sizeof(key));
+				ipn = ++vif->igtk_ipn[slot] & 0xffffffffffffULL;
+				key_idx = vif->igtk_active;
+				have_igtk = true;
+			}
+		}
+		spin_unlock_irqrestore(&vif->igtk_lock, flags);
+
+		if (have_igtk) {
+			const struct ieee80211_hdr *hdr =
+				(const struct ieee80211_hdr *)params->buf;
+			__le16 aad_fc = hdr->frame_control &
+				~cpu_to_le16(IEEE80211_FCTL_RETRY |
+					     IEEE80211_FCTL_PM |
+					     IEEE80211_FCTL_MOREDATA);
+			u8 aad[20];
+			u8 mmie[18] = { };
+			u8 *signed_buf;
+			int i, ret;
+
+			if (params->len + sizeof(mmie) > WAV500_BSS_BUF_SIZE) {
+				memzero_explicit(key, sizeof(key));
+				return -EMSGSIZE;
+			}
+
+			memcpy(aad, &aad_fc, 2);
+			memcpy(aad + 2, hdr->addr1, ETH_ALEN);
+			memcpy(aad + 8, hdr->addr2, ETH_ALEN);
+			memcpy(aad + 14, hdr->addr3, ETH_ALEN);
+
+			mmie[0] = WLAN_EID_MMIE;
+			mmie[1] = 16;
+			put_unaligned_le16(key_idx, &mmie[2]);
+			for (i = 0; i < 6; i++)
+				mmie[4 + i] = (u8)((ipn >> (8 * i)) & 0xff);
+
+			ret = wav500_aes128_cmac_bip(key, aad,
+						     params->buf + 24,
+						     params->len - 24,
+						     mmie, &mmie[10]);
+			memzero_explicit(key, sizeof(key));
+			if (ret)
+				return ret;
+
+			signed_buf = kmalloc(params->len + sizeof(mmie), GFP_KERNEL);
+			if (!signed_buf)
+				return -ENOMEM;
+			memcpy(signed_buf, params->buf, params->len);
+			memcpy(signed_buf + params->len, mmie, sizeof(mmie));
+
+			c = ++priv->mgmt_cookie;
+			if (!c)
+				c = ++priv->mgmt_cookie;
+			*cookie = c;
+
+			ret = wav500_dma_tx_mgmt(priv, vif->vap_id, signed_buf,
+						 params->len + sizeof(mmie), c);
+			kfree(signed_buf);
+			return ret;
+		}
+	}
 
 	c = ++priv->mgmt_cookie;
 	if (!c)
@@ -1117,12 +1359,12 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 	int ret;
 
 	dev_info(&priv->pdev->dev,
-		 "scan op: enter fw_ready=%d scanning=%d n_ch=%u\n",
-		 priv->fw_ready, priv->scanning,
+		 "scan op: enter fw_ready=%d scanning=%d cac=%d n_ch=%u\n",
+		 priv->fw_ready, priv->scanning, priv->cac_active,
 		 request ? request->n_channels : 0);
 	if (!priv->fw_ready)
 		return -EBUSY;
-	if (priv->scanning)
+	if (priv->scanning || priv->cac_active)
 		return -EBUSY;
 	if (!request || !request->n_channels)
 		return -EINVAL;
@@ -1543,10 +1785,8 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	if (!chandef || !chandef->chan)
 		return -EINVAL;
 
-	if (priv->scanning) {
-		cancel_delayed_work_sync(&priv->scan_work);
-		wav500_scan_finish(priv, true);
-	}
+	if (priv->scanning)
+		return -EBUSY;
 	wav500_cac_abort(priv, true);
 	wav500_csa_cancel(priv);
 
@@ -1939,18 +2179,26 @@ const struct cfg80211_ops wav500_cfg80211_ops = {
 	.update_mgmt_frame_registrations = wav500_cfg_update_mgmt_frame_reg,
 };
 
-static const struct ieee80211_regdomain wav500_regdom = {
-	.n_reg_rules = 5,
-	.alpha2 = "99",
-	.dfs_region = NL80211_DFS_FCC,
-	.reg_rules = {
-		REG_RULE(2402 - 10, 2472 + 10, 40, 0, 23, 0),
-		REG_RULE(5170, 5250, 80, 0, 23, 0),
-		REG_RULE(5250, 5330, 80, 0, 23, NL80211_RRF_DFS),
-		REG_RULE(5490, 5730, 80, 0, 23, NL80211_RRF_DFS),
-		REG_RULE(5735, 5835, 80, 0, 23, 0),
-	},
-};
+static void wav500_reg_notifier(struct wiphy *wiphy,
+				struct regulatory_request *request)
+{
+	struct wav500_priv *priv = wiphy_priv(wiphy);
+
+	priv->reg_alpha2[0] = request->alpha2[0];
+	priv->reg_alpha2[1] = request->alpha2[1];
+	priv->dfs_region = request->dfs_region;
+
+	dev_info(&priv->pdev->dev, "regdom updated: %.2s dfs_region=%u\n",
+		 request->alpha2, request->dfs_region);
+
+	if (priv->fw_ready && READ_ONCE(priv->radio_on) && priv->op_freq) {
+		struct ieee80211_channel *ch =
+			ieee80211_get_channel(wiphy, priv->op_freq);
+
+		if (ch && ch->max_power > 0)
+			wav500_umi_set_tpc_config(priv, ch->max_power);
+	}
+}
 
 /* AP-only interface combination. radar_detect_widths tells cfg80211 that
  * this wiphy can run CAC on DFS channels; without it hostapd refuses to
@@ -1982,7 +2230,7 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 	wiphy->n_iface_combinations = ARRAY_SIZE(wav500_if_comb);
 	wiphy->flags |= WIPHY_FLAG_REPORTS_OBSS | WIPHY_FLAG_HAS_CHANNEL_SWITCH;
 	wiphy->max_num_csa_counters = 2;
-	wiphy->regulatory_flags = REGULATORY_CUSTOM_REG;
+	wiphy->reg_notifier = wav500_reg_notifier;
 	wiphy->available_antennas_tx = 0x0f;
 	wiphy->available_antennas_rx = 0x0f;
 	wiphy->mgmt_stypes = wav500_mgmt_stypes;
@@ -2030,7 +2278,6 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 
 	eth_random_addr(priv->mac_addr);
 	ether_addr_copy(wiphy->perm_addr, priv->mac_addr);
-	wiphy_apply_custom_regulatory(wiphy, &wav500_regdom);
 	return 0;
 }
 
@@ -2059,6 +2306,7 @@ int wav500_cfg_register_primary_vif(struct wav500_priv *priv)
 	vif->ndev = ndev;
 	vif->priv = priv;
 	vif->vap_id = 0;
+	spin_lock_init(&vif->igtk_lock);
 	vif->wdev.wiphy = priv->wiphy;
 	vif->wdev.netdev = ndev;
 	vif->wdev.iftype = NL80211_IFTYPE_AP;

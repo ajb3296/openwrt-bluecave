@@ -1,6 +1,6 @@
 # Building OpenWrt for ASUS Blue Cave (GRX350 / xRX500)
 
-This branch (`asus-bluecave`) adds clean-room GPL-2.0 Linux 6.18 support for **ASUS Blue Cave** (Intel/Lantiq GRX350 MIPS32 BE 2C/4T, dual-band WAV514/WAV524 4×4 AC2600).
+This branch (`asus-bluecave`) adds GPL-2.0 Linux 6.18 support for **ASUS Blue Cave** (Intel/Lantiq GRX350 MIPS32 BE 2C/4T, dual-band WAV514/WAV524 4×4 AC2600), with drivers re-implemented based on Intel/Lantiq/ASUS GPL sources.
 
 ---
 
@@ -8,7 +8,7 @@ This branch (`asus-bluecave`) adds clean-room GPL-2.0 Linux 6.18 support for **A
 
 Proprietary Wi-Fi firmware blobs are intentionally excluded from Git (`.gitignore`d under `target/linux/grx500/base-files/lib/firmware/wav500/`).
 
-Extract the following **12 files** from your ASUS Blue Cave stock firmware (`/lib/firmware/` inside stock squashfs `rootfsA`/`rootfsB` or official ASUS `.trx` image downloadable from the [ASUS Blue Cave Support Page](https://www.asus.com/kr/networking-iot-servers/whole-home-mesh-systems/aimesh-wifi-routers-and-systems/blue-cave/helpdesk_download?model2Name=Blue-Cave)) and place them into:
+Extract the following **10 common firmware files** from your ASUS Blue Cave stock firmware (`/lib/firmware/` inside stock squashfs `rootfsA`/`rootfsB` or official ASUS `.trx` image downloadable from the [ASUS Blue Cave Support Page](https://www.asus.com/kr/networking-iot-servers/whole-home-mesh-systems/aimesh-wifi-routers-and-systems/blue-cave/helpdesk_download?model2Name=Blue-Cave)) and place them into:
 
 ```text
 target/linux/grx500/base-files/lib/firmware/wav500/
@@ -25,10 +25,10 @@ Required files:
 - `host_interface_gen5b.bin`
 - `rx_handler_gen5b.bin`
 - `tx_sender_gen5b.bin`
-- `cal_wlan0.bin` *(per-device 2.4 GHz calibration from your router's `calibration` MTD / stock firmware)*
-- `cal_wlan1.bin` *(per-device 5 GHz calibration from your router's `calibration` MTD / stock firmware)*
 
-> **Note**: Ethernet GPHY firmware ships as a build package (`xrx500-phy11g-firmware`, installed to `lib/firmware/lantiq/xrx500-phy-fw.bin`) and is loaded by the switch driver at boot, so no GPHY blob needs to be placed in `lib/firmware/`. The stock `gphyfirmware` NAND partition is no longer used.
+> **Calibration Note**: Per-device `cal_wlan0.bin` and `cal_wlan1.bin` (factory MAC, XTAL, TPC, and RSSI calibration) are **NOT** included in firmware images. They are extracted automatically at boot from each router's factory `calibration` NAND partition (`mtd3`) via `wav500-fwboot` / firmware hotplug — do **not** place `cal_wlan*.bin` under `target/linux/grx500/base-files/lib/firmware/wav500/`.
+
+> **Note**: Ethernet GPHY firmware ships as a build package (`xrx500-phy11g-firmware`, installed to `lib/firmware/lantiq/xrx500-phy-fw.bin`, a proprietary Intel/Lantiq GPHY binary sourced from `src-lantiq/proprietary/` in the vendor GPL package) and is loaded by the switch driver at boot, so no GPHY blob needs to be placed in `lib/firmware/`. The stock `gphyfirmware` NAND partition is no longer used.
 
 ---
 
@@ -50,6 +50,8 @@ make menuconfig
 # 3. Build images (CONFIG_DRIVER_11AC_SUPPORT=y is auto-selected for TARGET_grx500)
 make -j$(nproc)
 ```
+
+> **Regulatory Note**: The WAV500 driver follows standard `cfg80211` + `wireless-regdb` rules (`country 00` world domain by default). Set `option country` in `/etc/config/wireless` (or via LuCI → Network → Wireless → Advanced Settings) to match your region for country-specific TX power and channels.
 
 ### Build Outputs
 - **NAND install / upgrade**: `bin/targets/grx500/generic/openwrt-grx500--asus_blue-cave-squashfs-sysupgrade.bin`
@@ -84,11 +86,19 @@ You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUS
    KDEV=$(grep -l '^kernelB$' /sys/class/ubi/ubi0_*/name | sed 's|.*/\(ubi0_[0-9]*\)/name|\1|')
    ubiupdatevol "/dev/$KDEV" "$KFILE"
 
-   ubimkvol /dev/ubi0 -N rootfs -s "$(wc -c < "$RFILE")"
-   RDEV=$(grep -l '^rootfs$' /sys/class/ubi/ubi0_*/name | sed 's|.*/\(ubi0_[0-9]*\)/name|\1|')
+   ubimkvol /dev/ubi0 -N rootfsB -s "$(wc -c < "$RFILE")"
+   RDEV=$(grep -l '^rootfsB$' /sys/class/ubi/ubi0_*/name | sed 's|.*/\(ubi0_[0-9]*\)/name|\1|')
    ubiupdatevol "/dev/$RDEV" "$RFILE"
 
-   ubimkvol /dev/ubi0 -N rootfs_data -m
+   # Reserve ~20 MiB (160 LEBs) free so future A/B bank upgrades never need to
+   # delete rootfs_data; otherwise use -m to allocate all remaining LEBs.
+   LEB=$(cat /sys/class/ubi/ubi0/eraseblock_size)
+   AVAIL=$(cat /sys/class/ubi/ubi0/avail_eraseblocks)
+   if [ "$AVAIL" -gt 224 ]; then
+       ubimkvol /dev/ubi0 -N rootfs_data -s "$(( (AVAIL - 160) * LEB ))"
+   else
+       ubimkvol /dev/ubi0 -N rootfs_data -m
+   fi
    ```
 4. Set U-Boot `loadaddr=0x82000000` (required because the uncompressed Linux 6.18 kernel exceeds the 8 MiB gap from stock `0x80800000`) and arm a **one-shot trial boot** of Bank B:
    ```sh

@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Intel / Lantiq WAV500 (WAV514/WAV524, gen5b) clean-room cfg80211 driver.
+ * Copyright (C) 2026 Blue Cave OpenWrt Bringup Contributors
+ *
+ * Intel / Lantiq WAV500 (WAV514/WAV524, gen5b) cfg80211 driver.
+ * Hardware register, CHI, and UMI protocol details derived from
+ * Intel/Lantiq/ASUS GPL-2.0 vendor sources.
  */
 #ifndef _WAV500_H_
 #define _WAV500_H_
@@ -39,6 +43,7 @@
 #define WAV500_RX_DEF_MAX	512
 #define WAV500_BSS_BUF_SIZE	2448
 #define WAV500_MAX_STAS		32
+#define WAV500_MAX_SID		128
 #define WAV500_MAX_VAPS		4
 
 struct wav500_hd {
@@ -157,6 +162,12 @@ struct wav500_vif {
 	size_t csa_after_tail_len;
 	unsigned int csa_link_id;
 	bool csa_pending;
+	/* IEEE 802.11w BIP-CMAC-128 (IGTK key_idx 4..5) software signing */
+	spinlock_t igtk_lock;
+	u8 igtk[2][16];
+	u64 igtk_ipn[2];
+	bool igtk_valid[2];
+	u8 igtk_active; /* 4 or 5, 0 if unset */
 };
 
 struct wav500_chi {
@@ -251,6 +262,8 @@ struct wav500_priv {
 	 */
 	bool radio_on;
 	bool radar_enabled;
+	char reg_alpha2[2];
+	enum nl80211_dfs_regions dfs_region;
 	/* DFS CAC state (driven by ops->start_radar_detection / end_cac). */
 	struct delayed_work cac_work;
 	struct cfg80211_chan_def cac_chandef;
@@ -293,6 +306,7 @@ struct wav500_priv {
 	u32 tx_done_count;
 	spinlock_t sta_lock;
 	struct wav500_sta_entry stas[WAV500_MAX_STAS];
+	s8 sta_by_sid[WAV500_MAX_SID];
 	struct timer_list sta_link_timer;
 	bool sta_link_timer_on;
 	bool poll_work_on;

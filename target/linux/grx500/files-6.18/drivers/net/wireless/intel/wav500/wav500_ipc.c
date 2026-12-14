@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Intel / Lantiq WAV500 (WAV514/WAV524, gen5b) clean-room IPC & CHI layer.
+ * Copyright (C) 2026 Blue Cave OpenWrt Bringup Contributors
+ *
+ * Intel / Lantiq WAV500 (WAV514/WAV524, gen5b) IPC & CHI layer.
+ * Hardware register, CHI, and UMI protocol details derived from
+ * Intel/Lantiq/ASUS GPL-2.0 vendor sources.
  *
  * Implements CHI base + TLV extension parsing, Host<->FW management rings,
  * and synchronous UMI management request/confirm transactions.
@@ -1772,7 +1776,13 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	struct device *dev = &priv->pdev->dev;
 	u8 req[0x54] = { };
 	u8 rsp[0x54] = { };
-	u8 flags = 0x06; /* bit 1 = WME, bit 2 = Authorized (bit 0 is WDS, must be 0!) */
+	/* bit 1 = WME, bit 2 = Authorized (bit 0 is WDS, must be 0!).
+	 * Vendor mtlk.ko only sends UMI_STA_ADD once on add_station (WAV500 FW
+	 * has no UMI_STA_CHANGE command); pre-auth TX/RX port control is
+	 * strictly enforced fail-closed in host wav500_dma.c via hardware
+	 * (hw_vap_id, hw_sid) lookup and sta->authorized.
+	 */
+	u8 flags = 0x06;
 	int ret;
 
 	if (params && (params->sta_flags_set & BIT(NL80211_STA_FLAG_MFP)))
@@ -1924,11 +1934,11 @@ int wav500_umi_set_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		return -EINVAL;
 
 	/* WAV500 FW UMI_SET_KEY (0x0405) only accepts key_idx 0..3; passing
-	 * IGTK indices 4..5 trips MAC_FATAL (GroupID=87). Return 0 so hostapd
-	 * handles broadcast BIP (IGTK) in software while FW handles CCMP/MFP.
+	 * IGTK indices 4..5 trips MAC_FATAL (GroupID=87). IGTK (BIP-CMAC-128)
+	 * is handled in software in wav500_cfg.c before calling here.
 	 */
 	if (key_idx > 3)
-		return 0;
+		return -EINVAL;
 
 	/* WAV500 UMI cipher IDs: 0=TKIP, 1=WEP40, 2=CCMP, 4=BIP(CMAC), 5=WEP104 */
 	switch (params->cipher) {
