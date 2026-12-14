@@ -264,6 +264,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					gid, fid, line, ts, p0, p1);
 				priv->fw_ready = false;
 				priv->radio_on = false;
+				WRITE_ONCE(priv->test_ap_active, false);
 				priv->calibrated = false;
 				priv->radar_enabled = false;
 				priv->cac_active = false;
@@ -565,7 +566,7 @@ int wav500_load_cal(struct wav500_priv *priv)
 				if (ndev && netif_running(ndev)) {
 					ether_addr_copy(priv->mac_addr, ndev->dev_addr);
 				} else {
-					ether_addr_copy(priv->mac_addr, cal_mac);
+					memcpy(priv->mac_addr, cal_mac, ETH_ALEN);
 					ether_addr_copy(priv->wiphy->perm_addr,
 							priv->mac_addr);
 					if (ndev && rtnl_trylock()) {
@@ -1058,7 +1059,7 @@ int wav500_umi_activate_ap(struct wav500_priv *priv, u8 vap_id,
 	u16 st;
 	int ret;
 
-	ether_addr_copy(&req[0], bssid);
+	memcpy(&req[0], bssid, ETH_ALEN);
 	put_unaligned_le16(beacon_int ? beacon_int : 100, &req[6]); /* beacon_period */
 	put_unaligned_le16(2, &req[8]);                             /* dtim_period */
 	req[10] = vap_id;
@@ -1637,7 +1638,6 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 		wav500_umi_set_antennas(priv, 0x0f, 0x0f);
 	}
 
-	priv->test_ap_active = true;
 	/* Minimal 802.11 Beacon frame header (24B MAC + 12B fixed) */
 	bcn[0] = 0x80; bcn[1] = 0x00;			/* Frame Control: Beacon */
 	memset(&bcn[4], 0xff, 6);			/* DA: Broadcast */
@@ -1706,6 +1706,7 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 
 	ret = wav500_umi_set_bss(priv, 0);
 	if (!ret) {
+		WRITE_ONCE(priv->test_ap_active, true);
 		wav500_dma_enable_irqs(priv);
 		wav500_check_beacon_stats(priv);
 	}
@@ -1719,7 +1720,7 @@ int wav500_umi_request_sid(struct wav500_priv *priv, const u8 *mac, u16 *sid_out
 	u8 rsp[12] = { };
 	int ret;
 
-	ether_addr_copy(&req[0], mac);
+	memcpy(&req[0], mac, ETH_ALEN);
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_REQUEST_SID_REQ, 0,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
 	if (ret)

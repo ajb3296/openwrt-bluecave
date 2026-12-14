@@ -487,6 +487,7 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		goto err_rollback;
 
 	wav500_dma_enable_irqs(priv);
+	WRITE_ONCE(priv->test_ap_active, false);
 	vif->ap_started = true;
 	netif_carrier_on(dev);
 	wav500_coc_start(priv);
@@ -530,6 +531,7 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	int i, n;
 
 	vif->ap_started = false;
+	WRITE_ONCE(priv->test_ap_active, false);
 	netif_carrier_off(dev);
 
 	if (priv->cac_active && priv->cac_ndev == dev)
@@ -606,9 +608,9 @@ wav500_cfg_add_virtual_intf(struct wiphy *wiphy, const char *name,
 	SET_NETDEV_DEV(ndev, &priv->pdev->dev);
 
 	if (params && is_valid_ether_addr(params->macaddr)) {
-		ether_addr_copy(mac, params->macaddr);
+		memcpy(mac, params->macaddr, ETH_ALEN);
 	} else {
-		ether_addr_copy(mac, priv->mac_addr);
+		memcpy(mac, priv->mac_addr, ETH_ALEN);
 		if (vap_id > 0) {
 			mac[0] = (mac[0] & 0xfc) | 0x02;
 			mac[5] = (mac[5] + vap_id) & 0xff;

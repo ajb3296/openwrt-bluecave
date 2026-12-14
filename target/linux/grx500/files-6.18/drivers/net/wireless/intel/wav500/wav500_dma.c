@@ -780,7 +780,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
-		    ether_addr_equal(priv->stas[i].mac, mac)) {
+		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
 			priv->stas[i].sid = sid;
 			WRITE_ONCE(priv->stas[i].authorized, authorized);
 			priv->stas[i].connected_jiffies = jiffies;
@@ -798,7 +798,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 		spin_unlock_irqrestore(&priv->sta_lock, flags);
 		return -ENOSPC;
 	}
-	ether_addr_copy(priv->stas[free_idx].mac, mac);
+	memcpy(priv->stas[free_idx].mac, mac, ETH_ALEN);
 	priv->stas[free_idx].sid = sid;
 	priv->stas[free_idx].vap_id = vap_id;
 	WRITE_ONCE(priv->stas[free_idx].authorized, authorized);
@@ -829,7 +829,7 @@ int wav500_sta_set_authorized(struct wav500_priv *priv, u8 vap_id,
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
-		    ether_addr_equal(priv->stas[i].mac, mac)) {
+		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
 			WRITE_ONCE(priv->stas[i].authorized, authorized);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
 			return 0;
@@ -848,7 +848,7 @@ void wav500_sta_unregister(struct wav500_priv *priv, u8 vap_id, const u8 *mac)
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
-		    ether_addr_equal(priv->stas[i].mac, mac)) {
+		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
 			WRITE_ONCE(priv->stas[i].authorized, false);
 			WRITE_ONCE(priv->stas[i].used, false);
 			removed = true;
@@ -871,7 +871,7 @@ int wav500_sta_snapshot_vap(struct wav500_priv *priv, u8 vap_id,
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS && n < max_count; i++) {
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id) {
-			ether_addr_copy(macs[n], priv->stas[i].mac);
+			memcpy(macs[n], priv->stas[i].mac, ETH_ALEN);
 			sids[n] = priv->stas[i].sid;
 			n++;
 		}
@@ -923,7 +923,7 @@ int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
-		    ether_addr_equal(priv->stas[i].mac, mac)) {
+		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
 			wav500_sta_populate_sinfo(&priv->stas[i], sinfo);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
 			return 0;
@@ -944,7 +944,7 @@ int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
 		if (!priv->stas[i].used || priv->stas[i].vap_id != vap_id)
 			continue;
 		if (seen == idx) {
-			ether_addr_copy(mac_out, priv->stas[i].mac);
+			memcpy(mac_out, priv->stas[i].mac, ETH_ALEN);
 			wav500_sta_populate_sinfo(&priv->stas[i], sinfo);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
 			return 0;

@@ -858,6 +858,7 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	device_remove_file(&pdev->dev, &dev_attr_test_ap);
 	device_remove_file(&pdev->dev, &dev_attr_fw_boot);
 	WRITE_ONCE(priv->radio_on, false);
+	WRITE_ONCE(priv->test_ap_active, false);
 	priv->dp_irq_enabled = false;
 	wav500_w32(priv, WAV500_IRQ_MASK, 0);
 	if (priv->irq_requested) {
