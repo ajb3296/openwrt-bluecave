@@ -4,7 +4,7 @@
 START=19
 
 extract_caldata() {
-	local mtd tmp f
+	local mtd tmp inner src f
 
 	[ -s /lib/firmware/wav500/cal_wlan0.bin ] && \
 	[ -s /lib/firmware/wav500/cal_wlan1.bin ] && return 0
@@ -18,16 +18,17 @@ extract_caldata() {
 	tmp="/tmp/wav500-cal.$$"
 	mkdir -p "$tmp" /lib/firmware/wav500
 
-	dd if="/dev/${mtd}ro" bs=65536 count=4 2>/dev/null | \
-		tar -xzf - -C "$tmp" 2>/dev/null || true
-	if [ -s "$tmp/wlanconfig.gz" ]; then
-		zcat "$tmp/wlanconfig.gz" 2>/dev/null | \
-			tar -xf - -C "$tmp" cal_wlan0.bin cal_wlan1.bin 2>/dev/null || true
+	tar -xzf - -C "$tmp" < "/dev/${mtd}ro" 2>/dev/null || true
+	inner="$(find "$tmp" -type f -name 'wlanconfig.gz' 2>/dev/null | head -n 1)"
+	if [ -n "$inner" ] && [ -s "$inner" ]; then
+		zcat "$inner" 2>/dev/null | tar -xf - -C "$tmp" 2>/dev/null || true
 	fi
 
 	for f in cal_wlan0.bin cal_wlan1.bin; do
-		if [ ! -s "/lib/firmware/wav500/$f" ] && [ -s "$tmp/$f" ]; then
-			cp "$tmp/$f" "/lib/firmware/wav500/${f}.tmp" && \
+		[ -s "/lib/firmware/wav500/$f" ] && continue
+		src="$(find "$tmp" -type f -name "$f" 2>/dev/null | head -n 1)"
+		if [ -n "$src" ] && [ -s "$src" ]; then
+			cp "$src" "/lib/firmware/wav500/${f}.tmp" && \
 			chmod 0644 "/lib/firmware/wav500/${f}.tmp" && \
 			mv "/lib/firmware/wav500/${f}.tmp" "/lib/firmware/wav500/$f"
 		fi

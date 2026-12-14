@@ -999,19 +999,31 @@ static int wav500_aes128_cmac_bip(const u8 key[16],
 
 static bool wav500_is_robust_mgmt_bcast(const u8 *buf, size_t len)
 {
-	const struct ieee80211_hdr *hdr;
+	__le16 fc;
 
 	if (len < 24)
 		return false;
-	hdr = (const struct ieee80211_hdr *)buf;
-	if (!is_multicast_ether_addr(hdr->addr1))
+	/* addr1 sits at byte offset 4 */
+	if (!(buf[4] & 0x01))
 		return false;
-	if (ieee80211_is_deauth(hdr->frame_control) ||
-	    ieee80211_is_disassoc(hdr->frame_control))
+	fc = get_unaligned((const __le16 *)buf);
+	if (ieee80211_is_deauth(fc) || ieee80211_is_disassoc(fc))
 		return true;
-	if (ieee80211_is_action(hdr->frame_control) &&
-	    len >= IEEE80211_MIN_ACTION_SIZE)
-		return _ieee80211_is_robust_mgmt_frame((struct ieee80211_hdr *)hdr);
+	if (ieee80211_is_action(fc) && len >= IEEE80211_MIN_ACTION_SIZE) {
+		u8 cat;
+
+		if (ieee80211_has_protected(fc))
+			return true;
+		cat = buf[24];
+		return cat != WLAN_CATEGORY_PUBLIC &&
+		       cat != WLAN_CATEGORY_HT &&
+		       cat != WLAN_CATEGORY_WNM_UNPROTECTED &&
+		       cat != WLAN_CATEGORY_SELF_PROTECTED &&
+		       cat != WLAN_CATEGORY_UNPROT_DMG &&
+		       cat != WLAN_CATEGORY_VHT &&
+		       cat != WLAN_CATEGORY_S1G &&
+		       cat != WLAN_CATEGORY_VENDOR_SPECIFIC;
+	}
 	return false;
 }
 
@@ -1047,9 +1059,7 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		spin_unlock_irqrestore(&vif->igtk_lock, flags);
 
 		if (have_igtk) {
-			const struct ieee80211_hdr *hdr =
-				(const struct ieee80211_hdr *)params->buf;
-			__le16 aad_fc = hdr->frame_control &
+			__le16 aad_fc = get_unaligned((const __le16 *)params->buf) &
 				~cpu_to_le16(IEEE80211_FCTL_RETRY |
 					     IEEE80211_FCTL_PM |
 					     IEEE80211_FCTL_MOREDATA);
@@ -1064,9 +1074,7 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 			}
 
 			memcpy(aad, &aad_fc, 2);
-			memcpy(aad + 2, hdr->addr1, ETH_ALEN);
-			memcpy(aad + 8, hdr->addr2, ETH_ALEN);
-			memcpy(aad + 14, hdr->addr3, ETH_ALEN);
+			memcpy(aad + 2, params->buf + 4, 3 * ETH_ALEN);
 
 			mmie[0] = WLAN_EID_MMIE;
 			mmie[1] = 16;
@@ -2277,7 +2285,7 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 	}
 
 	eth_random_addr(priv->mac_addr);
-	ether_addr_copy(wiphy->perm_addr, priv->mac_addr);
+	memcpy(wiphy->perm_addr, priv->mac_addr, ETH_ALEN);
 	return 0;
 }
 

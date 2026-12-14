@@ -541,7 +541,7 @@ static void wav500_sta_link_timer(struct timer_list *t)
 			    !time_after(now, s->last_notify + cooldown))
 				continue;
 			if (n < WAV500_MAX_STAS) {
-				ether_addr_copy(cand[n].mac, s->mac);
+				memcpy(cand[n].mac, s->mac, ETH_ALEN);
 				cand[n].vap_id = s->vap_id;
 				cand[n].sid = s->sid;
 				cand[n].last_tx = s->last_tx;

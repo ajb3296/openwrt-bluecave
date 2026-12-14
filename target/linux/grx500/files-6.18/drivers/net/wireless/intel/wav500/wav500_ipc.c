@@ -568,11 +568,11 @@ int wav500_load_cal(struct wav500_priv *priv)
 				 * against rtnl_lock.
 				 */
 				if (ndev && netif_running(ndev)) {
-					ether_addr_copy(priv->mac_addr, ndev->dev_addr);
+					memcpy(priv->mac_addr, ndev->dev_addr, ETH_ALEN);
 				} else {
 					memcpy(priv->mac_addr, cal_mac, ETH_ALEN);
-					ether_addr_copy(priv->wiphy->perm_addr,
-							priv->mac_addr);
+					memcpy(priv->wiphy->perm_addr,
+					       priv->mac_addr, ETH_ALEN);
 					if (ndev && rtnl_trylock()) {
 						if (!netif_running(ndev))
 							eth_hw_addr_set(ndev, priv->mac_addr);

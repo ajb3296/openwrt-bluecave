@@ -6,9 +6,9 @@ active_bank=A or active_bank=B on the kernel command line alongside UBI
 volume pairs kernelA/rootfsA and kernelB/rootfsB.
 
 Prefer the active bank's squashfs volume (rootfsA or rootfsB) when
-auto-creating ubiblock root devices and assigning ROOT_DEV, while
-falling back to a legacy shared "rootfs" volume when the per-bank
-volume is absent.
+auto-creating ubiblock root devices and assigning ROOT_DEV, falling back
+to a legacy shared "rootfs" volume or rootfsA/rootfsB when active_bank=
+is absent.
 
 --- a/drivers/mtd/ubi/block.c
 +++ b/drivers/mtd/ubi/block.c
@@ -16,7 +16,7 @@ volume is absent.
  /* Maximum length of the 'block=' parameter */
  #define UBIBLOCK_PARAM_LEN 63
  
-+static bool ubiblock_root_from_fallback;
++static u8 ubiblock_root_prio;
 +
 +static const char *ubiblock_active_bank_rootfs(void)
 +{
@@ -41,7 +41,7 @@ volume is absent.
  /* Maximum number of comma-separated items in the 'block=' parameter */
  #define UBIBLOCK_PARAM_COUNT 2
  
-@@ -433,12 +455,21 @@
+@@ -433,12 +455,26 @@
  		 dev->ubi_num, dev->vol_id, vi->name);
  	mutex_unlock(&devices_mutex);
  
@@ -51,25 +51,30 @@ volume is absent.
 -		pr_notice("ubiblock: device ubiblock%d_%d (%s) set to be root filesystem\n",
 -			  dev->ubi_num, dev->vol_id, vi->name);
 -		ROOT_DEV = MKDEV(gd->major, gd->first_minor);
-+	if (IS_ENABLED(CONFIG_MTD_ROOTFS_ROOT_DEV)) {
++	if (IS_ENABLED(CONFIG_MTD_ROOTFS_ROOT_DEV) &&
++	    (ROOT_DEV == 0 || ubiblock_root_prio > 0)) {
 +		const char *bank_root = ubiblock_active_bank_rootfs();
++		u8 prio = 0;
 +
-+		if (bank_root && !strcmp(vi->name, bank_root) &&
-+		    (ROOT_DEV == 0 || ubiblock_root_from_fallback)) {
++		if (bank_root && !strcmp(vi->name, bank_root))
++			prio = 3;
++		else if (!strcmp(vi->name, "rootfs"))
++			prio = 2;
++		else if (!bank_root &&
++			 (!strcmp(vi->name, "rootfsA") ||
++			  !strcmp(vi->name, "rootfsB")))
++			prio = 1;
++
++		if (prio > ubiblock_root_prio) {
 +			pr_notice("ubiblock: device ubiblock%d_%d (%s) set to be root filesystem\n",
 +				  dev->ubi_num, dev->vol_id, vi->name);
 +			ROOT_DEV = MKDEV(gd->major, gd->first_minor);
-+			ubiblock_root_from_fallback = false;
-+		} else if (!strcmp(vi->name, "rootfs") && ROOT_DEV == 0) {
-+			pr_notice("ubiblock: device ubiblock%d_%d (%s) set to be root filesystem\n",
-+				  dev->ubi_num, dev->vol_id, vi->name);
-+			ROOT_DEV = MKDEV(gd->major, gd->first_minor);
-+			ubiblock_root_from_fallback = true;
++			ubiblock_root_prio = prio;
 +		}
  	}
  
  	return 0;
-@@ -601,9 +632,11 @@
+@@ -601,9 +637,13 @@
  {
  	int ret, is_ubifs;
  	struct ubi_volume_desc *desc;
@@ -78,7 +83,9 @@ volume is absent.
  	if (strcmp(vi->name, "rootfs") &&
 -	    strcmp(vi->name, "fit"))
 +	    strcmp(vi->name, "fit") &&
-+	    !(bank_root && !strcmp(vi->name, bank_root)))
++	    !(bank_root && !strcmp(vi->name, bank_root)) &&
++	    !(!bank_root && (!strcmp(vi->name, "rootfsA") ||
++			     !strcmp(vi->name, "rootfsB"))))
  		return;
  
  	desc = ubi_open_volume(vi->ubi_num, vi->vol_id, UBI_READONLY);

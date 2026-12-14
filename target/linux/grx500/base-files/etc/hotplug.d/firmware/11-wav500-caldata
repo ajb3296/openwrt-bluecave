@@ -18,15 +18,15 @@ mtd="$(awk -F: '/"calibration"/{print $1; exit}' /proc/mtd 2>/dev/null)"
 tmp="/tmp/wav500-cal.$$"
 mkdir -p "$tmp" /lib/firmware/wav500
 
-dd if="/dev/${mtd}ro" bs=65536 count=4 2>/dev/null | \
-	tar -xzf - -C "$tmp" 2>/dev/null || true
-if [ -s "$tmp/wlanconfig.gz" ]; then
-	zcat "$tmp/wlanconfig.gz" 2>/dev/null | \
-		tar -xf - -C "$tmp" "$cal_file" 2>/dev/null || true
+tar -xzf - -C "$tmp" < "/dev/${mtd}ro" 2>/dev/null || true
+inner="$(find "$tmp" -type f -name 'wlanconfig.gz' 2>/dev/null | head -n 1)"
+if [ -n "$inner" ] && [ -s "$inner" ]; then
+	zcat "$inner" 2>/dev/null | tar -xf - -C "$tmp" 2>/dev/null || true
 fi
 
-if [ -s "$tmp/$cal_file" ]; then
-	cp "$tmp/$cal_file" "/lib/firmware/${FIRMWARE}.tmp" && \
+src="$(find "$tmp" -type f -name "$cal_file" 2>/dev/null | head -n 1)"
+if [ -n "$src" ] && [ -s "$src" ]; then
+	cp "$src" "/lib/firmware/${FIRMWARE}.tmp" && \
 	chmod 0644 "/lib/firmware/${FIRMWARE}.tmp" && \
 	mv "/lib/firmware/${FIRMWARE}.tmp" "/lib/firmware/$FIRMWARE"
 	rc=$?
