@@ -27,6 +27,7 @@
 #define GRX500_TS_RCU_DATA_REG		0x80104
 
 #define GRX500_TS_SOC_START		BIT(0)
+#define GRX500_TS_OVH_INT_EN		BIT(3)
 #define GRX500_TS_CH_SEL_MASK		GENMASK(10, 8)
 #define GRX500_TS_CH_SEL_1		BIT(8)
 #define GRX500_TS_EN_SHUNT		BIT(11)
@@ -45,6 +46,42 @@ struct grx500_thermal {
 	struct mutex lock;
 };
 
+/*
+ * One-time GRX500 thermal ADC initialization matching vendor ltq_grx500_init():
+ *   1. Clear SOC_START & TSOVH_INT_EN, put sensor in shunt (EN_SHUNT=1) -> 20 us
+ *   2. Power up sensor (EN_SHUNT=0) -> 160 us settling (TS spec)
+ *   3. Trigger initial dummy conversion (SOC_START=1) -> 100 us (5 TS_clk cycles)
+ *   4. Return to idle shunt state (SOC_START=0, EN_SHUNT=1)
+ */
+static int grx500_thermal_hw_init(struct grx500_thermal *priv)
+{
+	int ret;
+
+	ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
+				 GRX500_TS_SOC_START | GRX500_TS_OVH_INT_EN |
+				 GRX500_TS_EN_SHUNT,
+				 GRX500_TS_EN_SHUNT);
+	if (ret)
+		return ret;
+	usleep_range(20, 50);
+
+	ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
+				 GRX500_TS_EN_SHUNT, 0);
+	if (ret)
+		return ret;
+	usleep_range(160, 300);
+
+	ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
+				 GRX500_TS_SOC_START, GRX500_TS_SOC_START);
+	if (ret)
+		return ret;
+	usleep_range(100, 200);
+
+	return regmap_update_bits(priv->regmap, priv->ctrl_reg,
+				  GRX500_TS_EN_SHUNT | GRX500_TS_SOC_START,
+				  GRX500_TS_EN_SHUNT);
+}
+
 static int grx500_thermal_sample_once(struct grx500_thermal *priv, u32 *code_out)
 {
 	u32 val = 0;
@@ -52,25 +89,15 @@ static int grx500_thermal_sample_once(struct grx500_thermal *priv, u32 *code_out
 
 	mutex_lock(&priv->lock);
 
-	/* Ensure EN_SHUNT=1, SOC_START=0 first so any latched DATA_VALID=1
-	 * from the bootloader is cleared before powering up channel 1.
+	/* Vendor GRX500 normal-read sequence:
+	 * select channel 1, then clear EN_SHUNT and assert SOC_START in one write.
 	 */
 	ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
-				 GRX500_TS_CH_SEL_MASK | GRX500_TS_EN_SHUNT |
-				 GRX500_TS_SOC_START,
-				 GRX500_TS_CH_SEL_1 | GRX500_TS_EN_SHUNT);
-	if (!ret) {
-		udelay(10);
+				 GRX500_TS_CH_SEL_MASK, GRX500_TS_CH_SEL_1);
+	if (!ret)
 		ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
 					 GRX500_TS_EN_SHUNT | GRX500_TS_SOC_START,
-					 0);
-	}
-	if (!ret) {
-		udelay(50);
-		ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
-					 GRX500_TS_SOC_START,
 					 GRX500_TS_SOC_START);
-	}
 	if (!ret)
 		ret = regmap_read_poll_timeout(priv->regmap, priv->data_reg,
 					       val,
@@ -162,6 +189,11 @@ static int grx500_thermal_probe(struct platform_device *pdev)
 		priv->ctrl_reg = GRX500_TS_RCU_CTRL_REG;
 		priv->data_reg = GRX500_TS_RCU_DATA_REG;
 	}
+
+	ret = grx500_thermal_hw_init(priv);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to initialize thermal sensor\n");
 
 	tz = devm_thermal_of_zone_register(dev, 0, priv, &grx500_thermal_ops);
 	if (IS_ERR(tz))
