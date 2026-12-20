@@ -27,6 +27,7 @@
 #define GRX500_TS_RCU_DATA_REG		0x80104
 
 #define GRX500_TS_SOC_START		BIT(0)
+#define GRX500_TS_AVG_SEL		BIT(1)
 #define GRX500_TS_OVH_INT_EN		BIT(3)
 #define GRX500_TS_CH_SEL_MASK		GENMASK(10, 8)
 #define GRX500_TS_CH_SEL_1		BIT(8)
@@ -48,7 +49,7 @@ struct grx500_thermal {
 
 /*
  * One-time GRX500 thermal ADC initialization matching vendor ltq_grx500_init():
- *   1. Clear SOC_START & TSOVH_INT_EN, put sensor in shunt (EN_SHUNT=1) -> 20 us
+ *   1. Clear SOC_START, AVG_SEL & TSOVH_INT_EN, put sensor in shunt (EN_SHUNT=1) -> 20 us
  *   2. Power up sensor (EN_SHUNT=0) -> 160 us settling (TS spec)
  *   3. Trigger initial dummy conversion (SOC_START=1) -> 100 us (5 TS_clk cycles)
  *   4. Return to idle shunt state (SOC_START=0, EN_SHUNT=1)
@@ -58,8 +59,8 @@ static int grx500_thermal_hw_init(struct grx500_thermal *priv)
 	int ret;
 
 	ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
-				 GRX500_TS_SOC_START | GRX500_TS_OVH_INT_EN |
-				 GRX500_TS_EN_SHUNT,
+				 GRX500_TS_SOC_START | GRX500_TS_AVG_SEL |
+				 GRX500_TS_OVH_INT_EN | GRX500_TS_EN_SHUNT,
 				 GRX500_TS_EN_SHUNT);
 	if (ret)
 		return ret;
