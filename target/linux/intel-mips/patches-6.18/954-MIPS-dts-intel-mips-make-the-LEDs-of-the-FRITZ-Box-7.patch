@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roland Reinl <reinlroland+github@gmail.com>
+Date: Sun, 20 Dec 2026 19:15:53 +0000
+Subject: MIPS: dts: intel-mips: make the LEDs of the FRITZ!Box 7590 AX v2 work
+
+Only the power LED is lit on the FRITZ!Box 7590 AX v2, whatever
+brightness is set. It is active low, so it is also lit when nothing is
+ever shifted out. With the update rate of 10 Hz the registers of the
+LED controller hold the right values, but the periodic update from the
+controller's divided clock does not reach the lamps.
+
+Set the update rate to 0, so that the driver requests the update
+itself whenever an LED changes. This relies on the repeated update
+that "leds: lgm-sso: repeat the software update" adds, without which
+the lamps stay one change behind.
+
+On one FRITZ!Box 7590 AX v2 the green info LED then blinks with the
+timer trigger and stays lit when it is switched on.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Roland Reinl <reinlroland+github@gmail.com>
+
+diff --git a/arch/mips/boot/dts/intel-mips/seale_avm_fritz7590ax_v2.dts b/arch/mips/boot/dts/intel-mips/seale_avm_fritz7590ax_v2.dts
+index 216d29153d0d..622632b9afac 100644
+--- a/arch/mips/boot/dts/intel-mips/seale_avm_fritz7590ax_v2.dts
++++ b/arch/mips/boot/dts/intel-mips/seale_avm_fritz7590ax_v2.dts
+@@ -237,13 +237,13 @@ &pcie2 {
+  * this board's FPGA-less sub-revision.
+  *
+  * The die layer's 250 kHz update rate selects a timer outside the SSO block,
+- * which nothing in this kernel programs. Unless that timer already runs, no
+- * output word ever reaches the shift register. A 10 Hz rate is the fastest
+- * that selects the SSO block's own divided clock instead.
++ * which nothing in this kernel programs, and with the SSO block's own divided
++ * clock the lamps stay dark on this board as well. A rate of 0 makes the
++ * driver push the output word itself whenever a lamp changes.
+  */
+ &ssogpio {
+ 	intel,sso-shift-clk-frequency-hz = <3125000>;
+-	intel,sso-update-rate-hz = <10>;
++	intel,sso-update-rate-hz = <0>;
+ 
+ 	/*
+ 	 * The child must be named "ssoled", because the driver matches on
