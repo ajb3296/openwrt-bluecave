@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roland Reinl <reinlroland+github@gmail.com>
+Date: Mon, 21 Dec 2026 11:30:46 +0000
+Subject: clk: intel: grx500: register the TDM gate clock
+
+G_TDM_SHIFT and GCLK_TDM have been defined since the driver landed, but
+no INTEL_GATE() line consumed them, so a node asking for
+<&cgu GCLK_TDM> got -ENOENT. Register the gate (GSR1 bit 25), with
+CLK_IGNORE_UNUSED like the other gates. The bit agrees with the vendor
+tree, whose PMU table gates the TDM block with module-0 bit 25 and
+whose clkgate1 output list places "tdm" at the same position.
+
+The first consumer is the TDM/PCM block that carries the DECT chip's
+bus on the FRITZ!Box 7590 AX v2.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Roland Reinl <reinlroland+github@gmail.com>
+[grische: add grx500 to the subject prefix, correct -EINVAL to -ENOENT]
+Signed-off-by: Grische <github@grische.xyz>
+
+diff --git a/drivers/clk/intel/clk-grx500.c b/drivers/clk/intel/clk-grx500.c
+index 6e2c2559d94c..78a8ede5f754 100644
+--- a/drivers/clk/intel/clk-grx500.c
++++ b/drivers/clk/intel/clk-grx500.c
+@@ -146,6 +146,8 @@ static struct intel_clk_branch grx500_branch_clks[] __initdata = {
+ 		   G_GPTC2_SHIFT, GATE_CLK_HW, 0),
+ 	INTEL_GATE(GCLK_UART, "g_uart", NULL, CLK_IGNORE_UNUSED, GRX500_CLK_GSR1,
+ 		   G_UART_SHIFT, GATE_CLK_HW, 0),
++	INTEL_GATE(GCLK_TDM, "g_tdm", NULL, CLK_IGNORE_UNUSED, GRX500_CLK_GSR1,
++		   G_TDM_SHIFT, GATE_CLK_HW, 0),
+ 	INTEL_GATE(GCLK_PCIE0, "g_pcie0", NULL, CLK_IGNORE_UNUSED, GRX500_CLK_GSR2,
+ 		   G_PCIE0_SHIFT, GATE_CLK_HW, 0),
+ 	INTEL_GATE(GCLK_PCIE1, "g_pcie1", NULL, CLK_IGNORE_UNUSED, GRX500_CLK_GSR2,
