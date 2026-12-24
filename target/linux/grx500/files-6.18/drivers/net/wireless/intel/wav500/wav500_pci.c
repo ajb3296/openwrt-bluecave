@@ -215,6 +215,7 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 			priv->vifs[i]->vap_added = false;
 			priv->vifs[i]->vap_activated = false;
 			priv->vifs[i]->beacon_set = false;
+			priv->vifs[i]->wmm_set = false;
 			priv->vifs[i]->ap_started = false;
 			memset(priv->vifs[i]->key_valid, 0,
 			       sizeof(priv->vifs[i]->key_valid));
@@ -297,6 +298,8 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		if (ret) {
 			wav500_w32(priv, WAV500_IRQ_MASK, 0);
 			wav500_put_cpus_to_reset(priv);
+			if (priv->irq_requested)
+				synchronize_irq(priv->irq);
 			return ret;
 		}
 		WRITE_ONCE(priv->fw_ready, true);
@@ -757,6 +760,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	memset(priv->sta_by_sid, -1, sizeof(priv->sta_by_sid));
 	mutex_init(&priv->fw_boot_lock);
 	mutex_init(&priv->man_lock);
+	mutex_init(&priv->napi_lock);
 	init_completion(&priv->man_cfm);
 	INIT_WORK(&priv->radar_work, wav500_radar_work);
 	{

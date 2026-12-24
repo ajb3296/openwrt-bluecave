@@ -63,7 +63,7 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
  };
  
  static void pcie_update_bits(void __iomem *base, u32 ofs, u32 mask, u32 val)
-@@ -625,12 +655,202 @@
+@@ -625,12 +655,222 @@
  	.init = intel_pcie_rc_init,
  };
  
@@ -82,6 +82,9 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +	unsigned long flags;
 +	u32 val;
 +
++	if (d->hwirq >= XRX500_MSI_MAX_IRQS)
++		return;
++
 +	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
 +	val = readl(pcie->msi.pic + d->hwirq * 4);
 +	val |= XRX500_MSI_PIC_INT_DISABLE;
@@ -96,6 +99,9 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +	struct intel_pcie *pcie = dev_get_drvdata(to_dw_pcie_from_pp(pp)->dev);
 +	unsigned long flags;
 +	u32 val;
++
++	if (d->hwirq >= XRX500_MSI_MAX_IRQS)
++		return;
 +
 +	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
 +	val = readl(pcie->msi.pic + d->hwirq * 4);
@@ -112,11 +118,18 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +	struct intel_pcie *pcie = dev_get_drvdata(to_dw_pcie_from_pp(pp)->dev);
 +	u32 hwirq = d->hwirq;
 +	u32 data_val = XRX500_MSI_BASE_DATA + hwirq;
-+	u32 entry = (hwirq << XRX500_MSI_PIC_INT_LINE_SHIFT) |
-+		    (((pcie->msi.phy_base >> 12) & XRX500_MSI_PIC_MSG_ADDR_MASK) <<
-+		     XRX500_MSI_PIC_MSG_ADDR_SHIFT) |
-+		    data_val;
++	u32 entry;
 +	unsigned long flags;
++
++	if (hwirq >= XRX500_MSI_MAX_IRQS) {
++		memset(msg, 0, sizeof(*msg));
++		return;
++	}
++
++	entry = (hwirq << XRX500_MSI_PIC_INT_LINE_SHIFT) |
++		(((pcie->msi.phy_base >> 12) & XRX500_MSI_PIC_MSG_ADDR_MASK) <<
++		 XRX500_MSI_PIC_MSG_ADDR_SHIFT) |
++		data_val;
 +
 +	msg->address_hi = 0;
 +	msg->address_lo = (u32)pcie->msi.phy_base;
@@ -192,7 +205,14 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +static void intel_pcie_xrx500_msi_exit(void *data)
 +{
 +	struct intel_pcie *pcie = data;
++	unsigned long flags;
 +	int i;
++
++	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
++	for (i = 0; i < XRX500_MSI_PIC_TABLE_SZ; i++)
++		writel(XRX500_MSI_PIC_INT_DISABLE, pcie->msi.pic + i * 4);
++	(void)readl(pcie->msi.pic);
++	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
 +
 +	for (i = 0; i < XRX500_MSI_MAX_IRQS; i++) {
 +		if (pcie->msi.slots[i].gic_irq > 0)

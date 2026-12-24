@@ -299,6 +299,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 							vif->vap_added = false;
 							vif->vap_activated = false;
 							vif->beacon_set = false;
+							vif->wmm_set = false;
 							vif->ap_started = false;
 							memset(vif->key_valid, 0,
 							       sizeof(vif->key_valid));
@@ -1062,15 +1063,16 @@ void wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id)
 	struct wav500_vif *vif =
 		(vap_id < WAV500_MAX_VAPS) ? priv->vifs[vap_id] : NULL;
 	bool was_activated = vif ? vif->vap_activated : false;
-	bool was_beaconing = vif ? vif->beacon_set : false;
+	bool was_traffic_active = vif ? (vif->beacon_set && vif->wmm_set) : false;
 	bool was_added = vif ? vif->vap_added : false;
 
 	if (was_activated && priv->fw_ready) {
-		/* WAV500 UMAC stalls on STOP_VAP_TRAFFIC for a VAP that never
-		 * had a beacon template programmed (e.g., scan/CAC pre-activated
-		 * VAP); only stop traffic when beaconing was actually started.
+		/* WAV500 UMAC stalls on STOP_VAP_TRAFFIC for a VAP whose traffic
+		 * was never activated in FW (vendor flag 0x584 set by SET_WMM +
+		 * beacon template); skip STOP_VAP_TRAFFIC on scan/CAC pre-activated
+		 * VAPs.
 		 */
-		if (was_beaconing)
+		if (was_traffic_active)
 			wav500_umi_stop_vap_traffic(priv, vap_id);
 		if (priv->fw_ready)
 			wav500_umi_remove_vap(priv, vap_id);
@@ -1078,6 +1080,7 @@ void wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id)
 	if (vif) {
 		vif->vap_activated = false;
 		vif->beacon_set = false;
+		vif->wmm_set = false;
 		memset(vif->key_valid, 0, sizeof(vif->key_valid));
 	}
 
@@ -1567,6 +1570,12 @@ int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id)
 	u8 rsp[0x22] = { };
 	int i, ret;
 
+	/* Vendor UMI_SET_WMM_PARAMETERS_REQ (0x040a): byte 0 is vapId.
+	 * Programming WMM on a VAP activates its traffic path in FW (vendor
+	 * flag 0x584), which is also required for STOP_VAP_TRAFFIC(vap_id)
+	 * to complete without timing out on secondary VAPs (vap_id >= 1).
+	 */
+	req[0] = vap_id;
 	for (i = 0; i < 4; i++) {
 		u8 *p = &req[2 + i * 8];
 
@@ -1579,10 +1588,14 @@ int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id)
 	}
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_WMM_REQ, vap_id,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
-	if (ret)
-		dev_warn(dev, "UMI SET_WMM (0x040a) failed: %d\n", ret);
-	else
-		dev_info(dev, "UMI SET_WMM (0x040a) cfm: ok\n");
+	if (ret) {
+		dev_warn(dev, "UMI SET_WMM (0x040a, vap=%u) failed: %d\n",
+			 vap_id, ret);
+	} else {
+		if (vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id])
+			priv->vifs[vap_id]->wmm_set = true;
+		dev_info(dev, "UMI SET_WMM (0x040a, vap=%u) cfm: ok\n", vap_id);
+	}
 	return ret;
 }
 
@@ -1878,7 +1891,8 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 err_rollback:
 	if (activated_vap) {
 		if (priv->fw_ready) {
-			if (priv->vifs[0] && priv->vifs[0]->beacon_set)
+			if (priv->vifs[0] && priv->vifs[0]->beacon_set &&
+			    priv->vifs[0]->wmm_set)
 				wav500_umi_stop_vap_traffic(priv, 0);
 			if (priv->fw_ready)
 				wav500_umi_remove_vap(priv, 0);
@@ -1886,6 +1900,7 @@ err_rollback:
 		if (priv->vifs[0]) {
 			priv->vifs[0]->vap_activated = false;
 			priv->vifs[0]->beacon_set = false;
+			priv->vifs[0]->wmm_set = false;
 		}
 	}
 	if (added_vap) {

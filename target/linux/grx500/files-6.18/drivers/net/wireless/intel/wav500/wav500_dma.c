@@ -848,9 +848,30 @@ void wav500_dma_stop_watchdog(struct wav500_priv *priv)
 
 void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 {
+	unsigned long flags;
+
 	wav500_dma_stop_watchdog(priv);
-	priv->dp_irq_enabled = false;
-	priv->dp_inited = false;
+
+	/* Serialize dp_inited=false against concurrent TX/BSS-TX submitters
+	 * and drain any in-flight NAPI poll before freeing DMA rings/pools.
+	 */
+	spin_lock_irqsave(&priv->tx_lock, flags);
+	WRITE_ONCE(priv->dp_irq_enabled, false);
+	WRITE_ONCE(priv->dp_inited, false);
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
+
+	spin_lock_bh(&priv->dp_lock);
+	spin_unlock_bh(&priv->dp_lock);
+
+	/* napi_synchronize() loops forever while NAPI_STATE_SCHED is held by
+	 * a disabled NAPI (after netif_napi_add() or napi_disable()); only
+	 * synchronize while open_vifs > 0 (NAPI enabled) under napi_lock.
+	 */
+	mutex_lock(&priv->napi_lock);
+	if (priv->napi_dev && priv->open_vifs > 0)
+		napi_synchronize(&priv->napi);
+	mutex_unlock(&priv->napi_lock);
+
 	{
 		u32 i;
 
@@ -1874,7 +1895,7 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	int rx_work = 0;
 	u32 total_work;
 
-	if (!priv->dp_inited) {
+	if (!READ_ONCE(priv->dp_inited)) {
 		napi_complete_done(napi, 0);
 		return 0;
 	}
@@ -1951,6 +1972,10 @@ static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
 	}
 
 	spin_lock_bh(&priv->dp_lock);
+	if (!READ_ONCE(priv->dp_inited) || !ring->buf_pool) {
+		spin_unlock_bh(&priv->dp_lock);
+		return -ENODEV;
+	}
 	slot = find_first_zero_bit(ring->in_use, ring->count);
 	if (slot >= ring->count) {
 		spin_unlock_bh(&priv->dp_lock);
@@ -2065,6 +2090,11 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		return -ENOMEM;
 
 	spin_lock_irqsave(&priv->tx_lock, flags);
+	if (!READ_ONCE(priv->dp_inited)) {
+		spin_unlock_irqrestore(&priv->tx_lock, flags);
+		dma_unmap_single(&priv->pdev->dev, dma, skb_len, DMA_TO_DEVICE);
+		return -ENODEV;
+	}
 	if (ring->in_use_cnt >= ring->count) {
 		slot = ring->count;
 	} else {

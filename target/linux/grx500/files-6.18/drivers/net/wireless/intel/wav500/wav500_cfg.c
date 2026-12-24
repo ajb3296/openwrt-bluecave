@@ -162,12 +162,14 @@ static int wav500_ndo_open(struct net_device *ndev)
 	struct wav500_vif *vif = netdev_priv(ndev);
 	struct wav500_priv *priv = vif->priv;
 
+	mutex_lock(&priv->napi_lock);
 	if (priv->open_vifs == 0) {
 		napi_enable(&priv->napi);
-		if (priv->dp_irq_enabled)
+		if (READ_ONCE(priv->dp_irq_enabled))
 			napi_schedule(&priv->napi);
 	}
 	priv->open_vifs++;
+	mutex_unlock(&priv->napi_lock);
 	netif_start_queue(ndev);
 	return 0;
 }
@@ -178,8 +180,10 @@ static int wav500_ndo_stop(struct net_device *ndev)
 	struct wav500_priv *priv = vif->priv;
 
 	netif_stop_queue(ndev);
+	mutex_lock(&priv->napi_lock);
 	if (priv->open_vifs > 0 && --priv->open_vifs == 0)
 		napi_disable(&priv->napi);
+	mutex_unlock(&priv->napi_lock);
 	return 0;
 }
 
@@ -487,7 +491,9 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 			goto err_rollback;
 	}
 
-	wav500_umi_set_wmm_default(priv, vif->vap_id);
+	ret = wav500_umi_set_wmm_default(priv, vif->vap_id);
+	if (ret)
+		goto err_rollback;
 	ret = wav500_umi_set_bss(priv, vif->vap_id);
 	if (ret)
 		goto err_rollback;
@@ -502,13 +508,14 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 err_rollback:
 	if (activated_vap) {
 		if (priv->fw_ready) {
-			if (vif->beacon_set)
+			if (vif->beacon_set && vif->wmm_set)
 				wav500_umi_stop_vap_traffic(priv, vif->vap_id);
 			if (priv->fw_ready)
 				wav500_umi_remove_vap(priv, vif->vap_id);
 		}
 		vif->vap_activated = false;
 		vif->beacon_set = false;
+		vif->wmm_set = false;
 	}
 	if (added_vap) {
 		if (priv->fw_ready)

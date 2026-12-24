@@ -156,6 +156,7 @@ struct wav500_vif {
 	bool vap_added;
 	bool vap_activated;
 	bool beacon_set;
+	bool wmm_set;
 	bool ap_started;
 	void *beacon_buf;
 	dma_addr_t beacon_dma;
@@ -207,6 +208,7 @@ struct wav500_priv {
 	struct net_device *napi_dev;
 	struct wav500_vif *primary_vif;
 	struct wav500_vif *vifs[WAV500_MAX_VAPS];
+	struct mutex napi_lock;
 	u8 open_vifs;
 	void __iomem *bar0;
 	resource_size_t bar0_len;
