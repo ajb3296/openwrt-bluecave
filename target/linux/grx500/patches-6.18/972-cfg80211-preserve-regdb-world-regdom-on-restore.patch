@@ -1,0 +1,63 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] wifi: cfg80211: preserve regdb world regdom across cached restore
+
+When all wireless interfaces go down (e.g. "wifi down"), cfg80211 calls
+restore_regulatory_settings(false, true). Its initial
+reset_regdomains(true, &world_regdom) frees the dynamic
+cfg80211_world_regdom loaded from /lib/firmware/regulatory.db and resets
+it back to the compiled-in fallback &world_regdom (which marks 5170-5250
+MHz PASSIVE-SCAN / NO_IR). The subsequent cached restore branch then
+re-applies that stale fallback instead of the regulatory.db "00" rules,
+preventing 5 GHz APs without an explicit country code from restarting on
+"wifi up".
+
+Copy cfg80211_world_regdom before reset_regdomains() when cached=true
+and reinstall it via update_world_regdomain() in the cached restore
+branch (freeing the copy if the non-cached fallback path is taken).
+
+--- a/net/wireless/reg.c
++++ b/net/wireless/reg.c
+@@ -3482,6 +3482,7 @@
+ 	struct reg_beacon *reg_beacon, *btmp;
+ 	LIST_HEAD(tmp_reg_req_list);
+ 	struct cfg80211_registered_device *rdev;
++	const struct ieee80211_regdomain *saved_world = NULL;
+ 
+ 	ASSERT_RTNL();
+ 
+@@ -3497,6 +3498,13 @@
+ 	}
+ 	spin_unlock(&reg_indoor_lock);
+ 
++	if (cached && cfg80211_world_regdom &&
++	    cfg80211_world_regdom != &world_regdom) {
++		saved_world = reg_copy_regd(cfg80211_world_regdom);
++		if (IS_ERR(saved_world))
++			saved_world = NULL;
++	}
++
+ 	reset_regdomains(true, &world_regdom);
+ 	restore_alpha2(alpha2, reset_user);
+ 
+@@ -3536,7 +3544,12 @@
+ 
+ 	if (cached && (!is_an_alpha2(alpha2) ||
+ 		       !IS_ERR_OR_NULL(cfg80211_user_regdom))) {
+-		reset_regdomains(false, cfg80211_world_regdom);
++		if (saved_world) {
++			update_world_regdomain(saved_world);
++			saved_world = NULL;
++		} else {
++			reset_regdomains(false, cfg80211_world_regdom);
++		}
+ 		update_all_wiphy_regulatory(NL80211_REGDOM_SET_BY_CORE);
+ 		print_regdomain(get_cfg80211_regdom());
+ 		nl80211_send_reg_change_event(&core_request_world);
+@@ -3559,6 +3572,7 @@
+ 				   REGD_SOURCE_CACHED);
+ 		}
+ 	} else {
++		kfree(saved_world);
+ 		regulatory_hint_core(world_alpha2);
+ 
+ 		/*

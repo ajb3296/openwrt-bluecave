@@ -376,7 +376,9 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	     (!READ_ONCE(priv->radio_on) || !READ_ONCE(priv->calibrated))) ||
 	    ((msg_id == WAV500_UMI_MAN_SET_ANTENNAS_REQ ||
 	      msg_id == WAV500_UMI_MAN_SET_TX_PWR_LIM) &&
-	     !READ_ONCE(priv->radio_on))) {
+	     !READ_ONCE(priv->radio_on)) ||
+	    (msg_id == WAV500_UMI_MAN_SET_TPC_CFG_REQ &&
+	     !READ_ONCE(priv->radio_on) && READ_ONCE(priv->calibrated))) {
 		mutex_unlock(&priv->man_lock);
 		return -ENODATA;
 	}
@@ -1225,7 +1227,8 @@ int wav500_umi_set_tpc_config(struct wav500_priv *priv, int max_pwr_dbm)
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_TPC_CFG_REQ, 0,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
 	if (ret) {
-		dev_err(dev, "UMI SET_TPC_CFG (0x044f) failed: %d\n", ret);
+		if (ret != -ENODATA)
+			dev_err(dev, "UMI SET_TPC_CFG (0x044f) failed: %d\n", ret);
 		return ret;
 	}
 	priv->cur_txpower_dbm = max_pwr_dbm;

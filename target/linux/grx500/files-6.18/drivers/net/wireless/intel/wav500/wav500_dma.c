@@ -516,14 +516,6 @@ static struct wav500_vif *wav500_vif_by_vap(struct wav500_priv *priv, u8 vap_id)
 	return vif ?: READ_ONCE(priv->primary_vif);
 }
 
-static struct net_device *wav500_vif_ndev_by_vap(struct wav500_priv *priv,
-						 u8 vap_id)
-{
-	struct wav500_vif *vif = wav500_vif_by_vap(priv, vap_id);
-
-	return vif ? vif->ndev : NULL;
-}
-
 static void wav500_link_wd_work(struct work_struct *w)
 {
 	struct wav500_priv *priv = container_of(w, struct wav500_priv, link_wd_work);
@@ -606,7 +598,17 @@ static void wav500_link_wd_work(struct work_struct *w)
 			}
 		}
 
-		ndev = wav500_vif_ndev_by_vap(priv, c->vap_id);
+		ndev = NULL;
+		rcu_read_lock();
+		if (c->vap_id < WAV500_MAX_VAPS) {
+			struct wav500_vif *vif = READ_ONCE(priv->vifs[c->vap_id]);
+
+			if (vif && READ_ONCE(vif->ap_started) && vif->ndev) {
+				ndev = vif->ndev;
+				dev_hold(ndev);
+			}
+		}
+		rcu_read_unlock();
 		if (!ndev)
 			continue;
 
@@ -632,6 +634,7 @@ static void wav500_link_wd_work(struct work_struct *w)
 						   c->last_rx, c->last_notify,
 						   ndev, now);
 		cfg80211_cqm_pktloss_notify(ndev, c->mac, 0, GFP_KERNEL);
+		dev_put(ndev);
 	}
 
 done:

@@ -2252,9 +2252,10 @@ static void wav500_reg_notifier(struct wiphy *wiphy,
 	dev_info(&priv->pdev->dev, "regdom updated: %.2s dfs_region=%u\n",
 		 request->alpha2, request->dfs_region);
 
-	if (priv->fw_ready && READ_ONCE(priv->radio_on) && priv->op_freq) {
+	if (READ_ONCE(priv->fw_ready) && READ_ONCE(priv->radio_on) &&
+	    READ_ONCE(priv->op_freq)) {
 		struct ieee80211_channel *ch =
-			ieee80211_get_channel(wiphy, priv->op_freq);
+			ieee80211_get_channel(wiphy, READ_ONCE(priv->op_freq));
 
 		if (ch && ch->max_power > 0)
 			wav500_umi_set_tpc_config(priv, ch->max_power);
