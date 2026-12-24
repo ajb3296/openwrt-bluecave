@@ -116,7 +116,9 @@ struct wav500_sta_entry {
 	unsigned long connected_jiffies;
 	unsigned long last_rx;
 	unsigned long last_tx;
+	unsigned long tx_no_rx_since;
 	unsigned long last_notify;
+	u32 tx_pkts_since_rx;
 	struct u64_stats_sync rx_syncp;
 	struct u64_stats_sync tx_syncp;
 	u64_stats_t rx_bytes;
@@ -152,6 +154,7 @@ struct wav500_vif {
 	struct wav500_priv *priv;
 	u8 vap_id;
 	bool vap_added;
+	bool vap_activated;
 	bool ap_started;
 	void *beacon_buf;
 	dma_addr_t beacon_dma;
@@ -229,6 +232,7 @@ struct wav500_priv {
 	int irq;
 	bool irq_requested;
 	bool pre_activated;
+	bool hdk_configured;
 	bool calibrated;
 	void *cal_buf;
 	dma_addr_t cal_dma;
@@ -273,14 +277,14 @@ struct wav500_priv {
 	bool cac_active;
 	/* cfg80211 scan: FW SET_CHAN sweep, results routed via inform_bss. */
 	struct cfg80211_scan_request *scan_req;
-	struct delayed_work scan_work;
+	struct wiphy_delayed_work scan_work;
 	bool scanning;
 	bool scan_aborted;
 	u32 scan_chan_idx;
 	u32 scan_inform_count;
 	struct wav500_chan_survey survey[WAV500_MAX_SURVEY_CHANS];
 	/* CoC (Code of Conduct) dynamic antenna power-save (4x4 <-> 1x1) */
-	struct delayed_work coc_work;
+	struct wiphy_delayed_work coc_work;
 	bool coc_enabled;
 	u8 cur_tx_ant;
 	u8 cur_rx_ant;
@@ -311,6 +315,20 @@ struct wav500_priv {
 	struct timer_list sta_link_timer;
 	bool sta_link_timer_on;
 	bool poll_work_on;
+	struct work_struct link_wd_work;
+	bool link_wd_work_on;
+	struct {
+		u8 mac[ETH_ALEN] __aligned(2);
+		u8 vap_id;
+		u16 sid;
+		unsigned long last_tx;
+		unsigned long last_rx;
+		unsigned long last_notify;
+		unsigned long tx_no_rx_since;
+		u32 tx_pkts_since_rx;
+	} link_wd_cand[WAV500_MAX_STAS];
+	int link_wd_cand_cnt;
+	u8 napi_empty_polls;
 	/* Gated diagnostics state (only touched when sta_link_debug=1). */
 	struct wav500_mgmt_evt mgmt_log[WAV500_MGMT_LOG_N];
 	u32 mgmt_log_head;
@@ -367,6 +385,9 @@ int wav500_umi_hdk_config(struct wav500_priv *priv, u8 ch_mode,
 			  u32 offline_mask, u32 online_mask);
 int wav500_umi_set_radio_mode(struct wav500_priv *priv, bool enable);
 int wav500_umi_vap_db_op(struct wav500_priv *priv, u8 vap_id, bool add);
+int wav500_umi_stop_vap_traffic(struct wav500_priv *priv, u8 vap_id);
+int wav500_umi_remove_vap(struct wav500_priv *priv, u8 vap_id);
+void wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id);
 int wav500_umi_enable_radar(struct wav500_priv *priv, bool enable);
 int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 			u32 center_freq);
@@ -407,6 +428,7 @@ int wav500_boot_fw(struct wav500_priv *priv);
 
 /* wav500_dma.c */
 int wav500_dma_init_rings(struct wav500_priv *priv);
+void wav500_dma_stop_watchdog(struct wav500_priv *priv);
 void wav500_dma_cleanup_rings(struct wav500_priv *priv);
 void wav500_dma_enable_irqs(struct wav500_priv *priv);
 int wav500_napi_poll(struct napi_struct *napi, int budget);
@@ -438,5 +460,6 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv);
 int wav500_cfg_register_primary_vif(struct wav500_priv *priv);
 void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv);
 void wav500_survey_record_rx(struct wav500_priv *priv, u32 freq, int rssi_dbm);
+bool wav500_any_ap_started(struct wav500_priv *priv);
 
 #endif /* _WAV500_H_ */

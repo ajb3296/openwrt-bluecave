@@ -137,6 +137,15 @@ bluecave_prepare_ubi() {
 	return 0
 }
 
+bluecave_reset_rootfs_data() {
+	local ubidev="$1"
+
+	if [ -n "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
+		ubirmvol "/dev/$ubidev" -N rootfs_data || return 1
+	fi
+	bluecave_create_rootfs_data "$ubidev"
+}
+
 bluecave_upgrade_tar() {
 	local tar_file="$1"
 	local cmd="${2:-cat}"
@@ -169,16 +178,6 @@ bluecave_upgrade_tar() {
 		ubiupdatevol "/dev/$root_ubivol" -s "$rootfs_length" - || return 1
 	$cmd < "$tar_file" | tar xOf - "$board_dir/kernel" | \
 		ubiupdatevol "/dev/$kern_ubivol" -s "$kernel_length" - || return 1
-
-	# On factory-reset upgrades (-n), drop rootfs_data only after the new
-	# bank volumes are safely written; recreate it if absent (or reset).
-	if [ ! -f /tmp/sysupgrade.tgz ] &&
-	   [ -n "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
-		ubirmvol "/dev/$ubidev" -N rootfs_data || return 1
-	fi
-	if [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
-		bluecave_create_rootfs_data "$ubidev" || return 1
-	fi
 	return 0
 }
 
@@ -220,10 +219,25 @@ platform_do_upgrade() {
 				next_chk=1
 			fi
 
+			local ubidev="$(nand_find_ubi "$CI_UBIPART")"
 			if bluecave_upgrade_tar "$1" "$cmd" &&
 			   fw_setenv update_chk "$next_chk"; then
-				sync
-				nand_do_upgrade_success
+				# Always recreate a clean rootfs_data after flashing
+				# and bank-switch arming succeed so stale overlay
+				# files from the previous firmware never shadow the
+				# new squashfs; nand_do_upgrade_success() then
+				# restores /tmp/sysupgrade.tgz when preserving config.
+				if bluecave_reset_rootfs_data "$ubidev"; then
+					sync
+					nand_do_upgrade_success
+				fi
+			fi
+			# If rootfs_data was reclaimed early for space before an
+			# abort, recreate it and restore config for the old bank.
+			if [ -n "$ubidev" ] &&
+			   [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
+				bluecave_create_rootfs_data "$ubidev" && \
+					nand_do_restore_config
 			fi
 			nand_do_upgrade_failed
 		else

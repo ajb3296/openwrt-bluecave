@@ -200,10 +200,13 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 
 	priv->fw_ready = false;
 	priv->pre_activated = false;
+	priv->hdk_configured = false;
 	priv->calibrated = false;
+	priv->napi_empty_polls = 0;
 	for (i = 0; i < WAV500_MAX_VAPS; i++) {
 		if (priv->vifs[i]) {
 			priv->vifs[i]->vap_added = false;
+			priv->vifs[i]->vap_activated = false;
 			priv->vifs[i]->ap_started = false;
 		}
 	}
@@ -310,17 +313,35 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 			return ret;
 		}
 		wav500_load_cal(priv);
-		wav500_umi_hw_dep_cfg(priv, priv->xtal_val ? priv->xtal_val : 0x8c);
+		ret = wav500_umi_hw_dep_cfg(priv, priv->xtal_val ? priv->xtal_val : 0x8c);
+		if (ret) {
+			dev_err(dev, "HW_DEP_CFG failed (%d), aborting FW boot\n", ret);
+			goto err_fw_init;
+		}
 		ret = wav500_load_progmodel(priv,
 			priv->is_5ghz ?
 			"wav500/ProgModel_gen5b_A.bin" :
 			"wav500/ProgModel_gen5b_BG_wrx5xx.bin");
-		if (ret)
-			dev_warn(dev, "ProgModel load returned %d\n", ret);
+		if (ret) {
+			dev_err(dev, "ProgModel load failed (%d), aborting FW boot\n", ret);
+			goto err_fw_init;
+		}
 		wav500_umi_send_rssi_cal(priv);
-		if (load_psdb)
-			wav500_load_psdb(priv);
+		if (load_psdb) {
+			ret = wav500_load_psdb(priv);
+			if (ret) {
+				dev_err(dev, "PSD.bin load failed (%d), aborting FW boot\n", ret);
+				goto err_fw_init;
+			}
+		}
 		return 0;
+
+err_fw_init:
+		WRITE_ONCE(priv->fw_ready, false);
+		wav500_w32(priv, WAV500_IRQ_MASK, 0);
+		wav500_put_cpus_to_reset(priv);
+		wav500_dma_cleanup_rings(priv);
+		return ret;
 	}
 
 	dev_err(dev,
@@ -402,6 +423,8 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 	{
 		struct wav500_dp_ring *r = &priv->bss_tx_ring;
 		struct wav500_dp_ring *d = &priv->tx_ring;
+		struct wav500_dp_ring *rx = &priv->rx_ring;
+		struct wav500_dp_ring *brx = &priv->bss_rx_ring;
 		struct wav500_vif *pvif = READ_ONCE(priv->primary_vif);
 		u32 r_read = READ_ONCE(r->read_idx);
 		u32 d_read = READ_ONCE(d->read_idx);
@@ -409,6 +432,9 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 		u32 own = (r->hds && r_read < r->count) ?
 			(le32_to_cpu(r->hds[r_read].w[3]) >> 31) & 1U : 0;
 		u32 dgh = d->get_hds_off ? wav500_r32(priv, d->get_hds_off) : 0;
+		u32 rxgh = rx->get_hds_off ? wav500_r32(priv, rx->get_hds_off) : 0;
+		u32 brxgh = brx->get_hds_off ? wav500_r32(priv, brx->get_hds_off) : 0;
+		u32 irq_stat = wav500_r32(priv, WAV500_IRQ_STATUS);
 		u32 dhead_own = (d->hds && d_read < d->count) ?
 			(le32_to_cpu(d->hds[d_read].w[3]) >> 31) & 1U : 0;
 		unsigned int d_own_count = 0;
@@ -420,11 +446,12 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 					(le32_to_cpu(d->hds[di].w[3]) >> 31) & 1U;
 
 		return sysfs_emit(buf,
-			"ready=%d chi_magic=0x%08x irqs=%u rx_mgmt=%u tx_mgmt=%u rx_data=%u tx_data=%u\n"
+			"ready=%d chi_magic=0x%08x irqs=%u irq_stat=0x%x rx_mgmt=%u tx_mgmt=%u rx_data=%u tx_data=%u\n"
 			"bss_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u db=0x%x gh_off=0x%x\n"
-			"data_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u own_bm=%u qstop=%d done=%u\n",
+			"data_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u own_bm=%u qstop=%d done=%u\n"
+			"rx: data_get_hds=%u bss_get_hds=%u\n",
 			READ_ONCE(priv->fw_ready), priv->chi_magic_seen, priv->irq_count,
-			priv->rx_mgmt_count, priv->tx_mgmt_count,
+			irq_stat, priv->rx_mgmt_count, priv->tx_mgmt_count,
 			priv->rx_data_count, priv->tx_data_count,
 			gh, READ_ONCE(r->write_idx), r_read,
 			bitmap_weight(r->in_use, r->count), r->count, own,
@@ -433,7 +460,7 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 			bitmap_weight(d->in_use, d->count), d->count, dhead_own,
 			d_own_count,
 			(pvif && pvif->ndev) ? netif_queue_stopped(pvif->ndev) : -1,
-			priv->tx_done_count);
+			priv->tx_done_count, rxgh, brxgh);
 	}
 }
 static ssize_t test_ap_store(struct device *dev, struct device_attribute *attr,
@@ -633,7 +660,8 @@ static int wav500_tz_get_temp(struct thermal_zone_device *tz, int *temp)
 	s32 t[3] = { 0, 0, 0 };
 	int ret;
 
-	if (!priv->fw_ready || !priv->radio_on)
+	if (!READ_ONCE(priv->fw_ready) || !READ_ONCE(priv->radio_on) ||
+	    !READ_ONCE(priv->calibrated))
 		return -EAGAIN;
 
 	ret = wav500_umi_get_temperature(priv, t);
@@ -873,7 +901,10 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	pci_free_irq_vectors(pdev);
 	WRITE_ONCE(priv->fw_ready, false);
 	wav500_put_cpus_to_reset(priv);
+	wav500_dma_stop_watchdog(priv);
+	wiphy_lock(priv->wiphy);
 	wav500_coc_stop(priv);
+	wiphy_unlock(priv->wiphy);
 	wav500_cfg_unregister_primary_vif(priv);
 	wiphy_unregister(priv->wiphy);
 	wav500_dma_cleanup_rings(priv);
