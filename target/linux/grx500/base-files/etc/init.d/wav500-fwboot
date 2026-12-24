@@ -28,9 +28,10 @@ extract_caldata() {
 		[ -s "/lib/firmware/wav500/$f" ] && continue
 		src="$(find "$tmp" -type f -name "$f" 2>/dev/null | head -n 1)"
 		if [ -n "$src" ] && [ -s "$src" ]; then
-			cp "$src" "/lib/firmware/wav500/${f}.tmp" && \
-			chmod 0644 "/lib/firmware/wav500/${f}.tmp" && \
-			mv "/lib/firmware/wav500/${f}.tmp" "/lib/firmware/wav500/$f"
+			cp "$src" "/lib/firmware/wav500/${f}.tmp.$$" && \
+			chmod 0644 "/lib/firmware/wav500/${f}.tmp.$$" && \
+			mv "/lib/firmware/wav500/${f}.tmp.$$" "/lib/firmware/wav500/$f"
+			rm -f "/lib/firmware/wav500/${f}.tmp.$$"
 		fi
 	done
 

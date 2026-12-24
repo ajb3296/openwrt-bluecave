@@ -25,15 +25,25 @@ skb_copy_bits(), and zero-pad short frames directly in the segment buffer.
  	if (XRX500_CBM_TX_OFFSET + total > XRX500_CBM_STD_SEG_SIZE)
  		goto drop;
  
-@@ -1727,7 +1718,13 @@
+@@ -1727,7 +1718,23 @@
  	}
  	local_irq_restore(flags);
  
 -	memcpy(buf + XRX500_CBM_TX_OFFSET, skb->data, skb->len);
-+	if (skb_is_nonlinear(skb))
-+		skb_copy_bits(skb, 0, buf + XRX500_CBM_TX_OFFSET, skb->len);
-+	else
++	if (skb_is_nonlinear(skb)) {
++		if (unlikely(skb_copy_bits(skb, 0, buf + XRX500_CBM_TX_OFFSET,
++					   skb->len))) {
++			local_irq_save(flags);
++			pid = raw_smp_processor_id();
++			if (pid >= CBM_CPU_PORT_NUM)
++				pid = 0;
++			xrx500_cbm_seg_put(priv, pid, seg_pa);
++			local_irq_restore(flags);
++			goto drop;
++		}
++	} else {
 +		memcpy(buf + XRX500_CBM_TX_OFFSET, skb->data, skb->len);
++	}
 +	if (skb->len < XRX500_CBM_MIN_FRAME)
 +		memset(buf + XRX500_CBM_TX_OFFSET + skb->len, 0,
 +		       XRX500_CBM_MIN_FRAME - skb->len);

@@ -1,0 +1,51 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: fix HDMA dma_chan_off locking/timeout and CBM pool alignment check
+
+1. hdma.c dma_chan_off(): hold pctrl->ctrl_lock while polling DMA_CCTRL
+   so concurrent channel operations cannot switch DMA_CS away from pch->nr,
+   and loop while (i > 0 && ...) / check (i == 0 && (reg & DMA_CCTRL_ON))
+   so real DMA halt timeouts are properly reported.
+2. xrx500-cbm.c xrx500_cbm_pool_get(): verify pool->segs >= 2 AFTER
+   subtracting alignment shift so fsqm_arm() can never underflow maxlsa = segs - 2.
+
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1395,18 +1395,19 @@ static void dma_chan_off(struct dmax_cha
+ {
+-	u32 reg;
++	u32 reg = 0;
+ 	int i = 10000;
+ 	unsigned long flags;
+ 	struct dma_ctrl *pctrl = dma_chan_get_controller(pch);
+ 
+ 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
+ 	ltq_dma_w32_mask(pctrl, DMA_CCTRL_ON, 0, DMA_CCTRL);
++
++	/* Wait for channel off to complete while DMA_CS stays pinned. */
++	while (i > 0 && ((reg = ltq_dma_r32(pctrl, DMA_CCTRL)) & DMA_CCTRL_ON))
++		i--;
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 
+-	/* Wait for channel off to complete. */
+-	while (((reg = ltq_dma_r32(pctrl, DMA_CCTRL)) & DMA_CCTRL_ON) && i--)
+-		;
+-	if (i == 0)
++	if (i == 0 && (reg & DMA_CCTRL_ON))
+ 		dev_err(pctrl->dev, "%s chan %d off failed\n",
+ 			pctrl->name, pch->nr);
+ 	pch->onoff = DMA_CH_OFF;
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -2859,6 +2859,11 @@ static int xrx500_cbm_pool_get(struct xr
+ 	pool->size = rmem->size - shift;
+ 	pool->seg_size = seg_size;
+ 	pool->segs = pool->size / seg_size;
++	if (pool->segs < 2) {
++		dev_err(priv->dev, "memory region %s holds under two aligned segments\n",
++			name);
++		return -EINVAL;
++	}
+ 
+ 	dev_info(priv->dev, "%s at %pa, %u segments of %u bytes\n",
+ 		 name, &pool->phys, pool->segs, pool->seg_size);

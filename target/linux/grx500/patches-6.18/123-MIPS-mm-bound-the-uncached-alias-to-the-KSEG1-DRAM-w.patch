@@ -95,7 +95,7 @@ index 96400a9fd294..e89b07a1e160 100644
  
  #include <asm/cache.h>
  #include <asm/cpu-type.h>
-@@ -49,8 +50,38 @@ void arch_dma_prep_coherent(struct page *page, size_t size)
+@@ -49,8 +50,39 @@ void arch_dma_prep_coherent(struct page *page, size_t size)
  	dma_cache_wback_inv((unsigned long)page_address(page), size);
  }
  
@@ -111,7 +111,8 @@ index 96400a9fd294..e89b07a1e160 100644
 +	unsigned long pa = __pa(addr);
 +
 +	if (IS_ENABLED(CONFIG_INTEL_MIPS) &&
-+	    pa + size > INTEL_MIPS_UNCAC_DRAM_LIMIT) {
++	    (pa < PHYS_OFFSET || pa >= INTEL_MIPS_UNCAC_DRAM_LIMIT ||
++	     size > INTEL_MIPS_UNCAC_DRAM_LIMIT - pa)) {
 +		/*
 +		 * Say so. dma_direct_alloc() discards this errno and hands
 +		 * the caller a plain NULL, so a refusal reads as ordinary

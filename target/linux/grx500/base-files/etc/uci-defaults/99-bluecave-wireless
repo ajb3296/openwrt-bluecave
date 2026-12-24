@@ -3,17 +3,30 @@
 # Default Wi-Fi setup for ASUS Blue Cave on first boot:
 #   - 2.4 GHz: SSID "OpenWrt_2.4G", channel auto, enabled
 #   - 5 GHz:   SSID "OpenWrt_5G",   channel auto, enabled
-# Only runs when /etc/config/wireless does not yet exist so config-preserving
-# sysupgrades never overwrite user Wi-Fi settings.
+# Because wav500 is built-in, S10boot runs "/sbin/wifi config" BEFORE
+# uci_apply_defaults, pre-populating /etc/config/wireless with stock
+# disabled='1' and ssid='OpenWrt'. Only customize radios that are still in
+# that untouched factory-default state so config-preserving sysupgrades
+# never overwrite user Wi-Fi settings.
 
-[ -s /etc/config/wireless ] && exit 0
+if [ ! -s /etc/config/wireless ]; then
+	/sbin/wifi config
+	[ -s /etc/config/wireless ] || exit 0
+fi
 
-/sbin/wifi config
-[ -s /etc/config/wireless ] || exit 0
-
+changed=0
 for r in radio0 radio1; do
 	band="$(uci -q get wireless.$r.band)"
 	[ -n "$band" ] || continue
+
+	cur_dis="$(uci -q get wireless.$r.disabled)"
+	cur_ssid="$(uci -q get wireless.default_$r.ssid)"
+	cur_enc="$(uci -q get wireless.default_$r.encryption)"
+
+	# Skip radios already customized by the user (e.g. preserved config)
+	[ "$cur_dis" = "1" ] || continue
+	[ -z "$cur_ssid" ] || [ "$cur_ssid" = "OpenWrt" ] || continue
+	[ -z "$cur_enc" ] || [ "$cur_enc" = "none" ] || continue
 
 	uci set wireless.$r.channel='auto'
 	uci set wireless.$r.disabled='0'
@@ -27,7 +40,8 @@ for r in radio0 radio1; do
 		;;
 	esac
 	uci set wireless.default_$r.disabled='0'
+	changed=1
 done
 
-uci commit wireless
+[ "$changed" = "1" ] && uci commit wireless
 exit 0

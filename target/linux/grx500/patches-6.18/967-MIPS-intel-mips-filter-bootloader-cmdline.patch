@@ -23,10 +23,16 @@ bootloader arguments passed by stock U-Boot:
  #include <asm/bootinfo.h>
  #include <asm/mips-cps.h>
  #include <asm/mipsregs.h>
-@@ -31,6 +32,13 @@
+@@ -31,6 +32,19 @@
  {
  }
  
++static bool __init prom_addr_in_kseg_dram(unsigned long addr)
++{
++	return (addr >= KSEG0 && addr < KSEG0 + 0x10000000UL) ||
++	       (addr >= KSEG1 && addr < KSEG1 + 0x10000000UL);
++}
++
 +static bool __init prom_cmdline_token_allowed(const char *tok, size_t len)
 +{
 +	return (len > 12 && !strncmp(tok, "active_bank=", 12)) ||
@@ -37,7 +43,7 @@ bootloader arguments passed by stock U-Boot:
  static void __init prom_init_cmdline(void)
  {
  	int i;
-@@ -42,7 +50,7 @@
+@@ -42,7 +56,7 @@
  	 * JTAG or other tool has to reset all register value before it goes
  	 * emulation most likely belongs to this category
  	 */
@@ -46,13 +52,15 @@ bootloader arguments passed by stock U-Boot:
  		return;
  
  	/*
-@@ -56,17 +64,43 @@
- 	if (fw_arg0 == -2)
+@@ -53,20 +67,45 @@
+ 	 * Bootloader uses -2 to indicate that the kernel should use
+ 	 * the built-in command line.
+ 	 */
+-	if (fw_arg0 == -2)
++	if ((fw_arg1 & 3) || !prom_addr_in_kseg_dram((unsigned long)fw_arg1) ||
++	    !prom_addr_in_kseg_dram((unsigned long)fw_arg1 + fw_arg0 * sizeof(char *) - 1))
  		return;
  
-+	if ((unsigned long)fw_arg1 < KSEG0 || (unsigned long)fw_arg1 >= KSEG2)
-+		return;
-+
  	argc = fw_arg0;
  	argv = (char **)KSEG1ADDR(fw_arg1);
  
@@ -66,7 +74,7 @@ bootloader arguments passed by stock U-Boot:
 -		if (argv[i] && *p) {
 -			strlcat(arcs_cmdline, p, sizeof(arcs_cmdline));
 -			strlcat(arcs_cmdline, " ", sizeof(arcs_cmdline));
-+		if (raw < KSEG0 || raw >= KSEG2)
++		if (!prom_addr_in_kseg_dram(raw))
 +			continue;
 +
 +		p = (const char *)KSEG1ADDR(argv[i]);
@@ -84,7 +92,8 @@ bootloader arguments passed by stock U-Boot:
 +			tok_len = end - p;
 +			if (prom_cmdline_token_allowed(p, tok_len)) {
 +				cur_len = strlen(arcs_cmdline);
-+				if (cur_len + tok_len + 2 <= sizeof(arcs_cmdline)) {
++				if (tok_len < sizeof(arcs_cmdline) - 1 &&
++				    tok_len + 2 <= sizeof(arcs_cmdline) - cur_len) {
 +					memcpy(arcs_cmdline + cur_len, p, tok_len);
 +					arcs_cmdline[cur_len + tok_len] = ' ';
 +					arcs_cmdline[cur_len + tok_len + 1] = '\0';

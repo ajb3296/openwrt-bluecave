@@ -17,17 +17,18 @@ esac
 
 [ "$(uci -q get firewall.@defaults[0].flow_offloading)" = "1" ] || exit 0
 command -v nft >/dev/null 2>&1 || exit 0
-nft list flowtables 2>/dev/null | grep -q "\"$INTERFACE\"" && exit 0
+nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\"" && exit 0
 
 (
 	if_lock="/var/run/fw4-flowtable-${INTERFACE}.lock"
 	rl_lock="/var/run/fw4-flowtable-reload.lock"
+	rl_held=0
 
 	mkdir "$if_lock" 2>/dev/null || exit 0
-	trap 'rmdir "$if_lock" 2>/dev/null' EXIT
+	trap '[ "$rl_held" = 1 ] && rmdir "$rl_lock" 2>/dev/null; rmdir "$if_lock" 2>/dev/null' EXIT
 
 	i=0
-	while [ "$i" -lt 15 ]; do
+	while [ "$i" -lt 24 ]; do
 		[ -e "/sys/class/net/$INTERFACE/master" ] && break
 		[ -d "/sys/class/net/$INTERFACE" ] || exit 0
 		sleep 5
@@ -41,8 +42,10 @@ nft list flowtables 2>/dev/null | grep -q "\"$INTERFACE\"" && exit 0
 		sleep 1
 		j=$((j + 1))
 	done
-	if ! nft list flowtables 2>/dev/null | grep -q "\"$INTERFACE\""; then
+	rl_held=1
+	if ! nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\""; then
 		/etc/init.d/firewall reload
 	fi
 	rmdir "$rl_lock" 2>/dev/null
+	rl_held=0
 ) >/dev/null 2>&1 &

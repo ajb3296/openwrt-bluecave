@@ -1,0 +1,125 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] grx500: harden NAND EBU latch wait, PCIe bus/PHY probe, and GIC WDT bounds
+
+1. lantiq-xrx500-nand.c:
+   - Fix xrx500_nand_wait_latch() to wait on EBU_WAIT_WR_C alone (removing
+     EBU_WAIT_RDBY which is high whenever the die is idle and caused early exit).
+   - Validate lantiq,cs <= 3 and prevent u32 overflow in timeout_ms * 1000.
+2. pcie-intel-gw.c:
+   - Reject bus->number > 7 in intel_pcie_xrx500_child_map_bus() so bus >= 8
+     cannot alias onto bus 0 DBI registers.
+3. phy-intel-grx500-pcie.c:
+   - Reset the PHY BEFORE devm_of_phy_provider_register() to eliminate the
+     probe-vs-consumer reset race.
+4. intel_grx500_wdt.c:
+   - Reject rate > ULONG_MAX in grx500_wdt_measure_rate() before narrowing
+     to unsigned long (prevents 2^32 -> 0 div-by-zero panic).
+   - Hold cpus_read_lock() in grx500_wdt_get_timeleft() and set
+     suppress_bind_attrs = true so sysfs unbind cannot leave WDT armed.
+
+--- a/drivers/mtd/nand/raw/lantiq-xrx500-nand.c
++++ b/drivers/mtd/nand/raw/lantiq-xrx500-nand.c
+@@ -140,8 +140,7 @@ static int xrx500_nand_wait_latch(struct
+ 	u32 status;
+ 
+ 	return readl_poll_timeout(host->ebu + EBU_WAIT, status,
+-				  (status & EBU_WAIT_RDBY) ||
+-				  (status & EBU_WAIT_WR_C),
++				  status & EBU_WAIT_WR_C,
+ 				  20, XRX500_LATCH_TIMEOUT_US);
+ }
+ 
+@@ -288,7 +287,8 @@ static int xrx500_nand_exec_op(struct na
+ 			 * shaves three orders of magnitude off every erase /
+ 			 * program budget.
+ 			 */
+-			timeout_us = instr->ctx.waitrdy.timeout_ms * 1000;
++			timeout_us = min_t(u64,
++					   (u64)instr->ctx.waitrdy.timeout_ms * 1000, U32_MAX);
+ 			ret = xrx500_nand_waitrdy(chip, timeout_us);
+ 			break;
+ 
+@@ -341,6 +341,10 @@ static int xrx500_nand_probe(struct plat
+ 	 * wired to. Absent property defaults to CS0, matching xway_nand.c.
+ 	 */
+ 	of_property_read_u32(dev->of_node, "lantiq,cs", &cs);
++	if (cs > 3) {
++		dev_err(dev, "invalid lantiq,cs %u\n", cs);
++		return -EINVAL;
++	}
+ 	host->cs = cs;
+ 
+ 	host->ebu = devm_platform_ioremap_resource_byname(pdev, "ebunand");
+--- a/drivers/pci/controller/dwc/pcie-intel-gw.c
++++ b/drivers/pci/controller/dwc/pcie-intel-gw.c
+@@ -246,6 +246,10 @@ static void __iomem *intel_pcie_xrx500_c
+ {
+ 	struct dw_pcie_rp *pp = bus->sysdata;
+ 
++	/* The 8 MiB config aperture decodes only buses 0..7; bus >= 8 aliases DBI. */
++	if (bus->number > 7)
++		return NULL;
++
+ 	/* A point-to-point link has exactly one device on it. */
+ 	if (pci_is_root_bus(bus->parent) && PCI_SLOT(devfn) > 0)
+ 		return NULL;
+--- a/drivers/phy/intel/phy-intel-grx500-pcie.c
++++ b/drivers/phy/intel/phy-intel-grx500-pcie.c
+@@ -329,14 +329,14 @@ static int intel_pciephy_probe(struct pl
+ 
+ 	phy_set_drvdata(priv->phy, priv);
+ 
++	/* Leave the PHY in a known state before publishing it to consumers */
++	intel_pciephy_reset(priv);
++
+ 	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+ 	if (IS_ERR(phy_provider))
+ 		return dev_err_probe(dev, PTR_ERR(phy_provider),
+ 				     "failed to register the PHY provider\n");
+ 
+-	/* Leave the PHY in a known state before any consumer shows up */
+-	intel_pciephy_reset(priv);
+-
+ 	dev_dbg(dev, "PCIe slim PHY[%u] probed, SSC %s\n", priv->id,
+ 		str_enabled_disabled(priv->ssc_en));
+ 
+--- a/drivers/watchdog/intel_grx500_wdt.c
++++ b/drivers/watchdog/intel_grx500_wdt.c
+@@ -19,6 +19,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/cpu.h>
+ #include <linux/cpumask.h>
+ #include <linux/interrupt.h>
+ #include <linux/irq.h>
+@@ -270,10 +271,12 @@ static unsigned int grx500_wdt_get_timel
+ 	u32 count = U32_MAX;
+ 	int cpu;
+ 
++	cpus_read_lock();
+ 	on_each_cpu(grx500_wdt_read_count_local, NULL, 1);
+ 
+ 	for_each_online_cpu(cpu)
+ 		count = min(count, per_cpu(grx500_wdt_count_snapshot, cpu));
++	cpus_read_unlock();
+ 
+ 	return count / READ_ONCE(wdt->rate);
+ }
+@@ -339,7 +341,7 @@ static int grx500_wdt_measure_rate(unsig
+ 	 * after the assignment.
+ 	 */
+ 	rate = div_u64((u64)wd_ticks * mips_hpt_frequency, c0_ticks);
+-	if (rate < clk_rate / 4 || rate > (u64)clk_rate * 4)
++	if (rate < clk_rate / 4 || rate > (u64)clk_rate * 4 || rate > ULONG_MAX)
+ 		return -ERANGE;
+ 
+ 	*out = rate;
+@@ -784,6 +786,7 @@ static struct platform_driver grx500_wdt
+ 	.driver = {
+ 		.name = "intel-grx500-wdt",
+ 		.of_match_table = grx500_wdt_match,
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ module_platform_driver(grx500_wdt_driver);

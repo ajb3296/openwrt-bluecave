@@ -155,6 +155,7 @@ struct wav500_vif {
 	u8 vap_id;
 	bool vap_added;
 	bool vap_activated;
+	bool beacon_set;
 	bool ap_started;
 	void *beacon_buf;
 	dma_addr_t beacon_dma;
@@ -447,6 +448,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 int wav500_sta_set_authorized(struct wav500_priv *priv, u8 vap_id,
 			      const u8 *mac, bool authorized);
 void wav500_sta_unregister(struct wav500_priv *priv, u8 vap_id, const u8 *mac);
+void wav500_sta_clear_all_atomic(struct wav500_priv *priv);
 int wav500_sta_snapshot_vap(struct wav500_priv *priv, u8 vap_id,
 			    u8 (*macs)[ETH_ALEN], u16 *sids, int max_count);
 int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,

@@ -106,14 +106,21 @@ int wav500_chi_parse(struct wav500_priv *priv)
 		 chi->man_req_bdr_off, chi->man_req_bdr_cnt);
 
 	if (!chi->ind_ring_cnt || !chi->req_ring_cnt ||
-	    !chi->man_req_bdr_cnt || !chi->man_ind_bdr_cnt) {
-		dev_err(dev, "CHI ring parameters invalid\n");
+	    !chi->man_req_bdr_cnt || !chi->man_ind_bdr_cnt ||
+	    chi->man_req_bdr_cnt > 1024 || chi->man_ind_bdr_cnt > 1024 ||
+	    (chi->ind_ring_off & 3) || (chi->req_ring_off & 3) ||
+	    (chi->man_ind_bdr_off & 3) || (chi->man_req_bdr_off & 3) ||
+	    (u64)chi->ind_ring_off + (u64)chi->ind_ring_cnt * 4 > priv->bar0_len ||
+	    (u64)chi->req_ring_off + (u64)chi->req_ring_cnt * 4 > priv->bar0_len ||
+	    (u64)chi->man_ind_bdr_off + (u64)chi->man_ind_bdr_cnt * WAV500_MAN_IND_SLOT_SIZE > priv->bar0_len ||
+	    (u64)chi->man_req_bdr_off + (u64)chi->man_req_bdr_cnt * WAV500_MAN_REQ_SLOT_SIZE > priv->bar0_len) {
+		dev_err(dev, "CHI ring parameters invalid or out of BAR0 bounds\n");
 		return -EIO;
 	}
 
 	/* Walk TLV extensions immediately following CHI_MAGIC at SHRAM+0xcc */
 	off = WAV500_CHI_EXT_OFF;
-	while (off + 12 < 0x1000 && ext_count < 16) {
+	while (off + 12 <= 0x1000 && ext_count < 16) {
 		u32 magic = wav500_r32(priv, off);
 		u32 ext_id, ext_len;
 
@@ -124,7 +131,7 @@ int wav500_chi_parse(struct wav500_priv *priv)
 		ext_len = wav500_r32(priv, off + 8);
 		off += 12;
 
-		if (ext_len > 0x200 || (ext_len & 3)) {
+		if (ext_len > 0x200 || (ext_len & 3) || ext_len > 0x1000 - off) {
 			dev_warn(dev, "CHI ext %u invalid len %u\n", ext_id, ext_len);
 			break;
 		}
@@ -268,12 +275,17 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					gid, fid, line, ts, p0, p1);
 				priv->fw_ready = false;
 				priv->radio_on = false;
+				priv->pre_activated = false;
+				priv->op_freq = 0;
+				priv->op_width = 0;
+				priv->op_cf1 = 0;
 				WRITE_ONCE(priv->test_ap_active, false);
 				priv->hdk_configured = false;
 				priv->calibrated = false;
 				priv->radar_enabled = false;
 				priv->cac_active = false;
 				priv->dp_irq_enabled = false;
+				wav500_sta_clear_all_atomic(priv);
 				{
 					int v;
 
@@ -283,6 +295,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 						if (vif) {
 							vif->vap_added = false;
 							vif->vap_activated = false;
+							vif->beacon_set = false;
 							vif->ap_started = false;
 							if (vif->ndev)
 								netif_carrier_off(vif->ndev);
@@ -294,6 +307,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					priv->man_pending = false;
 					complete(&priv->man_cfm);
 				}
+				break;
 			} else if (ind_id == WAV500_UMI_IND_RADAR_DETECTED) {
 				u8 chan = p0 & 0xff;
 				u8 rtype = (p0 >> 8) & 0xff;
@@ -594,7 +608,8 @@ int wav500_load_cal(struct wav500_priv *priv)
 			u8 ss = val[0];
 			size_t p = 1;
 
-			if (ss >= 7 && ss <= 20) {
+			if (ss >= 7 && ss <= 20 &&
+			    (!priv->tpc_struct_size || priv->tpc_struct_size == ss)) {
 				priv->tpc_struct_size = ss;
 				while (p + 1 + 4 * ss <= len) {
 					u8 ch = val[p++];
@@ -604,6 +619,8 @@ int wav500_load_cal(struct wav500_priv *priv)
 						if (priv->tpc_count < ARRAY_SIZE(priv->tpc_entries)) {
 							int idx = priv->tpc_count++;
 
+							memset(&priv->tpc_entries[idx], 0,
+							       sizeof(priv->tpc_entries[idx]));
 							priv->tpc_entries[idx].chan = ch;
 							priv->tpc_entries[idx].ant = val[p] >> 6;
 							priv->tpc_entries[idx].bw = val[p + 1] >> 6;
@@ -681,8 +698,9 @@ int wav500_load_psdb(struct wav500_priv *priv)
 
 		nrows = get_unaligned_le32(d + off + 4);
 		ncols = get_unaligned_le32(d + off + 8);
-		if (ncols != 2 || nrows == 0 || nrows > 120 ||
-		    off + 12 + nrows * 8 > fw->size)
+		if (ncols != 2 || nrows == 0 ||
+		    8 + (size_t)nrows * 8 > WAV500_MAN_REQ_PAYLOAD_MAX ||
+		    off + 12 + (size_t)nrows * 8 > fw->size)
 			continue;
 
 		for (r = 0; r < nrows; r++) {
@@ -738,7 +756,7 @@ int wav500_load_psdb(struct wav500_priv *priv)
 
 		tr = get_unaligned_le32(d + toff + 4);
 		tc = get_unaligned_le32(d + toff + 8);
-		if (tr > 2000 || tc > 2000)
+		if (!tr || !tc || tr > 2000 || tc > 2000)
 			continue;
 		twords = 2 + tr * tc;
 		if (twords > 2000 || (size_t)twords * 4 > fw->size - (size_t)toff - 4)
@@ -1027,15 +1045,23 @@ void wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id)
 	struct wav500_vif *vif =
 		(vap_id < WAV500_MAX_VAPS) ? priv->vifs[vap_id] : NULL;
 	bool was_activated = vif ? vif->vap_activated : false;
+	bool was_beaconing = vif ? vif->beacon_set : false;
 	bool was_added = vif ? vif->vap_added : false;
 
 	if (was_activated && priv->fw_ready) {
-		wav500_umi_stop_vap_traffic(priv, vap_id);
+		/* WAV500 UMAC stalls on STOP_VAP_TRAFFIC for a VAP that never
+		 * had a beacon template programmed (e.g., scan/CAC pre-activated
+		 * VAP); only stop traffic when beaconing was actually started.
+		 */
+		if (was_beaconing)
+			wav500_umi_stop_vap_traffic(priv, vap_id);
 		if (priv->fw_ready)
 			wav500_umi_remove_vap(priv, vap_id);
 	}
-	if (vif)
+	if (vif) {
 		vif->vap_activated = false;
+		vif->beacon_set = false;
+	}
 
 	if (was_added && priv->fw_ready)
 		wav500_umi_vap_db_op(priv, vap_id, false);
@@ -1084,6 +1110,11 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 	bw_half = (width == 4) ? 40 : ((20U << (width & 0x1f)) >> 1);
 	low_ch = ieee80211_frequency_to_channel((center_freq + 10) - bw_half);
 	pri_ch = ieee80211_frequency_to_channel(freq);
+	if (low_ch <= 0 || pri_ch < low_ch || ((pri_ch - low_ch) & 3)) {
+		dev_err(dev, "UMI SET_CHAN invalid freq=%u cf1=%u w=%u (pri=%d low=%d)\n",
+			freq, center_freq, width, pri_ch, low_ch);
+		return -EINVAL;
+	}
 
 	req[0] = (u8)low_ch;
 	req[2] = width;
@@ -1469,7 +1500,10 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 
 	dev_dbg(dev, "UMI SET_BEACON(vap=%u dma=%pad len=%zu+%zu) cfm: status=%u\n",
 		vap_id, &vif->beacon_dma, head_len, tail_len, rsp[13]);
-	return rsp[13] ? -EIO : 0;
+	if (rsp[13])
+		return -EIO;
+	vif->beacon_set = true;
+	return 0;
 }
 
 static void wav500_check_inbound_dma(struct wav500_priv *priv)
@@ -1700,13 +1734,11 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 		goto err_rollback;
 	activated_vap = true;
 
-	if (mode != 2) {
-		ret = wav500_umi_set_radio_mode(priv, true);
-		if (ret)
-			goto err_rollback;
-		turned_radio_on = true;
-		msleep(200);
-	}
+	ret = wav500_umi_set_radio_mode(priv, true);
+	if (ret)
+		goto err_rollback;
+	turned_radio_on = true;
+	msleep(200);
 
 	if (mode == 1) {
 		u32 *cb;
@@ -1725,12 +1757,15 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 			dev_info(dev, "cal_buf: nonzero_words=%zu/%zu\n",
 				 nz, priv->cal_alloc_len / 4);
 		}
+	} else {
+		ret = wav500_umi_calibrate(priv, ch, 0);
+		if (ret)
+			goto err_rollback;
+		WRITE_ONCE(priv->calibrated, true);
 	}
 
-	if (mode != 2) {
-		WRITE_ONCE(priv->radio_on, true);
-		wav500_umi_set_antennas(priv, 0x0f, 0x0f);
-	}
+	WRITE_ONCE(priv->radio_on, true);
+	wav500_umi_set_antennas(priv, 0x0f, 0x0f);
 	if (priv->tx_power_offset)
 		wav500_umi_set_tx_power_offset(priv, priv->tx_power_offset);
 	wav500_umi_set_tpc_config(priv, 20);
@@ -1743,15 +1778,6 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 	priv->op_freq = freq;
 	priv->op_width = 0;
 	priv->op_cf1 = freq;
-
-	if (mode == 2) {
-		ret = wav500_umi_set_radio_mode(priv, true);
-		if (ret)
-			goto err_rollback;
-		turned_radio_on = true;
-		WRITE_ONCE(priv->radio_on, true);
-		wav500_umi_set_antennas(priv, 0x0f, 0x0f);
-	}
 
 	/* Minimal 802.11 Beacon frame header (24B MAC + 12B fixed) */
 	bcn[0] = 0x80; bcn[1] = 0x00;			/* Frame Control: Beacon */
@@ -1831,12 +1857,15 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 err_rollback:
 	if (activated_vap) {
 		if (priv->fw_ready) {
-			wav500_umi_stop_vap_traffic(priv, 0);
+			if (priv->vifs[0] && priv->vifs[0]->beacon_set)
+				wav500_umi_stop_vap_traffic(priv, 0);
 			if (priv->fw_ready)
 				wav500_umi_remove_vap(priv, 0);
 		}
-		if (priv->vifs[0])
+		if (priv->vifs[0]) {
 			priv->vifs[0]->vap_activated = false;
+			priv->vifs[0]->beacon_set = false;
+		}
 	}
 	if (added_vap) {
 		if (priv->fw_ready)
@@ -2075,21 +2104,26 @@ int wav500_umi_set_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	if (key_idx > 3)
 		return -EINVAL;
 
-	/* WAV500 UMI cipher IDs: 0=TKIP, 1=WEP40, 2=CCMP, 4=BIP(CMAC), 5=WEP104 */
+	/* WAV500 UMI cipher IDs: 0=TKIP, 1=WEP40, 2=CCMP, 5=WEP104 */
 	switch (params->cipher) {
 	case WLAN_CIPHER_SUITE_TKIP:
+		if (params->key_len != 32)
+			return -EINVAL;
 		cipher_id = 0;
 		break;
 	case WLAN_CIPHER_SUITE_WEP40:
+		if (params->key_len != 5)
+			return -EINVAL;
 		cipher_id = 1;
 		break;
 	case WLAN_CIPHER_SUITE_CCMP:
+		if (params->key_len != 16)
+			return -EINVAL;
 		cipher_id = 2;
 		break;
-	case WLAN_CIPHER_SUITE_AES_CMAC:
-		cipher_id = 4;
-		break;
 	case WLAN_CIPHER_SUITE_WEP104:
+		if (params->key_len != 13)
+			return -EINVAL;
 		cipher_id = 5;
 		break;
 	default:
@@ -2132,7 +2166,7 @@ int wav500_umi_set_default_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	int ret;
 
 	if (key_idx > 3)
-		return 0;
+		return -EINVAL;
 
 	put_unaligned_le16(is_group ? 0x3ffa : sid, &req[2]);
 	req[4] = is_group ? 1 : 0;

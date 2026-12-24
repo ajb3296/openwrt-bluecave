@@ -25,15 +25,24 @@ opt-in stopping when rx_errcap > 0 is explicitly requested.
  
  /*
   * Writing N makes the next N answers about the pool report it as exhausted.
-@@ -2261,7 +2261,10 @@
+@@ -2293,9 +2293,16 @@
  				rx->traced++;
  				xrx500_cbm_rx_trace(priv, idx, &d);
  			}
 -			if (rx->stats.malformed >= rx_errcap) {
+-				xrx500_cbm_rx_abort(priv,
+-						    "too many bad descriptors");
+-				break;
 +			net_warn_ratelimited("%s: dropping malformed rx desc[%u] ctl=0x%08x (total=%llu)\n",
 +					     netdev_name(priv->ndev), idx, d.ctl,
 +					     rx->stats.malformed);
-+			if (rx_errcap && rx->stats.malformed >= rx_errcap) {
- 				xrx500_cbm_rx_abort(priv,
- 						    "too many bad descriptors");
- 				break;
++			{
++				unsigned int errcap = READ_ONCE(rx_errcap);
++
++				if (errcap && rx->stats.malformed >= errcap) {
++					xrx500_cbm_rx_abort(priv,
++							    "too many bad descriptors");
++					break;
++				}
+ 			}
+ 		}

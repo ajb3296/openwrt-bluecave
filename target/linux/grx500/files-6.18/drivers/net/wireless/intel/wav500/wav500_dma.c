@@ -418,31 +418,33 @@ static void wav500_sta_link_debug_dump(struct wav500_priv *priv, const u8 *mac,
 	spin_unlock_irqrestore(&priv->mgmt_log_lock, lf);
 }
 
-/* Datapath stamp & traffic counter updates:
- * TX is serialized by priv->tx_lock (covers Multi-VAP TX queues);
- * RX is serialized by NAPI poll; each direction uses its own u64_stats_sync
- * to avoid 32-bit MIPS u64 tearing.
+/* Called with priv->tx_lock held so tx_syncp and TX watchdog counters are
+ * single-writer serialized across Multi-VAP TX queues.
  */
-static void wav500_sta_touch_tx(struct wav500_priv *priv, u16 sid, u32 len)
+static void wav500_sta_touch_tx(struct wav500_priv *priv, u8 vap_id,
+				u16 sid, u32 len)
 {
-	int i;
+	int idx = (sid < WAV500_MAX_SID) ?
+		  READ_ONCE(priv->sta_by_sid[sid]) : -1;
 
-	for (i = 0; i < WAV500_MAX_STAS; i++) {
-		if (smp_load_acquire(&priv->stas[i].used) &&
-		    priv->stas[i].sid == sid) {
-			struct wav500_sta_entry *s = &priv->stas[i];
+	if (idx >= 0 && idx < WAV500_MAX_STAS) {
+		struct wav500_sta_entry *s = &priv->stas[idx];
+
+		if (smp_load_acquire(&s->used) &&
+		    READ_ONCE(s->sid) == sid &&
+		    READ_ONCE(s->vap_id) == vap_id) {
 			unsigned long now = jiffies;
+			unsigned long stamp = now ? now : 1UL;
 
 			WRITE_ONCE(s->last_tx, now);
 			if (!READ_ONCE(s->tx_no_rx_since))
-				WRITE_ONCE(s->tx_no_rx_since, now);
+				WRITE_ONCE(s->tx_no_rx_since, stamp);
 			WRITE_ONCE(s->tx_pkts_since_rx,
 				   READ_ONCE(s->tx_pkts_since_rx) + 1);
 			u64_stats_update_begin(&s->tx_syncp);
 			s->tx_packets++;
 			u64_stats_add(&s->tx_bytes, len);
 			u64_stats_update_end(&s->tx_syncp);
-			return;
 		}
 	}
 }
@@ -506,14 +508,6 @@ static struct wav500_vif *wav500_vif_by_vap_strict(struct wav500_priv *priv,
 			return vif;
 	}
 	return NULL;
-}
-
-/* Resolve the vif/netdev for a vap_id; fall back to the primary vif. */
-static struct wav500_vif *wav500_vif_by_vap(struct wav500_priv *priv, u8 vap_id)
-{
-	struct wav500_vif *vif = wav500_vif_by_vap_strict(priv, vap_id);
-
-	return vif ?: READ_ONCE(priv->primary_vif);
 }
 
 static void wav500_link_wd_work(struct work_struct *w)
@@ -619,7 +613,9 @@ static void wav500_link_wd_work(struct work_struct *w)
 			if (s->used && s->vap_id == c->vap_id &&
 			    s->sid == c->sid &&
 			    wav500_ether_addr_equal(s->mac, c->mac)) {
-				s->last_notify = jiffies;
+				unsigned long nstamp = jiffies;
+
+				s->last_notify = nstamp ? nstamp : 1UL;
 				break;
 			}
 		}
@@ -772,9 +768,9 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 		 "RD pool: base=0x%x esz=%u dma_off=%u idx_off=%u data_cnt=%u mgmt_cnt=%u\n",
 		 rd_base, rd_esz, rd_dma_off, rd_idx_off, data_rd_cnt, mgmt_rd_cnt);
 
-	if (!data_rd_cnt || data_rd_cnt > 1024)
+	if (!data_rd_cnt || data_rd_cnt > WAV500_DP_RING_SIZE)
 		data_rd_cnt = WAV500_DP_RING_SIZE;
-	if (!mgmt_rd_cnt || mgmt_rd_cnt > 256)
+	if (!mgmt_rd_cnt || mgmt_rd_cnt > WAV500_BSS_RING_SIZE)
 		mgmt_rd_cnt = WAV500_BSS_RING_SIZE;
 
 	/* Data TX uses zero-copy streaming DMA (dma_map_single per skb), so
@@ -874,6 +870,8 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 		}
 		priv->tx_ring.in_use_cnt = 0;
 		priv->tx_ring.alloc_hint = 0;
+		bitmap_zero(priv->tx_ring.in_use, WAV500_DP_RING_SIZE);
+		bitmap_zero(priv->bss_tx_ring.in_use, WAV500_BSS_RING_SIZE);
 	}
 	wav500_ring_free_pool(priv, &priv->tx_ring);
 	wav500_ring_free_pool(priv, &priv->rx_ring);
@@ -936,7 +934,20 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	unsigned long flags;
 	int i, free_idx = -1;
 
+	if (sid >= WAV500_MAX_SID || sid == 0x80)
+		return -EINVAL;
+
 	spin_lock_irqsave(&priv->sta_lock, flags);
+	if (priv->sta_by_sid[sid] >= 0) {
+		int cur = priv->sta_by_sid[sid];
+
+		if (cur < WAV500_MAX_STAS && priv->stas[cur].used &&
+		    !(priv->stas[cur].vap_id == vap_id &&
+		      wav500_ether_addr_equal(priv->stas[cur].mac, mac))) {
+			spin_unlock_irqrestore(&priv->sta_lock, flags);
+			return -EEXIST;
+		}
+	}
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
 		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
@@ -945,7 +956,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			if (old_sid < WAV500_MAX_SID &&
 			    priv->sta_by_sid[old_sid] == i)
 				WRITE_ONCE(priv->sta_by_sid[old_sid], -1);
-			priv->stas[i].sid = sid;
+			WRITE_ONCE(priv->stas[i].sid, sid);
 			WRITE_ONCE(priv->stas[i].authorized, authorized);
 			priv->stas[i].connected_jiffies = jiffies;
 			WRITE_ONCE(priv->stas[i].last_rx, jiffies);
@@ -953,9 +964,17 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			WRITE_ONCE(priv->stas[i].tx_no_rx_since, 0);
 			WRITE_ONCE(priv->stas[i].tx_pkts_since_rx, 0);
 			priv->stas[i].last_notify = 0;
+			u64_stats_update_begin(&priv->stas[i].rx_syncp);
+			u64_stats_set(&priv->stas[i].rx_bytes, 0);
+			WRITE_ONCE(priv->stas[i].rx_packets, 0);
+			u64_stats_update_end(&priv->stas[i].rx_syncp);
+			u64_stats_update_begin(&priv->stas[i].tx_syncp);
+			u64_stats_set(&priv->stas[i].tx_bytes, 0);
+			WRITE_ONCE(priv->stas[i].tx_packets, 0);
+			u64_stats_update_end(&priv->stas[i].tx_syncp);
 			WRITE_ONCE(priv->stas[i].last_rssi, 0);
-			if (sid < WAV500_MAX_SID)
-				WRITE_ONCE(priv->sta_by_sid[sid], i);
+			smp_wmb();
+			WRITE_ONCE(priv->sta_by_sid[sid], i);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
 			return 0;
 		}
@@ -1037,6 +1056,21 @@ void wav500_sta_unregister(struct wav500_priv *priv, u8 vap_id, const u8 *mac)
 	/* Wait for in-flight lockless BH/RCU readers/writers before slot reuse */
 	if (removed)
 		synchronize_net();
+}
+
+void wav500_sta_clear_all_atomic(struct wav500_priv *priv)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	for (i = 0; i < WAV500_MAX_STAS; i++) {
+		WRITE_ONCE(priv->stas[i].authorized, false);
+		WRITE_ONCE(priv->stas[i].used, false);
+	}
+	for (i = 0; i < WAV500_MAX_SID; i++)
+		WRITE_ONCE(priv->sta_by_sid[i], -1);
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
 }
 
 int wav500_sta_snapshot_vap(struct wav500_priv *priv, u8 vap_id,
@@ -1249,9 +1283,8 @@ static u32 wav500_reclaim_deferred_rx(struct wav500_priv *priv)
 
 		if (page_ref_count(ring->rx_pages[idx]) == 1) {
 			dma_sync_single_for_device(dev,
-						   ring->rx_dmas[idx] +
-						   ring->rx_def_off[idx],
-						   ring->rx_def_len[idx],
+						   ring->rx_dmas[idx],
+						   ring->buf_stride,
 						   DMA_FROM_DEVICE);
 			wav500_ring_push_hd_nobell(ring, &ring->rx_def_hd[idx]);
 			ring->rx_def_list[i] =
@@ -1504,8 +1537,9 @@ static u32 wav500_drain_bss_tx(struct wav500_priv *priv)
 {
 	struct wav500_dp_ring *ring = &priv->bss_tx_ring;
 	u32 pending = wav500_ring_get_hds(priv, ring);
+	u32 in_flight = bitmap_weight(ring->in_use, ring->count);
 	u32 consumed = 0;
-	u32 budget = min_t(u32, pending, ring->count);
+	u32 budget = min_t(u32, min_t(u32, pending, in_flight), ring->count);
 
 	while (consumed < budget) {
 		struct wav500_hd *hd = &ring->hds[ring->read_idx];
@@ -1513,11 +1547,8 @@ static u32 wav500_drain_bss_tx(struct wav500_priv *priv)
 
 		rmb();
 		/* The FW signals BSS/mgmt TX completion only through the
-		 * ring's get_hds counter (budget above); it does NOT set
-		 * OWN_BIT in the host HD (observed head_own=0 with
-		 * get_hds==submitted). Gating on OWN here wedged the ring
-		 * at full and broke all host mgmt TX (probe responses).
-		 * Consume by get_hds, mirroring the working RX drains.
+		 * ring's get_hds counter (bounded by in_flight above to defend
+		 * against hardware get_hds drift).
 		 */
 		idx = le32_to_cpu(hd->w[4]);
 		hd->w[3] = cpu_to_le32(le32_to_cpu(hd->w[3]) &
@@ -1526,11 +1557,11 @@ static u32 wav500_drain_bss_tx(struct wav500_priv *priv)
 		if (ring->read_idx >= ring->count)
 			ring->read_idx = 0;
 
-		if (idx < ring->count) {
+		if (idx < ring->count && test_and_clear_bit(idx, ring->in_use)) {
 			u64 cookie = ring->cookies[idx];
 			u16 flen = ring->tx_lens[idx];
 			u8 vap_id = ring->tx_vaps[idx];
-			struct wav500_vif *vif = wav500_vif_by_vap(priv, vap_id);
+			struct wav500_vif *vif = wav500_vif_by_vap_strict(priv, vap_id);
 			const u8 *fbuf = (const u8 *)ring->buf_pool +
 					 idx * ring->buf_stride;
 
@@ -1540,13 +1571,16 @@ static u32 wav500_drain_bss_tx(struct wav500_priv *priv)
 				cfg80211_mgmt_tx_status(&vif->wdev, cookie,
 							fbuf, flen, true,
 							GFP_ATOMIC);
-			clear_bit(idx, ring->in_use);
 		}
 		consumed++;
 	}
 
-	if (consumed)
+	if (pending > in_flight) {
+		/* Acknowledge excess drifted get_hds without advancing read_idx */
+		wav500_ring_clear_int(priv, ring, pending - in_flight + consumed);
+	} else if (consumed) {
 		wav500_ring_clear_int(priv, ring, consumed);
+	}
 	return consumed;
 }
 
@@ -1578,6 +1612,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 		dma_rmb();
 
 		rhd = *hd;
+		hd->w[3] = cpu_to_le32(w3 & ~WAV500_HD_OWN_BIT);
 		ring->read_idx++;
 		if (ring->read_idx >= ring->count)
 			ring->read_idx = 0;
@@ -1627,17 +1662,23 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 						if (zc_ret == 0)
 							wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
 										 frame, len, true);
-						dma_cache_inv((unsigned long)buf_base, off + len);
+						dma_cache_inv((unsigned long)buf_base,
+							      XRX500_CBM_ZC_SEG_SIZE -
+							      XRX500_CBM_ZC_RX_OFFSET);
 					}
 				} else {
 					wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
 								 frame, len, true);
-					dma_cache_inv((unsigned long)buf_base, off + len);
+					dma_cache_inv((unsigned long)buf_base,
+						      XRX500_CBM_ZC_SEG_SIZE -
+						      XRX500_CBM_ZC_RX_OFFSET);
 				}
 			} else {
 				wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
 							 frame, len, true);
-				dma_cache_inv((unsigned long)buf_base, off + len);
+				dma_cache_inv((unsigned long)buf_base,
+					      XRX500_CBM_ZC_SEG_SIZE -
+					      XRX500_CBM_ZC_RX_OFFSET);
 			}
 		} else if (!ring->rx_cbm && idx < ring->buf_count && hw_sid != 0x80 &&
 		    len >= ETH_HLEN && off + len <= ring->buf_stride &&
@@ -1646,6 +1687,8 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			u32 def_cap = min_t(u32, WAV500_RX_DEF_MAX,
 					    max_t(u32, ring->buf_count / 2, 1));
 
+			dma_sync_single_for_cpu(dev, ring->rx_dmas[idx] + off,
+						len, DMA_FROM_DEVICE);
 			if (len > WAV500_RX_COPYBREAK &&
 			    ring->rx_def_cnt < def_cap &&
 			    page_ref_count(page) == 1) {
@@ -1664,7 +1707,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 									 (const u8 *)page_address(page) + off,
 									 len, true);
 					dma_sync_single_for_device(dev,
-						ring->rx_dmas[idx] + off, len,
+						ring->rx_dmas[idx], ring->buf_stride,
 						DMA_FROM_DEVICE);
 				}
 			} else {
@@ -1673,7 +1716,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 				wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
 							 buf, len, true);
 				dma_sync_single_for_device(dev,
-					ring->rx_dmas[idx] + off, len,
+					ring->rx_dmas[idx], ring->buf_stride,
 					DMA_FROM_DEVICE);
 			}
 		}
@@ -1776,7 +1819,9 @@ static u32 wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 		for (v = 0; v < WAV500_MAX_VAPS; v++) {
 			struct wav500_vif *vif = READ_ONCE(priv->vifs[v]);
 
-			if (vif && vif->ndev && netif_queue_stopped(vif->ndev))
+			if (vif && vif->ndev && netif_running(vif->ndev) &&
+			    READ_ONCE(vif->ap_started) &&
+			    netif_queue_stopped(vif->ndev))
 				netif_wake_queue(vif->ndev);
 		}
 	}
@@ -2096,8 +2141,8 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		wav500_ring_doorbell_n(priv, ring, ring->tx_pending_db);
 		ring->tx_pending_db = 0;
 	}
-	spin_unlock_irqrestore(&priv->tx_lock, flags);
 	if (!is_mcast)
-		wav500_sta_touch_tx(priv, sid, skb_len);
+		wav500_sta_touch_tx(priv, vap_id, sid, skb_len);
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
 	return 0;
 }

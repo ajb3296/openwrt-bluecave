@@ -48,7 +48,7 @@ re-arm the hardware counter.
  }
  
  /*
-@@ -546,14 +526,13 @@
+@@ -525,16 +505,20 @@
  		return NOTIFY_OK;
  
  	grx500_wdt_apply_rate(wdt, cnd->new_rate);
@@ -60,10 +60,20 @@ re-arm the hardware counter.
  		wdd->max_hw_heartbeat_ms);
  
 -	if (wdd->max_hw_heartbeat_ms < GRX500_WDT_MIN_WINDOW_MS)
-+	if (READ_ONCE(wdt->window_ms) * GRX500_WDT_WINDOW_MARGIN_PCT / 100 < GRX500_WDT_MIN_WINDOW_MS)
- 		dev_warn(wdd->parent,
- 			 "counter rate %lu Hz leaves a %u ms window\n",
- 			 cnd->new_rate, wdd->max_hw_heartbeat_ms);
+-		dev_warn(wdd->parent,
+-			 "counter rate %lu Hz leaves a %u ms window\n",
+-			 cnd->new_rate, wdd->max_hw_heartbeat_ms);
++	{
++		u64 new_hb_ms = div_u64((u64)READ_ONCE(wdt->window_ms) *
++					GRX500_WDT_WINDOW_MARGIN_PCT, 100);
++
++		if (new_hb_ms < GRX500_WDT_MIN_WINDOW_MS)
++			dev_warn(wdd->parent,
++				 "counter rate %lu Hz leaves a %llu ms window\n",
++				 cnd->new_rate, new_hb_ms);
++	}
+ 
+ 	/*
 @@ -604,8 +583,10 @@
  	struct device *dev = &pdev->dev;
  	struct watchdog_device *wdd;
@@ -85,7 +95,7 @@ re-arm the hardware counter.
 +		   (unsigned long)rounded : rate;
 +	max_window_ms = div_u64((u64)GRX500_WDT_COUNT_MAX * 1000, max_rate);
 +	wdd->max_hw_heartbeat_ms =
-+		max_window_ms * GRX500_WDT_WINDOW_MARGIN_PCT / 100;
++		div_u64((u64)max_window_ms * GRX500_WDT_WINDOW_MARGIN_PCT, 100);
  	if (wdd->max_hw_heartbeat_ms < GRX500_WDT_MIN_WINDOW_MS)
  		return dev_err_probe(dev, -ERANGE,
  				     "counter rate %lu Hz leaves a %u ms window\n",

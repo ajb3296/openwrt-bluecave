@@ -63,7 +63,7 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
  };
  
  static void pcie_update_bits(void __iomem *base, u32 ofs, u32 mask, u32 val)
-@@ -625,12 +655,194 @@
+@@ -625,12 +655,202 @@
  	.init = intel_pcie_rc_init,
  };
  
@@ -127,6 +127,7 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +	    (readl(pcie->msi.pic + hwirq * 4) & XRX500_MSI_PIC_INT_DISABLE))
 +		entry |= XRX500_MSI_PIC_INT_DISABLE;
 +	writel(entry, pcie->msi.pic + hwirq * 4);
++	(void)readl(pcie->msi.pic + hwirq * 4);
 +	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
 +}
 +
@@ -137,12 +138,17 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +{
 +	struct dw_pcie_rp *pp = irq_data_get_irq_chip_data(d);
 +	struct intel_pcie *pcie = dev_get_drvdata(to_dw_pcie_from_pp(pp)->dev);
-+	int gic_irq = pcie->msi.slots[d->hwirq].gic_irq;
-+	struct irq_desc *gic_desc = irq_to_desc(gic_irq);
-+	struct irq_data *gic_d = irq_get_irq_data(gic_irq);
++	int gic_irq;
++	struct irq_desc *gic_desc;
++	struct irq_data *gic_d;
 +	unsigned long flags;
 +	int ret;
 +
++	if (d->hwirq >= XRX500_MSI_MAX_IRQS)
++		return -EINVAL;
++	gic_irq = pcie->msi.slots[d->hwirq].gic_irq;
++	gic_desc = irq_to_desc(gic_irq);
++	gic_d = irq_get_irq_data(gic_irq);
 +	if (!gic_desc || !gic_d || !gic_d->chip ||
 +	    !gic_d->chip->irq_set_affinity)
 +		return -EINVAL;
@@ -154,6 +160,7 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +		const struct cpumask *eff =
 +			irq_data_get_effective_affinity_mask(gic_d);
 +
++		irq_data_update_affinity(gic_d, mask);
 +		irq_data_update_effective_affinity(d, eff ? eff : mask);
 +	}
 +	raw_spin_unlock_irqrestore(&gic_desc->lock, flags);
@@ -192,6 +199,7 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +			irq_set_chained_handler_and_data(
 +				pcie->msi.slots[i].gic_irq, NULL, NULL);
 +	}
++	dw_pcie_free_msi(&pcie->pci.pp);
 +}
 +
  static int intel_pcie_xrx500_msi_init(struct dw_pcie_rp *pp)
@@ -217,8 +225,8 @@ WAV514/WAV524 operate in native MSI mode instead of legacy INTx.
 +
 +	for (i = 0; i < XRX500_MSI_PIC_TABLE_SZ; i++)
 +		writel(XRX500_MSI_PIC_INT_DISABLE, pcie->msi.pic + i * 4);
-+	writel(pcie->inbound_swap ? XRX500_MSI_PIC_BIG_ENDIAN :
-+				    XRX500_MSI_PIC_LITTLE_ENDIAN,
++	writel((IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) && pcie->inbound_swap) ?
++	       XRX500_MSI_PIC_BIG_ENDIAN : XRX500_MSI_PIC_LITTLE_ENDIAN,
 +	       pcie->msi.pic + XRX500_MSI_PIC_ENDIAN);
 +
 +	pp->num_vectors = XRX500_MSI_MAX_IRQS;

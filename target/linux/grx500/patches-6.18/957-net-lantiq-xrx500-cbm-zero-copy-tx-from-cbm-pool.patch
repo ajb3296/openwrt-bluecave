@@ -82,7 +82,7 @@ payload.
  /*
   * Take ownership of the buffer manager: seed both segment pools, program the
   * pool bases and enable both managers. Off by default, because the shipped
-@@ -1261,6 +1291,170 @@
+@@ -1261,6 +1291,171 @@
  	return va;
  }
  
@@ -168,13 +168,13 @@ payload.
 +	if (atomic_cmpxchg(&state[idx], expected, 0) != expected)
 +		goto out;
 +
-+	va = xrx500_cbm_seg_to_virt(priv, seg_pa);
++	va = (u8 *)priv->std.virt + (idx << 11);
 +	dma_cache_inv((unsigned long)va, XRX500_CBM_STD_SEG_SIZE);
 +	local_irq_save(flags);
 +	pid = raw_smp_processor_id();
 +	if (pid >= CBM_CPU_PORT_NUM)
 +		pid = 0;
-+	xrx500_cbm_seg_put(priv, pid, seg_pa);
++	xrx500_cbm_seg_put(priv, pid, (u32)priv->std.phys + (idx << 11));
 +	__this_cpu_inc(zc_seg_frees);
 +	local_irq_restore(flags);
 +out:
@@ -236,7 +236,8 @@ payload.
 +	if ((cur & 3) == 1 &&
 +	    atomic_cmpxchg(&state[seg_idx], cur, 0) == cur) {
 +		seg_pa = (u32)priv->std.phys + (seg_idx << 11);
-+		dma_cache_inv((unsigned long)head, XRX500_CBM_STD_SEG_SIZE);
++		dma_cache_inv((unsigned long)((u8 *)priv->std.virt + (seg_idx << 11)),
++			      XRX500_CBM_STD_SEG_SIZE);
 +		local_irq_save(flags);
 +		pid = raw_smp_processor_id();
 +		if (pid >= CBM_CPU_PORT_NUM)
@@ -253,7 +254,7 @@ payload.
  /* Manager port bring-up */
  
  /* Arm one CPU ingress port of the enqueue manager. */
-@@ -1687,6 +1845,49 @@
+@@ -1687,6 +1845,71 @@
  		goto drop;
  
 +	bool zc_skb_freed = false;
@@ -263,40 +264,62 @@ payload.
 +	/*
 +	 * Zero-copy fast path: handle linear build_skb() frames directly
 +	 * backed by a CBM standard segment (true 0-byte copy).
++	 * Require !in_hardirq() && !irqs_disabled() so consume_skb() frees
++	 * the skb synchronously before HW TX can recycle the segment.
 +	 */
-+	if (READ_ONCE(zc_tx_enable) && READ_ONCE(xrx500_cbm_zc_priv) &&
++	if (READ_ONCE(zc_tx_enable) && !in_hardirq() && !irqs_disabled() &&
 +	    !skb_cloned(skb) && !skb_shared(skb) && !skb_is_nonlinear(skb) &&
 +	    skb->len >= XRX500_CBM_MIN_FRAME) {
-+		phys_addr_t lo = priv->std.phys;
-+		phys_addr_t hi = lo + (phys_addr_t)xrx500_cbm_zc_segs *
-+				 XRX500_CBM_STD_SEG_SIZE;
-+		phys_addr_t dpa = virt_to_phys(skb->data);
++		uintptr_t va_addr = (uintptr_t)skb->data;
++		uintptr_t va_lo, va_hi;
++		struct xrx500_cbm *zc_priv;
++		atomic_t *state;
++		u32 segs;
 +
-+		if (dpa >= lo && dpa + total <= hi) {
-+			u32 f_seg_pa = (u32)dpa & ~(XRX500_CBM_STD_SEG_SIZE - 1U);
-+			u32 d_off = (u32)dpa - f_seg_pa;
-+			u32 seg_idx = (f_seg_pa - (u32)lo) >> 11;
-+			u32 stride = READ_ONCE(zc_tx_stride);
-+			int cur = atomic_read_acquire(&xrx500_cbm_zc_state[seg_idx]);
++		rcu_read_lock();
++		zc_priv = READ_ONCE(xrx500_cbm_zc_priv);
++		state = READ_ONCE(xrx500_cbm_zc_state);
++		segs = READ_ONCE(xrx500_cbm_zc_segs);
++		va_lo = READ_ONCE(xrx500_cbm_zc_va_lo);
++		va_hi = READ_ONCE(xrx500_cbm_zc_va_hi);
 +
-+			if (d_off >= XRX500_CBM_DMA_DATA_OFFSET &&
-+			    d_off + total <= XRX500_CBM_STD_SEG_SIZE &&
-+			    (!stride || (atomic_inc_return(&zc_tx_seq) % stride) != 0) &&
-+			    (cur & 3) == 1 &&
-+			    atomic_cmpxchg(&xrx500_cbm_zc_state[seg_idx], cur,
-+					   (cur & ~3) | 2) == cur) {
-+				zc_seg_va = (u8 *)priv->std.virt +
-+					    (f_seg_pa - (u32)lo);
-+				dev_consume_skb_any(skb);
-+				zc_skb_freed = true;
-+				dma_cache_wback_inv((unsigned long)zc_seg_va,
-+						    XRX500_CBM_STD_SEG_SIZE);
-+				data_pa = (u32)dpa;
-+				this_cpu_inc(zc_tx_lin_hits);
-+				this_cpu_inc(zc_tx_hits);
-+				goto enqueue_hw;
++		if (zc_priv && state && segs &&
++		    zc_priv->std.phys == priv->std.phys &&
++		    va_addr >= va_lo && va_addr < va_hi) {
++			phys_addr_t lo = priv->std.phys;
++			phys_addr_t hi = lo + (phys_addr_t)segs *
++					 XRX500_CBM_STD_SEG_SIZE;
++			phys_addr_t dpa = virt_to_phys(skb->data);
++
++			if (dpa >= lo && dpa < hi && total <= hi - dpa) {
++				u32 f_seg_pa = (u32)dpa & ~(XRX500_CBM_STD_SEG_SIZE - 1U);
++				u32 d_off = (u32)dpa - f_seg_pa;
++				u32 seg_idx = (f_seg_pa - (u32)lo) >> 11;
++				u32 stride = READ_ONCE(zc_tx_stride);
++				int cur = atomic_read_acquire(&state[seg_idx]);
++
++				if (seg_idx < segs &&
++				    d_off >= XRX500_CBM_DMA_DATA_OFFSET &&
++				    d_off + total <= XRX500_CBM_STD_SEG_SIZE &&
++				    (!stride || ((u32)atomic_inc_return(&zc_tx_seq) % stride) != 0) &&
++				    (cur & 3) == 1 &&
++				    atomic_cmpxchg(&state[seg_idx], cur,
++						   (cur & ~3) | 2) == cur) {
++					zc_seg_va = (u8 *)priv->std.virt +
++						    (seg_idx << 11);
++					rcu_read_unlock();
++					consume_skb(skb);
++					zc_skb_freed = true;
++					dma_cache_wback_inv((unsigned long)zc_seg_va,
++							    XRX500_CBM_STD_SEG_SIZE);
++					data_pa = (u32)dpa;
++					this_cpu_inc(zc_tx_lin_hits);
++					this_cpu_inc(zc_tx_hits);
++					goto enqueue_hw;
++				}
 +			}
 +		}
++		rcu_read_unlock();
 +	}
 +
  	/*
@@ -372,15 +395,17 @@ payload.
  	for (i = 0; i < priv->eg_num; i++)
  		dev_info(dev,
  			 "%s port %u on queue %u: dequeue %u traffic queue %u channel %u\n",
-@@ -2902,4 +3082,14 @@
+@@ -2902,4 +3082,16 @@
  	list_del(&priv->node);
  	mutex_unlock(&xrx500_cbm_lock);
  
 +	if (READ_ONCE(xrx500_cbm_zc_priv) == priv) {
++		/* Keep [va_lo, va_hi) intact so any late-freed in-flight ZC
++		 * skb is absorbed by xrx500_cbm_zc_try_free_head() instead of
++		 * falling through to kfree() on reserved CBM pool memory.
++		 */
 +		WRITE_ONCE(xrx500_cbm_zc_priv, NULL);
 +		synchronize_net();
-+		WRITE_ONCE(xrx500_cbm_zc_va_lo, 0);
-+		WRITE_ONCE(xrx500_cbm_zc_va_hi, 0);
 +		WRITE_ONCE(xrx500_cbm_zc_segs, 0);
 +		WRITE_ONCE(xrx500_cbm_zc_state, NULL);
 +		WRITE_ONCE(xrx500_cbm_zc_gen, NULL);

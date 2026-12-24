@@ -28,7 +28,7 @@ the end of the requested range as well.
  {
  	if (offset >= GRX500_TOP_IOREMAP_BASE &&
 -	    offset < (GRX500_TOP_IOREMAP_BASE + GRX500_TOP_IOREMAP_SIZE))
-+	    size <= GRX500_TOP_IOREMAP_SIZE &&
++	    size > 0 && size <= GRX500_TOP_IOREMAP_SIZE &&
 +	    offset <= (GRX500_TOP_IOREMAP_BASE + GRX500_TOP_IOREMAP_SIZE - size))
  		return (void __iomem *)(unsigned long)
  			(offset + GRX500_TOP_IOREMAP_PHYS_VIRT_OFFSET);

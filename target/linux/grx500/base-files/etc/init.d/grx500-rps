@@ -28,22 +28,25 @@ EXTRA_HELP="	apply_now	Re-apply RPS masks and IRQ affinities without background 
 mask=a
 
 pin_irqs() {
-	local irq idx=0
+	local irq
 	for irq in $(awk '/cbm_isr_0|dma[12][rt]x/ { sub(/:$/, "", $1); print $1 }' /proc/interrupts); do
 		echo 1 > "/proc/irq/$irq/smp_affinity" 2>/dev/null
 	done
-	for irq in $(awk '/wav500/ { sub(/:$/, "", $1); print $1 }' /proc/interrupts); do
-		if [ "$idx" -eq 0 ]; then
-			echo 2 > "/proc/irq/$irq/smp_affinity" 2>/dev/null
-		else
-			echo 4 > "/proc/irq/$irq/smp_affinity" 2>/dev/null
-		fi
-		idx=$((idx + 1))
-	done
+	# Pin explicitly by PCIe domain (0000 = 2.4GHz -> CPU1, 0001 = 5GHz -> CPU2)
+	# so virq numbering order can never invert 5GHz IRQ vs RPS isolation.
+	irq="$(cat /sys/bus/pci/devices/0000:01:00.0/irq 2>/dev/null)"
+	[ -n "$irq" ] && [ -w "/proc/irq/$irq/smp_affinity" ] && \
+		echo 2 > "/proc/irq/$irq/smp_affinity" 2>/dev/null
+	irq="$(cat /sys/bus/pci/devices/0001:01:00.0/irq 2>/dev/null)"
+	[ -n "$irq" ] && [ -w "/proc/irq/$irq/smp_affinity" ] && \
+		echo 4 > "/proc/irq/$irq/smp_affinity" 2>/dev/null
 }
 
 apply() {
-	local q dev
+	local q dev steering
+	pin_irqs
+	steering="$(uci -q get network.@globals[0].packet_steering)"
+	[ "$steering" = "0" ] && return 0
 	for q in /sys/class/net/*/queues/rx-*; do
 		[ -e "$q/rps_cpus" ] || continue
 		dev=${q#/sys/class/net/}
@@ -55,7 +58,6 @@ apply() {
 			*)            echo "$mask" > "$q/rps_cpus" 2>/dev/null ;;
 		esac
 	done
-	pin_irqs
 }
 
 apply_now() {

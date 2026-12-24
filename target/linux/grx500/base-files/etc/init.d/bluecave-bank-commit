@@ -32,8 +32,13 @@ boot() {
 	*) return 0 ;;
 	esac
 
-	local bank want cur
-	bank="$(sed -n 's/.*active_bank=\([AB]\).*/\1/p' /proc/cmdline)"
+	local tok bank="" want cur
+	for tok in $(cat /proc/cmdline 2>/dev/null); do
+		case "$tok" in
+		active_bank=A) bank="A"; break ;;
+		active_bank=B) bank="B"; break ;;
+		esac
+	done
 	case "$bank" in
 	A) want=0 ;;
 	B) want=2 ;;
@@ -44,9 +49,18 @@ boot() {
 	esac
 
 	cur="$(fw_printenv -n update_chk 2>/dev/null)"
+	case "$cur" in
+	0|1|2|3) ;;
+	*)
+		logger -t bluecave-bank-commit "refusing to overwrite invalid/unreadable update_chk='$cur'"
+		return 0
+		;;
+	esac
 	[ "$cur" = "$want" ] && return 0
 
 	if fw_setenv update_chk "$want"; then
 		logger -t bluecave-bank-commit "committed active_bank=$bank (update_chk $cur -> $want)"
+	else
+		logger -t bluecave-bank-commit "failed to commit active_bank=$bank (update_chk $cur -> $want)"
 	fi
 }

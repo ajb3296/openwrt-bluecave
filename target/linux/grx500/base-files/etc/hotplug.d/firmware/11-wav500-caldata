@@ -26,10 +26,11 @@ fi
 
 src="$(find "$tmp" -type f -name "$cal_file" 2>/dev/null | head -n 1)"
 if [ -n "$src" ] && [ -s "$src" ]; then
-	cp "$src" "/lib/firmware/${FIRMWARE}.tmp" && \
-	chmod 0644 "/lib/firmware/${FIRMWARE}.tmp" && \
-	mv "/lib/firmware/${FIRMWARE}.tmp" "/lib/firmware/$FIRMWARE"
+	cp "$src" "/lib/firmware/${FIRMWARE}.tmp.$$" && \
+	chmod 0644 "/lib/firmware/${FIRMWARE}.tmp.$$" && \
+	mv "/lib/firmware/${FIRMWARE}.tmp.$$" "/lib/firmware/$FIRMWARE"
 	rc=$?
+	rm -f "/lib/firmware/${FIRMWARE}.tmp.$$"
 else
 	rc=1
 fi

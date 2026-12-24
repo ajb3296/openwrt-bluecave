@@ -42,7 +42,7 @@ cleanly to copy if an unaligned byte offset is ever delivered.
  			      const struct xrx500_cbm_rxd *d)
  {
  	struct xrx500_cbm_rx *rx = &priv->rx;
-@@ -1889,7 +1891,66 @@
+@@ -1889,7 +1891,65 @@
  	const u8 *frame;
  	u32 sppid;
  
@@ -85,10 +85,6 @@ cleanly to copy if an unaligned byte offset is ever delivered.
 +				   rx->buf_len - rx->boff);
 +
 +		frame = (const u8 *)old_va + XRX500_CBM_RX_HEADROOM + boff;
-+		rx->stats.bytes += len;
-+		sppid = frame[2] >> 4;
-+		rx->sppid[sppid]++;
-+
 +		skb = napi_build_skb(old_va, rx->frag_size);
 +		if (unlikely(!skb)) {
 +			skb_free_frag(old_va);
@@ -96,6 +92,9 @@ cleanly to copy if an unaligned byte offset is ever delivered.
 +			dev_core_stats_rx_dropped_inc(ndev);
 +			return true;
 +		}
++		rx->stats.bytes += len;
++		sppid = frame[2] >> 4;
++		rx->sppid[sppid]++;
 +		skb_reserve(skb, XRX500_CBM_RX_HEADROOM + boff);
 +		skb_put(skb, len);
 +		dev_sw_netstats_rx_add(ndev, len - PMAC_RX_HDR_LEN);
@@ -167,7 +166,7 @@ cleanly to copy if an unaligned byte offset is ever delivered.
 +		if (!rearmed) {
 +			dma_sync_single_range_for_device(priv->dev,
 +							 rx->buf[idx].dma, 0,
-+							 sync_len,
++							 rx->buf_len,
 +							 DMA_FROM_DEVICE);
 +			xrx500_cbm_rxd_arm(&rx->ring[idx], rx->buf[idx].dma,
 +					   rx->boff, rx->buf_len - rx->boff);

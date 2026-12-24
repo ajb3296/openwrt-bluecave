@@ -10,6 +10,7 @@ add|move) ;;
 *) exit 0 ;;
 esac
 [ "$INTERFACE" = lo ] && exit 0
+[ "$(uci -q get network.@globals[0].packet_steering)" = "0" ] && exit 0
 
 case "$INTERFACE" in
 	phy1*|wlan1*) mask=b ;;

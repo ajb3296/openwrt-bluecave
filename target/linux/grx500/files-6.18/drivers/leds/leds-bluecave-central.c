@@ -33,7 +33,8 @@ static int bluecave_central_set(struct led_classdev *cdev,
 {
 	struct bluecave_central_led *led =
 		container_of(cdev, struct bluecave_central_led, cdev);
-	unsigned int level = min_t(unsigned int, brightness,
+	unsigned int level = (int)brightness <= 0 ? 0 :
+			     min_t(unsigned int, (unsigned int)brightness,
 				   led->gpios->ndescs);
 	unsigned int i;
 

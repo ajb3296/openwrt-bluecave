@@ -12,7 +12,7 @@ is absent.
 
 --- a/drivers/mtd/ubi/block.c
 +++ b/drivers/mtd/ubi/block.c
-@@ -52,6 +52,28 @@
+@@ -52,6 +52,31 @@
  /* Maximum length of the 'block=' parameter */
  #define UBIBLOCK_PARAM_LEN 63
  
@@ -23,16 +23,19 @@ is absent.
 +	const char *p = saved_command_line;
 +
 +	while (p && *p) {
-+		if ((p == saved_command_line || p[-1] == ' ') &&
++		if ((p == saved_command_line || p[-1] == ' ' || p[-1] == '\t') &&
 +		    !strncmp(p, "active_bank=", 12)) {
 +			p += 12;
-+			if (p[0] == 'A' && (p[1] == '\0' || p[1] == ' '))
++			if (p[0] == 'A' &&
++			    (p[1] == '\0' || p[1] == ' ' || p[1] == '\t'))
 +				return "rootfsA";
-+			if (p[0] == 'B' && (p[1] == '\0' || p[1] == ' '))
++			if (p[0] == 'B' &&
++			    (p[1] == '\0' || p[1] == ' ' || p[1] == '\t'))
 +				return "rootfsB";
 +		}
-+		p = strchr(p, ' ');
-+		if (p)
++		while (*p && *p != ' ' && *p != '\t')
++			p++;
++		while (*p == ' ' || *p == '\t')
 +			p++;
 +	}
 +	return NULL;
@@ -43,7 +46,7 @@ is absent.
  
 @@ -433,12 +455,26 @@
  		 dev->ubi_num, dev->vol_id, vi->name);
- 	mutex_unlock(&devices_mutex);
+-	mutex_unlock(&devices_mutex);
  
 -	if (!strcmp(vi->name, "rootfs") &&
 -	    IS_ENABLED(CONFIG_MTD_ROOTFS_ROOT_DEV) &&
@@ -72,6 +75,7 @@ is absent.
 +			ubiblock_root_prio = prio;
 +		}
  	}
++	mutex_unlock(&devices_mutex);
  
  	return 0;
 @@ -601,9 +637,13 @@

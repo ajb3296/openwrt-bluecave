@@ -35,7 +35,7 @@
 
 #define GRX500_TS_DATA_VALID		BIT(31)
 #define GRX500_TS_CODE_MASK		GENMASK(11, 0)
-/* Valid ADC codes (~ -86 C to +180 C); rejects 0/4095 and glitch spikes */
+/* Valid ADC codes (~ -134 C to +184 C); rejects 0/4095 and glitch spikes */
 #define GRX500_TS_CODE_MIN		3100
 #define GRX500_TS_CODE_MAX		3950
 
@@ -90,20 +90,29 @@ static int grx500_thermal_sample_once(struct grx500_thermal *priv, u32 *code_out
 
 	mutex_lock(&priv->lock);
 
-	/* Vendor GRX500 normal-read sequence:
-	 * select channel 1, then clear EN_SHUNT and assert SOC_START in one write.
+	/* Power up sensor (EN_SHUNT=0), observe 160 us settling spec, then
+	 * start conversion (SOC_START=1) and wait 100 us before polling DATA_VALID
+	 * so we never sample a stale DATA_VALID=1 from a prior read.
 	 */
 	ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
 				 GRX500_TS_CH_SEL_MASK, GRX500_TS_CH_SEL_1);
 	if (!ret)
 		ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
 					 GRX500_TS_EN_SHUNT | GRX500_TS_SOC_START,
+					 0);
+	if (!ret) {
+		usleep_range(160, 250);
+		ret = regmap_update_bits(priv->regmap, priv->ctrl_reg,
+					 GRX500_TS_SOC_START,
 					 GRX500_TS_SOC_START);
-	if (!ret)
+	}
+	if (!ret) {
+		usleep_range(100, 150);
 		ret = regmap_read_poll_timeout(priv->regmap, priv->data_reg,
 					       val,
 					       (val & GRX500_TS_DATA_VALID) != 0,
 					       50, 50000);
+	}
 
 	/* Power down sensor between reads to minimize self-heating */
 	regmap_update_bits(priv->regmap, priv->ctrl_reg,
@@ -206,10 +215,13 @@ static int grx500_thermal_probe(struct platform_device *pdev)
 		dev_warn(dev, "failed to add hwmon sysfs: %d\n", ret);
 
 	ret = grx500_thermal_read_mc(priv, &temp_mc);
-	if (!ret)
-		dev_info(dev, "GRX500 SoC thermal sensor ready (%d.%d C)\n",
-			 temp_mc / 1000, abs(temp_mc % 1000) / 100);
-	else
+	if (!ret) {
+		unsigned int abs_mc = (unsigned int)abs(temp_mc);
+
+		dev_info(dev, "GRX500 SoC thermal sensor ready (%s%u.%u C)\n",
+			 temp_mc < 0 ? "-" : "",
+			 abs_mc / 1000, (abs_mc % 1000) / 100);
+	} else
 		dev_warn(dev, "GRX500 SoC thermal sensor initial read failed: %d\n",
 			 ret);
 

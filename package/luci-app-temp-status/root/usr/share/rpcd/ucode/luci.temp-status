@@ -1,7 +1,7 @@
 
 'use strict';
 
-import { chdir, lsdir, readfile, readlink, realpath, stat } from 'fs';
+import { lsdir, readfile, realpath, stat } from 'fs';
 
 const sysHwmon   = '/sys/class/hwmon';
 const sysThermal = '/sys/class/thermal';
@@ -36,13 +36,9 @@ function getHwmonData(tDevPath, tempData) {
 		for(let item in lsdir(sysHwmon)) {
 			if(match(item, /^hwmon[0-9]+$/)) {
 				let hwmonDirPath  = sprintf('%s/%s', sysHwmon, item);
-				let deviceDirPath = readlink(sprintf('%s/device', hwmonDirPath));
+				let deviceDirPath = realpath(sprintf('%s/device', hwmonDirPath));
 				if(deviceDirPath) {
-					chdir(hwmonDirPath);
-					let path = realpath(deviceDirPath);
-					if(path) {
-						tDevPath[path] = true;
-					}
+					tDevPath[deviceDirPath] = true;
 				}
 				if(stat(hwmonDirPath)?.type == 'directory') {
 					let m       = match(item, /[0-9]+/);
@@ -115,12 +111,11 @@ function getHwmonData(tDevPath, tempData) {
 function getThermalData(tDevPath, tempData) {
 	let thermal = [];
 	if(stat(sysThermal)?.type == 'directory') {
-		chdir(sysThermal);
 		for(let item in lsdir(sysThermal)) {
 			if(match(item, /^thermal_zone[0-9]+$/)) {
 				let thermalDirPath = sprintf('%s/%s', sysThermal, item);
-				let deviceDirPath  = readlink(thermalDirPath);
-				if(deviceDirPath && exists(tDevPath, realpath(deviceDirPath))) {
+				let deviceDirPath  = realpath(thermalDirPath);
+				if(deviceDirPath && exists(tDevPath, deviceDirPath)) {
 					continue;
 				}
 				let m            = match(item, /[0-9]+/);
@@ -180,14 +175,13 @@ const methods = {
 		call: function(request) {
 			const tpaths = request.args?.tpaths;
 			let tData    = {};
-			if(tpaths && length(tpaths) > 0) {
+			if(tpaths && type(tpaths) == 'array' && length(tpaths) > 0 && length(tpaths) <= 64) {
 				for(let i in tpaths) {
 					if(type(i) != 'string' ||
-					   !match(i, /^\/sys\/class\/(hwmon|thermal)\//) ||
-					   index(i, '..') >= 0)
+					   !match(i, /^\/sys\/class\/(hwmon\/hwmon[0-9]+\/temp[0-9]+_input|thermal\/thermal_zone[0-9]+\/temp)$/))
 						continue;
 					let t    = readFile(i);
-					tData[i] = (t && int(t));
+					tData[i] = (t && match(t, /^-?[0-9]+$/)) ? int(t) : null;
 				}
 			}
 			return { temp: tData };

@@ -7,18 +7,23 @@ RAMFS_COPY_BIN='fw_printenv fw_setenv'
 RAMFS_COPY_DATA='/etc/fw_env.config /var/lock/fw_printenv.lock'
 
 bluecave_get_active_bank() {
-	local bank chk
+	local tok bank chk
 
 	# 1) Prefer active_bank passed by stock U-Boot on kernel cmdline
-	bank=$(sed -n 's/.*active_bank=\([AB]\).*/\1/p' /proc/cmdline)
-	[ -n "$bank" ] && { echo "$bank"; return 0; }
+	#    (whitespace-delimited first match, matching kernel patch 969)
+	for tok in $(cat /proc/cmdline 2>/dev/null); do
+		case "$tok" in
+			active_bank=A) echo "A"; return 0 ;;
+			active_bank=B) echo "B"; return 0 ;;
+		esac
+	done
 
 	# 2) Fallback to U-Boot environment via fw_printenv (update_chk is authoritative)
 	if command -v fw_printenv >/dev/null 2>&1 && [ -s /etc/fw_env.config ]; then
 		chk=$(fw_printenv -n update_chk 2>/dev/null)
 		case "$chk" in
-			0) echo "A"; return 0 ;;
-			2) echo "B"; return 0 ;;
+			0|3) echo "A"; return 0 ;;
+			1|2) echo "B"; return 0 ;;
 		esac
 		bank=$(fw_printenv -n active_bank 2>/dev/null)
 		case "$bank" in
@@ -208,14 +213,16 @@ platform_do_upgrade() {
 		if command -v fw_setenv >/dev/null 2>&1 && [ -s /etc/fw_env.config ]; then
 			# Write kernel + rootfs to the INACTIVE bank and arm stock U-Boot
 			# to switch ONLY after flashing and volume update succeed.
-			local next_chk
+			local old_chk next_chk
 			if [ "$bank" = "B" ]; then
 				CI_KERNPART="kernelA"
 				CI_ROOTPART="rootfsA"
+				old_chk=2
 				next_chk=3
 			else
 				CI_KERNPART="kernelB"
 				CI_ROOTPART="rootfsB"
+				old_chk=0
 				next_chk=1
 			fi
 
@@ -231,6 +238,9 @@ platform_do_upgrade() {
 					sync
 					nand_do_upgrade_success
 				fi
+				# Roll back update_chk so a failed reset never
+				# boots the new bank with stale/missing overlay.
+				fw_setenv update_chk "$old_chk"
 			fi
 			# If rootfs_data was reclaimed early for space before an
 			# abort, recreate it and restore config for the old bank.
