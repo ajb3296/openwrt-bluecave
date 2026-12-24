@@ -198,16 +198,26 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	u32 magic = 0, i;
 	int ret;
 
-	priv->fw_ready = false;
+	WRITE_ONCE(priv->fw_ready, false);
+	WRITE_ONCE(priv->radio_on, false);
+	WRITE_ONCE(priv->test_ap_active, false);
 	priv->pre_activated = false;
 	priv->hdk_configured = false;
 	priv->calibrated = false;
+	priv->radar_enabled = false;
+	priv->op_freq = 0;
+	priv->op_width = 0;
+	priv->op_cf1 = 0;
+	priv->man_slot_busy_mask = 0;
 	priv->napi_empty_polls = 0;
 	for (i = 0; i < WAV500_MAX_VAPS; i++) {
 		if (priv->vifs[i]) {
 			priv->vifs[i]->vap_added = false;
 			priv->vifs[i]->vap_activated = false;
+			priv->vifs[i]->beacon_set = false;
 			priv->vifs[i]->ap_started = false;
+			memset(priv->vifs[i]->key_valid, 0,
+			       sizeof(priv->vifs[i]->key_valid));
 		}
 	}
 	priv->dp_irq_enabled = false;
@@ -216,6 +226,8 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	/* Mask interrupts and halt CPUs BEFORE freeing DMA rings/buffers */
 	wav500_w32(priv, WAV500_IRQ_MASK, 0);
 	wav500_put_cpus_to_reset(priv);
+	if (priv->irq_requested)
+		synchronize_irq(priv->irq);
 
 	/* Free any previous DMA ring/buffer pools before re-initializing */
 	wav500_dma_cleanup_rings(priv);
@@ -307,9 +319,11 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		ret = wav500_dma_init_rings(priv);
 		if (ret) {
 			dev_err(dev, "wav500_dma_init_rings failed: %d\n", ret);
-			priv->fw_ready = false;
+			WRITE_ONCE(priv->fw_ready, false);
 			wav500_w32(priv, WAV500_IRQ_MASK, 0);
 			wav500_put_cpus_to_reset(priv);
+			if (priv->irq_requested)
+				synchronize_irq(priv->irq);
 			return ret;
 		}
 		wav500_load_cal(priv);
@@ -340,10 +354,16 @@ err_fw_init:
 		WRITE_ONCE(priv->fw_ready, false);
 		wav500_w32(priv, WAV500_IRQ_MASK, 0);
 		wav500_put_cpus_to_reset(priv);
+		if (priv->irq_requested)
+			synchronize_irq(priv->irq);
 		wav500_dma_cleanup_rings(priv);
 		return ret;
 	}
 
+	wav500_w32(priv, WAV500_IRQ_MASK, 0);
+	wav500_put_cpus_to_reset(priv);
+	if (priv->irq_requested)
+		synchronize_irq(priv->irq);
 	dev_err(dev,
 		"CHI_MAGIC timeout: got 0x%08x (irqs=%u, irq_stat=0x%08x, umac_boot=0x%08x, lmac_boot=0x%08x)\n",
 		magic, priv->irq_count,
@@ -738,6 +758,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	mutex_init(&priv->fw_boot_lock);
 	mutex_init(&priv->man_lock);
 	init_completion(&priv->man_cfm);
+	INIT_WORK(&priv->radar_work, wav500_radar_work);
 	{
 		int s;
 
@@ -771,6 +792,37 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 		 &pdev->resource[0], priv->chip_id, chip_raw, prog_ver,
 		 priv->irq, pdev->msi_enabled ? "MSI" : "INTx");
 
+	/* Keep hardware IRQs masked until firmware boot enables them. */
+	wav500_w32(priv, WAV500_IRQ_MASK, 0);
+
+	set_wiphy_dev(wiphy, &pdev->dev);
+	ret = wav500_cfg_init_wiphy(priv);
+	if (ret) {
+		pci_free_irq_vectors(pdev);
+		wiphy_free(wiphy);
+		return ret;
+	}
+
+	ret = wiphy_register(wiphy);
+	if (ret) {
+		pci_free_irq_vectors(pdev);
+		wiphy_free(wiphy);
+		return ret;
+	}
+
+	ret = wav500_cfg_register_primary_vif(priv);
+	if (ret) {
+		pci_free_irq_vectors(pdev);
+		wiphy_unregister(wiphy);
+		wiphy_free(wiphy);
+		return ret;
+	}
+
+	pci_set_drvdata(pdev, priv);
+
+	/* Register IRQ handler only after wiphy, primary VIF, NAPI, workqueues,
+	 * and drvdata are completely initialized.
+	 */
 	if (priv->irq > 0) {
 		unsigned long irq_flags = pdev->msi_enabled ? 0 : IRQF_SHARED;
 
@@ -782,43 +834,6 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 		else
 			priv->irq_requested = true;
 	}
-
-	set_wiphy_dev(wiphy, &pdev->dev);
-	ret = wav500_cfg_init_wiphy(priv);
-	if (ret) {
-		if (priv->irq_requested) {
-			devm_free_irq(&pdev->dev, priv->irq, priv);
-			priv->irq_requested = false;
-		}
-		pci_free_irq_vectors(pdev);
-		wiphy_free(wiphy);
-		return ret;
-	}
-
-	ret = wiphy_register(wiphy);
-	if (ret) {
-		if (priv->irq_requested) {
-			devm_free_irq(&pdev->dev, priv->irq, priv);
-			priv->irq_requested = false;
-		}
-		pci_free_irq_vectors(pdev);
-		wiphy_free(wiphy);
-		return ret;
-	}
-
-	ret = wav500_cfg_register_primary_vif(priv);
-	if (ret) {
-		if (priv->irq_requested) {
-			devm_free_irq(&pdev->dev, priv->irq, priv);
-			priv->irq_requested = false;
-		}
-		pci_free_irq_vectors(pdev);
-		wiphy_unregister(wiphy);
-		wiphy_free(wiphy);
-		return ret;
-	}
-
-	pci_set_drvdata(pdev, priv);
 	device_create_file(&pdev->dev, &dev_attr_fw_boot);
 	device_create_file(&pdev->dev, &dev_attr_test_ap);
 	device_create_file(&pdev->dev, &dev_attr_coc_enable);
@@ -901,6 +916,7 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	pci_free_irq_vectors(pdev);
 	WRITE_ONCE(priv->fw_ready, false);
 	wav500_put_cpus_to_reset(priv);
+	cancel_work_sync(&priv->radar_work);
 	wav500_dma_stop_watchdog(priv);
 	wiphy_lock(priv->wiphy);
 	wav500_coc_stop(priv);

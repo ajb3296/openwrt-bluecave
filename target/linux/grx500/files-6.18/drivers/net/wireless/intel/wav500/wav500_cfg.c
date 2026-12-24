@@ -693,6 +693,14 @@ static int wav500_cfg_del_virtual_intf(struct wiphy *wiphy,
 		cancel_scan = true;
 	}
 	spin_unlock_bh(&priv->dp_lock);
+	{
+		unsigned long rflags;
+
+		spin_lock_irqsave(&priv->ind_lock, rflags);
+		if (priv->radar_cac_ndev == ndev)
+			priv->radar_cac_ndev = NULL;
+		spin_unlock_irqrestore(&priv->ind_lock, rflags);
+	}
 	if (priv->cac_active && priv->cac_ndev == ndev)
 		wav500_cac_abort(priv, true);
 	if (priv->csa_ndev == ndev)
@@ -793,8 +801,13 @@ static int wav500_cfg_add_key(struct wiphy *wiphy, struct net_device *netdev,
 		if (!mac_addr || wav500_sta_find_sid(priv, vif->vap_id, mac_addr, &sid))
 			return -ENOENT;
 	}
-	return wav500_umi_set_key(priv, vif->vap_id, sid, key_index,
-				  pairwise, params);
+	{
+		int ret = wav500_umi_set_key(priv, vif->vap_id, sid, key_index,
+					     pairwise, params);
+		if (!ret && !pairwise && key_index <= 3)
+			vif->key_valid[key_index] = true;
+		return ret;
+	}
 }
 
 static int wav500_cfg_del_key(struct wiphy *wiphy, struct net_device *netdev,
@@ -816,6 +829,8 @@ static int wav500_cfg_del_key(struct wiphy *wiphy, struct net_device *netdev,
 		spin_unlock_irqrestore(&vif->igtk_lock, flags);
 		return 0;
 	}
+	if (!pairwise && key_index <= 3)
+		vif->key_valid[key_index] = false;
 
 	/* Confirmed against vendor mtlk.ko (_del_key): WAV500 FW has no
 	 * UMI_CLEAR_KEY command (cipher=0 in UMI_SET_KEY is TKIP, not NONE).
@@ -834,6 +849,10 @@ static int wav500_cfg_set_default_key(struct wiphy *wiphy,
 
 	if (!priv->fw_ready || !vif->vap_added)
 		return -ENODEV;
+	if (key_index > 3)
+		return -EINVAL;
+	if (!vif->key_valid[key_index])
+		return -ENOENT;
 	return wav500_umi_set_default_key(priv, vif->vap_id, 0x3ffa,
 					  multicast || !unicast, key_index);
 }
@@ -1883,6 +1902,62 @@ static void wav500_cac_abort(struct wav500_priv *priv, bool notify)
 	}
 }
 
+void wav500_radar_work(struct work_struct *w)
+{
+	struct wav500_priv *priv = container_of(w, struct wav500_priv, radar_work);
+	struct cfg80211_chan_def chandef = { };
+	struct net_device *cac_ndev = NULL;
+	unsigned int cac_link_id = 0;
+	unsigned long flags;
+	bool pending, was_cac, have_chandef = false;
+
+	wiphy_lock(priv->wiphy);
+	spin_lock_irqsave(&priv->ind_lock, flags);
+	pending = priv->radar_pending;
+	priv->radar_pending = false;
+	was_cac = priv->radar_was_cac;
+	priv->radar_was_cac = false;
+	cac_ndev = priv->radar_cac_ndev;
+	priv->radar_cac_ndev = NULL;
+	cac_link_id = priv->radar_cac_link_id;
+	if (was_cac) {
+		chandef = priv->radar_chandef;
+		have_chandef = !!chandef.chan;
+	}
+	spin_unlock_irqrestore(&priv->ind_lock, flags);
+
+	if (!pending) {
+		wiphy_unlock(priv->wiphy);
+		return;
+	}
+
+	if (was_cac)
+		cancel_delayed_work_sync(&priv->cac_work);
+
+	if (!have_chandef && priv->op_freq) {
+		struct ieee80211_channel *ch =
+			ieee80211_get_channel(priv->wiphy, priv->op_freq);
+
+		if (ch) {
+			chandef.chan = ch;
+			chandef.width =
+				priv->op_width == 2 ? NL80211_CHAN_WIDTH_80 :
+				priv->op_width == 1 ? NL80211_CHAN_WIDTH_40 :
+						      NL80211_CHAN_WIDTH_20;
+			chandef.center_freq1 = priv->op_cf1 ?: priv->op_freq;
+			have_chandef = true;
+		}
+	}
+
+	if (cac_ndev && have_chandef)
+		cfg80211_cac_event(cac_ndev, &chandef,
+				   NL80211_RADAR_CAC_ABORTED,
+				   GFP_KERNEL, cac_link_id);
+	if (have_chandef)
+		cfg80211_radar_event(priv->wiphy, &chandef, GFP_KERNEL);
+	wiphy_unlock(priv->wiphy);
+}
+
 static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 					    struct net_device *dev,
 					    struct cfg80211_chan_def *chandef,
@@ -2512,6 +2587,7 @@ void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv)
 			struct net_device *ndev = vif->ndev;
 
 			WRITE_ONCE(priv->vifs[i], NULL);
+			wav500_vif_clear_igtk(vif);
 			wav500_vif_free_beacon(vif);
 			unregister_netdev(ndev);
 		}

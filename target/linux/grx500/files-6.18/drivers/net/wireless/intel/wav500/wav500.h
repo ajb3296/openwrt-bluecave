@@ -173,6 +173,7 @@ struct wav500_vif {
 	u64 igtk_ipn[2];
 	bool igtk_valid[2];
 	u8 igtk_active; /* 4 or 5, 0 if unset */
+	bool key_valid[4]; /* installed group/WEP key slots 0..3 */
 };
 
 struct wav500_chi {
@@ -270,12 +271,18 @@ struct wav500_priv {
 	bool radar_enabled;
 	char reg_alpha2[2];
 	enum nl80211_dfs_regions dfs_region;
-	/* DFS CAC state (driven by ops->start_radar_detection / end_cac). */
+	/* DFS CAC & radar event offload (processed outside ind_lock) */
 	struct delayed_work cac_work;
 	struct cfg80211_chan_def cac_chandef;
 	struct net_device *cac_ndev;
 	unsigned int cac_link_id;
 	bool cac_active;
+	struct work_struct radar_work;
+	bool radar_pending;
+	bool radar_was_cac;
+	struct net_device *radar_cac_ndev;
+	unsigned int radar_cac_link_id;
+	struct cfg80211_chan_def radar_chandef;
 	/* cfg80211 scan: FW SET_CHAN sweep, results routed via inform_bss. */
 	struct cfg80211_scan_request *scan_req;
 	struct wiphy_delayed_work scan_work;
@@ -351,6 +358,7 @@ struct wav500_priv {
 	u16 man_pending_idx;
 	u16 man_pending_msg_id;
 	u16 man_next_slot;
+	u32 man_slot_busy_mask;
 	int man_err;
 	u8 man_cfm_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
 	u32 man_cfm_count;
@@ -461,6 +469,7 @@ extern const struct cfg80211_ops wav500_cfg80211_ops;
 int wav500_cfg_init_wiphy(struct wav500_priv *priv);
 int wav500_cfg_register_primary_vif(struct wav500_priv *priv);
 void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv);
+void wav500_radar_work(struct work_struct *w);
 void wav500_survey_record_rx(struct wav500_priv *priv, u32 freq, int rssi_dbm);
 bool wav500_any_ap_started(struct wav500_priv *priv);
 

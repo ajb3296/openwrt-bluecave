@@ -1,0 +1,185 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: grx500: harden GSWIP3 CPU FDB FID, CBM ISR/stop/remove, and HDMA reset/alloc
+
+1. lantiq_gswip_common.c:
+   - Pass struct dsa_bridge into gswip_port_fdb() so GSWIP 3.0 uses
+     bridge.num directly instead of gswip_port_fid(priv, port), which
+     returned standalone FID 0x20 for CPU port 0 (where dp->bridge is NULL).
+2. cqm/grx500/cbm_intr.c:
+   - Handle FSQM0 (0x30) and FSQM1 (0xC0) with independent if-statements
+     so simultaneous interrupts do not leave FSQM1_IRNCR wedged, and
+     return IRQ_NONE when all IRNCR registers are zero (IRQF_SHARED).
+3. dma/hdma.c:
+   - Hold pctrl->ctrl_lock while polling DMA_CCTRL_RST in ltq_dma_chan_reset()
+     and fix the inverted post-decrement timeout check.
+   - Fix 32-bit phys + bytes wraparound in ltq_dma_chan_desc_alloc().
+4. xrx500-cbm.c:
+   - Guard mod_timer(&priv->restart) with !READ_ONCE(priv->closing) in
+     xrx500_cbm_xmit() and use netif_tx_disable() in xrx500_cbm_stop()
+     before timer_delete_sync().
+   - Detach the HDMA RX callback with (NULL, NULL) in xrx500_cbm_remove()
+     so synchronize_irq() completes before free_netdev().
+
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -1348,7 +1348,7 @@ static int gswip_port_stp_state_set(stru
+ }
+ 
+ static int gswip_port_fdb(struct dsa_switch *ds, int port,
+-			  struct net_device *bridge, const unsigned char *addr,
++			  struct dsa_bridge bridge, const unsigned char *addr,
+ 			  u16 vid, bool add)
+ {
+ 	struct gswip_priv *priv = ds->priv;
+@@ -1358,17 +1358,17 @@ static int gswip_port_fdb(struct dsa_swi
+ 	int i;
+ 	int err;
+ 
+-	/* Where the model confines the destination lookup to a forwarding
+-	 * domain, the entry has to be planted in the domain that lookup runs
+-	 * in - the port's own - rather than in the one the VLAN tables carry,
+-	 * or it is never found. The port is in @bridge here, so the two ways
+-	 * of naming the domain agree.
++	/* Where the model confines destination lookup to a forwarding domain,
++	 * plant the entry in @bridge.num rather than calling gswip_port_fid():
++	 * for host FDB entries on the CPU port, dsa_to_port(ds, port)->bridge
++	 * is NULL and gswip_port_fid() would place them in the standalone FID
++	 * instead of the bridge's FID.
+ 	 */
+ 	if (priv->hw_info->port_set_fid) {
+-		fid = gswip_port_fid(priv, port);
++		fid = bridge.num;
+ 	} else {
+ 		for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
+-			if (priv->vlans[i].bridge == bridge) {
++			if (priv->vlans[i].bridge == bridge.dev) {
+ 				fid = priv->vlans[i].fid;
+ 				break;
+ 			}
+@@ -1377,7 +1377,7 @@ static int gswip_port_fdb(struct dsa_swi
+ 
+ 	if (fid == -1) {
+ 		dev_err(priv->dev, "no FID found for bridge %s\n",
+-			bridge->name);
++			bridge.dev ? bridge.dev->name : "(null)");
+ 		return -EINVAL;
+ 	}
+ 
+@@ -1410,7 +1410,7 @@ static int gswip_port_fdb_add(struct dsa
+ 	if (db.type != DSA_DB_BRIDGE)
+ 		return -EOPNOTSUPP;
+ 
+-	return gswip_port_fdb(ds, port, db.bridge.dev, addr, vid, true);
++	return gswip_port_fdb(ds, port, db.bridge, addr, vid, true);
+ }
+ 
+ static int gswip_port_fdb_del(struct dsa_switch *ds, int port,
+@@ -1420,7 +1420,7 @@ static int gswip_port_fdb_del(struct dsa
+ 	if (db.type != DSA_DB_BRIDGE)
+ 		return -EOPNOTSUPP;
+ 
+-	return gswip_port_fdb(ds, port, db.bridge.dev, addr, vid, false);
++	return gswip_port_fdb(ds, port, db.bridge, addr, vid, false);
+ }
+ 
+ static int gswip_port_fdb_dump(struct dsa_switch *ds, int port,
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm_intr.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm_intr.c
+@@ -222,6 +222,9 @@ irqreturn_t cbm_isr_0(int irq, void *dev
+ 	pr_debug("cbm: isr0: cbm_irncr=0x%x igp_irncr=0x%x egp_irncr=0x%x\n",
+ 		 cbm_irncr, igp_irncr, egp_irncr);
+ 
++	if (!cbm_irncr && !igp_irncr && !egp_irncr)
++		return IRQ_NONE;
++
+ 	/* (b) cbm_irncr dispatch — FSQM0 / FSQM1 / LS-trace. */
+ 	if (cbm_irncr != 0) {
+ 		if (cbm_irncr & 0x3)
+@@ -234,7 +237,8 @@ irqreturn_t cbm_isr_0(int irq, void *dev
+ 			if (cbm_irncr & 0x30) {
+ 				pr_debug("cbm: isr0: FSQM0 interrupt\n");
+ 				fsqm_intr_handler(0);
+-			} else if (cbm_irncr & 0xC0) {
++			}
++			if (cbm_irncr & 0xC0) {
+ 				pr_debug("cbm: isr0: FSQM1 interrupt\n");
+ 				fsqm_intr_handler(1);
+ 			}
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1434,6 +1434,7 @@ int ltq_dma_chan_reset(u32 chan)
+ {
+ 	int i = 10000;
+ 	unsigned long flags;
++	u32 reg = 0;
+ 	struct dmax_chan *pch = dma_chan_l2p(chan);
+ 	struct dma_ctrl *pctrl;
+ 
+@@ -1447,11 +1448,11 @@ int ltq_dma_chan_reset(u32 chan)
+ 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
+ 	ltq_dma_w32_mask(pctrl, 0, DMA_CCTRL_RST, DMA_CCTRL);
++	/* Wait for the RST bit to self-clear while DMA_CS stays pinned. */
++	while (i > 0 && ((reg = ltq_dma_r32(pctrl, DMA_CCTRL)) & DMA_CCTRL_RST))
++		i--;
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+-	/* Wait for the RST bit to self-clear. */
+-	while ((ltq_dma_r32(pctrl, DMA_CCTRL) & DMA_CCTRL_RST) && i--)
+-		;
+-	if (i == 0)
++	if (i == 0 && (reg & DMA_CCTRL_RST))
+ 		dev_err(pctrl->dev, "%s chan %d reset failed\n",
+ 			pctrl->name, pch->nr);
+ 	pch->rst = 1;
+@@ -1646,7 +1647,8 @@ int ltq_dma_chan_desc_alloc(u32 chan, u3
+ 	if (!vaddr)
+ 		return -ENOMEM;
+ 
+-	if (phys < PHYS_OFFSET || phys + bytes > HDMA_UNCAC_DRAM_LIMIT) {
++	if (phys < PHYS_OFFSET || phys >= HDMA_UNCAC_DRAM_LIMIT ||
++	    bytes > HDMA_UNCAC_DRAM_LIMIT - phys) {
+ 		dev_err(pctrl->dev,
+ 			"desc ring 0x%llx+0x%zx outside the KSEG1-addressable DRAM window [0x%lx,0x%lx), refusing the ring\n",
+ 			(unsigned long long)phys, bytes,
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -1975,8 +1975,9 @@ static netdev_tx_t xrx500_cbm_xmit(struc
+ 		if (!seg_pa) {
+ 			atomic64_inc(&priv->stats.stops);
+ 			netif_tx_stop_all_queues(ndev);
+-			mod_timer(&priv->restart,
+-				  jiffies + XRX500_CBM_RESTART_DELAY);
++			if (!READ_ONCE(priv->closing))
++				mod_timer(&priv->restart,
++					  jiffies + XRX500_CBM_RESTART_DELAY);
+ 			local_irq_restore(flags);
+ 			return NETDEV_TX_BUSY;
+ 		}
+@@ -2598,7 +2599,8 @@ static int xrx500_cbm_stop(struct net_de
+ 	struct xrx500_cbm *priv = netdev_priv(ndev);
+ 
+ 	netif_carrier_off(ndev);
+-	netif_tx_stop_all_queues(ndev);
++	WRITE_ONCE(priv->closing, true);
++	netif_tx_disable(ndev);
+ 
+ 	/*
+ 	 * The release poll rearms itself, and it cannot be shut down here:
+@@ -2608,7 +2610,6 @@ static int xrx500_cbm_stop(struct net_de
+ 	 * device as going down instead stops the poll rearming, and the wait
+ 	 * then drains it.
+ 	 */
+-	WRITE_ONCE(priv->closing, true);
+ 	timer_delete_sync(&priv->restart);
+ 
+ 	if (READ_ONCE(priv->rx.active)) {
+@@ -3240,8 +3241,7 @@ static void xrx500_cbm_remove(struct pla
+ 	 * built in.
+ 	 */
+ 	if (own_rx)
+-		ltq_dma_chan_pseudo_irq_handler_callback_cfg(priv->rx_chan,
+-							     xrx500_cbm_rx_intr,
++		ltq_dma_chan_pseudo_irq_handler_callback_cfg(priv->rx_chan, NULL,
+ 							     NULL);
+ 
+ 	timer_shutdown_sync(&priv->restart);

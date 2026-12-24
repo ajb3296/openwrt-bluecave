@@ -6,13 +6,48 @@ xrx500_cbm_rx_intr() (which only calls hardirq-safe napi_schedule())
 adds an extra TASKLET softirq hop on every single RX interrupt (~200k
 wasted tasklets on CPU0 during a gigabit transfer).
 
-Publish pch->priv before pch->intr_handler with a release/acquire pair
-so hardirq reads cannot race callback registration, and invoke
-intr_handler() directly in dma_chan_interrupt().
+Invoke intr_handler() directly in dma_chan_interrupt() with a
+release/acquire pair, synchronize in-flight IRQ/tasklet handlers before
+updating pch->priv in ltq_dma_chan_pseudo_irq_handler_callback_cfg()
+(also allowing NULL handler for clean detach), and add full smp_mb() +
+atomic_cmpxchg() synchronization on the fallback dma_in_process tasklet
+handshake.
 
 --- a/drivers/net/ethernet/lantiq/dma/hdma.c
 +++ b/drivers/net/ethernet/lantiq/dma/hdma.c
-@@ -758,6 +758,18 @@ static irqreturn_t dma_chan_interrupt(in
+@@ -720,20 +720,25 @@ static void do_dma_tasklet(unsigned long
+ 		pport = &pctrl->ports[0];
+ 		pch = &pport->chans[ch_nr];
+ 		clear_bit(ch_nr, pctrl->dma_int_status);
+-		if (pch->intr_handler) {
+-			flags = dma_chan_tx(pch) ? TRANSMIT_CPT_INT : RCV_INT;
+-			pch->intr_handler(pch->lnr, pch->priv, flags);
++		{
++			intr_handler_t handler = READ_ONCE(pch->intr_handler);
++
++			if (handler) {
++				flags = dma_chan_tx(pch) ? TRANSMIT_CPT_INT : RCV_INT;
++				smp_rmb();
++				handler(pch->lnr, READ_ONCE(pch->priv), flags);
++			}
+ 		}
+ 	}
+ 	/*
+ 	 * Sanity check: a new IRQ may have raced in during the gap between
+ 	 * the while loop exit and the in-process clear.
+ 	 */
+ 	atomic_set(&pctrl->dma_in_process, 0);
+-	if (!bitmap_empty(pctrl->dma_int_status, pctrl->chans)) {
+-		atomic_set(&pctrl->dma_in_process, 1);
++	smp_mb();
++	if (!bitmap_empty(pctrl->dma_int_status, pctrl->chans) &&
++	    atomic_cmpxchg(&pctrl->dma_in_process, 0, 1) == 0)
+ 		tasklet_schedule(&pctrl->dma_tasklet);
+-	}
+ }
+ 
+ /* AVM hdma.c:2959-2962 verbatim. */
+@@ -758,14 +763,25 @@ static irqreturn_t dma_chan_interrupt(in
  	ltq_dma_w32(pctrl, DMA_CI_ALL, DMA_CIS);
  	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
  
@@ -30,13 +65,36 @@ intr_handler() directly in dma_chan_interrupt().
 +
  	/* Record this channel interrupt for the tasklet. */
  	set_bit(dma_irq_to_chan_nr(pctrl, irq), pctrl->dma_int_status);
++	smp_mb__after_atomic();
  
-@@ -1738,8 +1747,9 @@ int ltq_dma_chan_pseudo_irq_handler_call
+ 	/* If not in process, invoke the tasklet. */
+-	if (!atomic_read(&pctrl->dma_in_process)) {
+-		atomic_set(&pctrl->dma_in_process, 1);
++	if (atomic_cmpxchg(&pctrl->dma_in_process, 0, 1) == 0)
+ 		tasklet_schedule(&pctrl->dma_tasklet);
+-	}
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -1732,13 +1749,21 @@ int ltq_dma_chan_pseudo_irq_handler_call
+ 						 void *priv)
+ {
+ 	struct dmax_chan *pch = dma_chan_l2p(chan);
++	struct dma_ctrl *pctrl;
+ 
+-	if (WARN_ON(!handler || !pch))
++	if (WARN_ON(!pch))
  		return -EINVAL;
++	pctrl = dma_chan_get_controller(pch);
  
  	mutex_lock(&pch->ch_lock);
 -	pch->intr_handler = handler;
 -	pch->priv = priv;
++	WRITE_ONCE(pch->intr_handler, NULL);
++	if (pch->irq > 0)
++		synchronize_irq(pch->irq);
++	if (pctrl)
++		tasklet_unlock_wait(&pctrl->dma_tasklet);
 +	WRITE_ONCE(pch->priv, priv);
 +	smp_wmb();
 +	WRITE_ONCE(pch->intr_handler, handler);

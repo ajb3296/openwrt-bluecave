@@ -238,6 +238,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 			u16 msg_id = (hdr1 >> 16) & 0xffff;
 
 			priv->man_cfm_count++;
+			if (idx < 32)
+				priv->man_slot_busy_mask &= ~BIT(idx);
 			if (priv->man_pending && idx == priv->man_pending_idx &&
 			    (msg_id & 0x0fff) == (priv->man_pending_msg_id & 0x0fff)) {
 				wav500_shram_read_bytes(priv,
@@ -285,6 +287,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				priv->radar_enabled = false;
 				priv->cac_active = false;
 				priv->dp_irq_enabled = false;
+				priv->man_slot_busy_mask = 0;
 				wav500_sta_clear_all_atomic(priv);
 				{
 					int v;
@@ -297,6 +300,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 							vif->vap_activated = false;
 							vif->beacon_set = false;
 							vif->ap_started = false;
+							memset(vif->key_valid, 0,
+							       sizeof(vif->key_valid));
 							if (vif->ndev)
 								netif_carrier_off(vif->ndev);
 						}
@@ -311,43 +316,26 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 			} else if (ind_id == WAV500_UMI_IND_RADAR_DETECTED) {
 				u8 chan = p0 & 0xff;
 				u8 rtype = (p0 >> 8) & 0xff;
-				struct cfg80211_chan_def chandef = { };
-				struct net_device *cac_ndev = NULL;
-				unsigned int cac_link_id = 0;
-				bool have_chandef = false;
 
 				dev_info(dev, "RADAR detected ch=%u type=%u\n",
 					 chan, rtype);
+				/* Defer cancel_delayed_work() and cfg80211 radar/CAC
+				 * notifications to radar_work so we never call external
+				 * cfg80211 APIs while holding hardirq ind_lock/man_lock.
+				 */
 				if (priv->cac_active && priv->cac_chandef.chan) {
 					priv->cac_active = false;
-					cac_ndev = priv->cac_ndev;
-					cac_link_id = priv->cac_link_id;
+					priv->radar_was_cac = true;
+					priv->radar_cac_ndev = priv->cac_ndev;
+					priv->radar_cac_link_id = priv->cac_link_id;
 					priv->cac_ndev = NULL;
-					chandef = priv->cac_chandef;
-					have_chandef = true;
-					cancel_delayed_work(&priv->cac_work);
-				} else {
-					struct ieee80211_channel *ch =
-						ieee80211_get_channel(priv->wiphy,
-								      priv->op_freq);
-
-					if (ch) {
-						chandef.chan = ch;
-						chandef.width =
-							priv->op_width == 2 ? NL80211_CHAN_WIDTH_80 :
-							priv->op_width == 1 ? NL80211_CHAN_WIDTH_40 :
-									      NL80211_CHAN_WIDTH_20;
-						chandef.center_freq1 = priv->op_cf1;
-						have_chandef = true;
-					}
+					priv->radar_chandef = priv->cac_chandef;
+				} else if (!priv->radar_pending) {
+					priv->radar_was_cac = false;
+					priv->radar_cac_ndev = NULL;
 				}
-				if (cac_ndev && have_chandef)
-					cfg80211_cac_event(cac_ndev, &chandef,
-							   NL80211_RADAR_CAC_ABORTED,
-							   GFP_ATOMIC, cac_link_id);
-				if (have_chandef)
-					cfg80211_radar_event(priv->wiphy,
-							     &chandef, GFP_ATOMIC);
+				priv->radar_pending = true;
+				schedule_work(&priv->radar_work);
 			} else if (ind_id != 0x332a) {
 				dev_dbg(dev, "MAN_IND rx: idx=%u msg_id=0x%04x p0=0x%08x p1=0x%08x\n",
 					idx, ind_id, p0, p1);
@@ -397,7 +385,36 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		return -ENODATA;
 	}
 
-	slot_idx = priv->man_next_slot++ % chi->man_req_bdr_cnt;
+	/* Pick a free man_req BDR slot not still owned by FW after a prior
+	 * timeout (prevents 2-slot SHRAM clobber and stale-CFM ABA mismatch).
+	 */
+	{
+		u16 nslots = min_t(u16, chi->man_req_bdr_cnt, 32);
+		u16 k;
+		bool found = false;
+
+		spin_lock_irqsave(&priv->ind_lock, flags);
+		for (k = 0; k < nslots; k++) {
+			u16 cand = (priv->man_next_slot + k) % chi->man_req_bdr_cnt;
+
+			if (cand >= 32 || !(priv->man_slot_busy_mask & BIT(cand))) {
+				slot_idx = cand;
+				priv->man_next_slot = (cand + 1) % chi->man_req_bdr_cnt;
+				if (cand < 32)
+					priv->man_slot_busy_mask |= BIT(cand);
+				found = true;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&priv->ind_lock, flags);
+		if (!found) {
+			dev_warn_ratelimited(&priv->pdev->dev,
+					     "UMI MAN_REQ ring busy (mask=0x%x) for id=0x%04x\n",
+					     priv->man_slot_busy_mask, msg_id);
+			mutex_unlock(&priv->man_lock);
+			return -EBUSY;
+		}
+	}
 	slot_off = chi->man_req_bdr_off + slot_idx * WAV500_MAN_REQ_SLOT_SIZE;
 
 	/* Write 16-byte BDR header (msg_id in word 1 bits [31:16]) */
@@ -1061,6 +1078,7 @@ void wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id)
 	if (vif) {
 		vif->vap_activated = false;
 		vif->beacon_set = false;
+		memset(vif->key_valid, 0, sizeof(vif->key_valid));
 	}
 
 	if (was_added && priv->fw_ready)
@@ -1579,8 +1597,11 @@ static void wav500_check_beacon_stats(struct wav500_priv *priv)
 	u8 rsp[8] = { };
 	int i, diffs = 0, ret;
 
-	if (!sz)
+	if (sz < 4 || sz > 32768 || (sz & 3)) {
+		if (sz)
+			dev_warn(dev, "ignoring unexpected stats_data_size=%u\n", sz);
 		return;
+	}
 	alloc_sz = ALIGN(sz, PAGE_SIZE);
 	buf = dma_alloc_coherent(dev, alloc_sz, &dma, GFP_KERNEL);
 	snap = kmalloc(sz, GFP_KERNEL);
