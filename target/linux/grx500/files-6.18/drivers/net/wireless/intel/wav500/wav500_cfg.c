@@ -26,6 +26,9 @@
 #define WAV500_SCAN_DWELL_MS	120
 
 static void wav500_scan_finish(struct wav500_priv *priv, bool aborted);
+static void wav500_cac_abort_ndev(struct wav500_priv *priv,
+				  const struct net_device *match_ndev,
+				  bool notify);
 static void wav500_cac_abort(struct wav500_priv *priv, bool notify);
 static void wav500_csa_cancel(struct wav500_priv *priv);
 static void wav500_csa_cancel_vif(struct wav500_vif *vif);
@@ -576,8 +579,7 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	wav500_vif_clear_igtk(vif);
 	netif_carrier_off(dev);
 
-	if (priv->cac_active && priv->cac_ndev == dev)
-		wav500_cac_abort(priv, true);
+	wav500_cac_abort_ndev(priv, dev, true);
 	wav500_csa_cancel_vif(vif);
 
 	if (!wav500_any_ap_started(priv)) {
@@ -700,16 +702,7 @@ static int wav500_cfg_del_virtual_intf(struct wiphy *wiphy,
 		cancel_scan = true;
 	}
 	spin_unlock_bh(&priv->dp_lock);
-	{
-		unsigned long rflags;
-
-		spin_lock_irqsave(&priv->ind_lock, rflags);
-		if (priv->radar_cac_ndev == ndev)
-			priv->radar_cac_ndev = NULL;
-		spin_unlock_irqrestore(&priv->ind_lock, rflags);
-	}
-	if (priv->cac_active && priv->cac_ndev == ndev)
-		wav500_cac_abort(priv, true);
+	wav500_cac_abort_ndev(priv, ndev, true);
 	if (priv->csa_ndev == ndev)
 		priv->csa_ndev = NULL;
 	wav500_csa_cancel_vif(vif);
@@ -1849,15 +1842,34 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 	return 0;
 }
 
-static void wav500_cac_work(struct work_struct *work)
+static bool wav500_ndev_is_live(struct wav500_priv *priv,
+				const struct net_device *ndev)
 {
-	struct delayed_work *dwork = to_delayed_work(work);
+	int i;
+
+	if (!ndev)
+		return false;
+	for (i = 0; i < WAV500_MAX_VAPS; i++) {
+		struct wav500_vif *vif = priv->vifs[i];
+
+		if (vif && vif->ndev == ndev)
+			return true;
+	}
+	return false;
+}
+
+static void wav500_cac_work(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct wiphy_delayed_work *dwork =
+		container_of(work, struct wiphy_delayed_work, work);
 	struct wav500_priv *priv = container_of(dwork, struct wav500_priv,
 						cac_work);
 	struct net_device *ndev;
 	struct cfg80211_chan_def chandef;
 	unsigned long flags;
 	unsigned int link_id;
+
+	lockdep_assert_wiphy(wiphy);
 
 	spin_lock_irqsave(&priv->ind_lock, flags);
 	if (!priv->cac_active) {
@@ -1871,7 +1883,7 @@ static void wav500_cac_work(struct work_struct *work)
 	priv->cac_ndev = NULL;
 	spin_unlock_irqrestore(&priv->ind_lock, flags);
 
-	if (!ndev || !chandef.chan)
+	if (!wav500_ndev_is_live(priv, ndev) || !chandef.chan)
 		return;
 
 	dev_info(&priv->pdev->dev,
@@ -1882,31 +1894,56 @@ static void wav500_cac_work(struct work_struct *work)
 			   GFP_KERNEL, link_id);
 }
 
-static void wav500_cac_abort(struct wav500_priv *priv, bool notify)
+static void wav500_cac_abort_ndev(struct wav500_priv *priv,
+				  const struct net_device *match_ndev,
+				  bool notify)
 {
-	struct net_device *ndev;
-	struct cfg80211_chan_def chandef;
+	struct net_device *ndev = NULL;
+	struct cfg80211_chan_def chandef = { };
 	unsigned long flags;
-	unsigned int link_id;
-	bool was_active;
+	unsigned int link_id = 0;
+	bool was_active = false;
 
-	cancel_delayed_work_sync(&priv->cac_work);
+	lockdep_assert_wiphy(priv->wiphy);
+
+	/* Atomically clear both active CAC and any pending radar_cac_ndev
+	 * under a single ind_lock critical section so hardirq poll_rx cannot
+	 * move match_ndev into radar_cac_ndev before we unregister it.
+	 */
 	spin_lock_irqsave(&priv->ind_lock, flags);
-	was_active = priv->cac_active;
-	priv->cac_active = false;
-	ndev = priv->cac_ndev;
-	chandef = priv->cac_chandef;
-	link_id = priv->cac_link_id;
-	priv->cac_ndev = NULL;
+	if (match_ndev) {
+		if (priv->radar_cac_ndev == match_ndev)
+			priv->radar_cac_ndev = NULL;
+	} else {
+		priv->radar_cac_ndev = NULL;
+	}
+	if (priv->cac_active &&
+	    (!match_ndev || priv->cac_ndev == match_ndev)) {
+		was_active = true;
+		priv->cac_active = false;
+		ndev = priv->cac_ndev;
+		chandef = priv->cac_chandef;
+		link_id = priv->cac_link_id;
+		priv->cac_ndev = NULL;
+	}
 	spin_unlock_irqrestore(&priv->ind_lock, flags);
 
-	if (was_active && notify && ndev && chandef.chan) {
+	if (was_active || !match_ndev)
+		wiphy_delayed_work_cancel(priv->wiphy, &priv->cac_work);
+
+	if (was_active && notify && wav500_ndev_is_live(priv, ndev) &&
+	    chandef.chan) {
 		dev_info(&priv->pdev->dev,
 			 "DFS CAC aborted: freq=%uMHz\n",
 			 chandef.chan->center_freq);
 		cfg80211_cac_event(ndev, &chandef, NL80211_RADAR_CAC_ABORTED,
 				   GFP_KERNEL, link_id);
 	}
+}
+
+static void wav500_cac_abort(struct wav500_priv *priv, bool notify)
+{
+	wav500_cac_abort_ndev(priv, NULL, notify);
 }
 
 void wav500_radar_work(struct work_struct *w)
@@ -1939,7 +1976,7 @@ void wav500_radar_work(struct work_struct *w)
 	}
 
 	if (was_cac)
-		cancel_delayed_work_sync(&priv->cac_work);
+		wiphy_delayed_work_cancel(priv->wiphy, &priv->cac_work);
 
 	if (!have_chandef && priv->op_freq) {
 		struct ieee80211_channel *ch =
@@ -1956,7 +1993,7 @@ void wav500_radar_work(struct work_struct *w)
 		}
 	}
 
-	if (cac_ndev && have_chandef)
+	if (wav500_ndev_is_live(priv, cac_ndev) && have_chandef)
 		cfg80211_cac_event(cac_ndev, &chandef,
 				   NL80211_RADAR_CAC_ABORTED,
 				   GFP_KERNEL, cac_link_id);
@@ -2086,8 +2123,8 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	/* Add a small margin so cfg80211_cac_event()'s jiffies >= timeout
 	 * check is guaranteed to pass when the work runs.
 	 */
-	schedule_delayed_work(&priv->cac_work,
-			      msecs_to_jiffies(cac_time_ms + 100));
+	wiphy_delayed_work_queue(wiphy, &priv->cac_work,
+				 msecs_to_jiffies(cac_time_ms + 100));
 	return 0;
 
 err_cac_rollback:
@@ -2476,7 +2513,7 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv)
 	wiphy->max_scan_ssids = 4;
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 	wiphy_delayed_work_init(&priv->scan_work, wav500_scan_work);
-	INIT_DELAYED_WORK(&priv->cac_work, wav500_cac_work);
+	wiphy_delayed_work_init(&priv->cac_work, wav500_cac_work);
 	wiphy_delayed_work_init(&priv->coc_work, wav500_coc_work);
 	priv->coc_enabled = true;
 	priv->cur_tx_ant = 0x0f;
@@ -2583,8 +2620,8 @@ void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv)
 	wiphy_delayed_work_cancel(priv->wiphy, &priv->scan_work);
 	wav500_scan_finish(priv, true);
 	wav500_csa_cancel(priv);
-	wiphy_unlock(priv->wiphy);
 	wav500_cac_abort(priv, false);
+	wiphy_unlock(priv->wiphy);
 
 	WRITE_ONCE(priv->primary_vif, NULL);
 	for (i = 0; i < WAV500_MAX_VAPS; i++) {

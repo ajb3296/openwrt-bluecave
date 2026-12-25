@@ -1,0 +1,145 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: cbm/hdma: fix probe unwind, stop IRQ sync, RXCSUM macros, and ZC PA math
+
+1. drivers/net/ethernet/lantiq/dma/lantiq_dmax.h & hdma.c:
+   - Add ltq_dma_chan_irq_sync() calling synchronize_irq(pch->irq) and
+     tasklet_unlock_wait(&pctrl->dma_tasklet) so callers stopping an RX
+     channel wait for any in-flight hardirq/tasklet completion before
+     disabling NAPI or freeing descriptors.
+2. drivers/net/ethernet/lantiq/xrx500-cbm.c:
+   - Track HDMA RX callback registration in xrx500_cbm_probe() and detach
+     the callback (NULL, NULL) in err_qidt before free_netdev(ndev) if
+     register_netdev() fails.
+   - Call ltq_dma_chan_irq_sync(priv->rx_chan) inside xrx500_cbm_rx_release()
+     and after the post-napi_disable() irq_disable() in xrx500_cbm_stop().
+   - Name the GRX500 hardware RX checksum offload bits explicitly
+     (PMAC_RX_VER_DONE = BIT(6), CBM_RXD_DW1_TCP_ERR = BIT(19)) with
+     references to GRX500 pmac_rx_hdr / dma_rx_desc_1 definitions.
+   - Compute CBM zero-copy TX physical addresses directly from the
+     verified pool mapping offset (lo + (va_addr - va_lo)) instead of
+     virt_to_phys(skb->data), so non-linear memremap() mappings remain
+     sound.
+
+--- a/drivers/net/ethernet/lantiq/dma/lantiq_dmax.h
++++ b/drivers/net/ethernet/lantiq/dma/lantiq_dmax.h
+@@ -293,6 +293,7 @@ int ltq_dma_chan_desc_alloc(u32 chan, u32 desc_num);
+ int ltq_dma_chan_desc_free(u32 chan);
+ int ltq_dma_chan_irq_enable(u32 chan);
+ int ltq_dma_chan_irq_disable(u32 chan);
++void ltq_dma_chan_irq_sync(u32 chan);
+ int ltq_dma_chan_pseudo_irq_handler_callback_cfg(u32 chan,
+ 						 intr_handler_t handler,
+ 						 void *priv);
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1532,6 +1532,20 @@ int ltq_dma_chan_irq_disable(u32 chan)
+ 	return 0;
+ }
+ 
++void ltq_dma_chan_irq_sync(u32 chan)
++{
++	struct dmax_chan *pch = dma_chan_l2p(chan);
++	struct dma_ctrl *pctrl;
++
++	if (WARN_ON(!pch))
++		return;
++	pctrl = dma_chan_get_controller(pch);
++	if (pch->irq > 0)
++		synchronize_irq(pch->irq);
++	if (pctrl)
++		tasklet_unlock_wait(&pctrl->dma_tasklet);
++}
++
+ /*
+  * Composition: chan_on + (for RX) irq_enable. TX channels intentionally do
+  * NOT enable IRQ at open time — AVM-verbatim contract preserved.
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -447,6 +447,8 @@
+  */
+ #define PMAC_RX_HDR_LEN			8
+ #define PMAC_RX_SPPID_NUM		16
++/* GRX500 pmac_rx_hdr byte 0 bit 6: hardware L3/L4 checksum verification done */
++#define PMAC_RX_VER_DONE		BIT(6)
+ 
+ /* Receive DMA ring */
+ 
+@@ -490,6 +492,8 @@ static_assert(sizeof(struct xrx500_cbm_rxd) == 16);
+ #define CBM_RXD_CTL_SOP			BIT(29)
+ #define CBM_RXD_CTL_C			BIT(30)
+ #define CBM_RXD_CTL_OWN			BIT(31)
++/* GRX500 dma_rx_desc_1 (dw1) bit 19: L3/L4 checksum error flag (tcp_err) */
++#define CBM_RXD_DW1_TCP_ERR		BIT(19)
+ 
+ /*
+  * Only channel zero of a receive controller is wired as a switch target, so
+@@ -1920,7 +1924,8 @@ static netdev_tx_t xrx500_cbm_xmit(struct sk_buff *skb,
+ 			phys_addr_t lo = priv->std.phys;
+ 			phys_addr_t hi = lo + (phys_addr_t)segs *
+ 					 XRX500_CBM_STD_SEG_SIZE;
+-			phys_addr_t dpa = virt_to_phys(skb->data);
++			/* Compute PA directly from verified pool offset (safe even if memremap is non-linear). */
++			phys_addr_t dpa = lo + (phys_addr_t)(va_addr - va_lo);
+ 
+ 			if (dpa >= lo && dpa < hi && total <= hi - dpa) {
+ 				u32 f_seg_pa = (u32)dpa & ~(XRX500_CBM_STD_SEG_SIZE - 1U);
+@@ -2219,7 +2224,7 @@ static bool xrx500_cbm_rx_one(struct xrx500_cbm *priv, unsigned int idx,
+ 		skb_put(skb, len);
+ 		dev_sw_netstats_rx_add(ndev, len - PMAC_RX_HDR_LEN);
+ 		if ((ndev->features & NETIF_F_RXCSUM) &&
+-		    (frame[0] & BIT(6)) && !(d->dw1 & BIT(19)))
++		    (frame[0] & PMAC_RX_VER_DONE) && !(d->dw1 & CBM_RXD_DW1_TCP_ERR))
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 		skb->protocol = eth_type_trans(skb, ndev);
+ 		rx->stats.delivered++;
+@@ -2245,7 +2250,7 @@ static bool xrx500_cbm_rx_one(struct xrx500_cbm *priv, unsigned int idx,
+ 	dev_sw_netstats_rx_add(ndev, len - PMAC_RX_HDR_LEN);
+ 
+ 	if ((ndev->features & NETIF_F_RXCSUM) &&
+-	    (frame[0] & BIT(6)) && !(d->dw1 & BIT(19)))
++	    (frame[0] & PMAC_RX_VER_DONE) && !(d->dw1 & CBM_RXD_DW1_TCP_ERR))
+ 		skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 	skb->protocol = eth_type_trans(skb, ndev);
+ 	rx->stats.delivered++;
+@@ -2551,6 +2556,7 @@ static void xrx500_cbm_rx_release(struct xrx500_cbm *priv)
+ {
+ 	ltq_dma_chan_irq_disable(priv->rx_chan);
+ 	ltq_dma_chan_off(priv->rx_chan);
++	ltq_dma_chan_irq_sync(priv->rx_chan);
+ }
+ 
+ /* Network device */
+@@ -2624,6 +2630,7 @@ static int xrx500_cbm_stop(struct net_device *ndev)
+ 		xrx500_cbm_rx_release(priv);
+ 		napi_disable(&priv->rx.napi);
+ 		ltq_dma_chan_irq_disable(priv->rx_chan);
++		ltq_dma_chan_irq_sync(priv->rx_chan);
+ 		scoped_guard(mutex, &xrx500_cbm_lock)
+ 			xrx500_cbm_rx_ring_free(priv);
+ 	}
+@@ -2964,6 +2971,7 @@ static int xrx500_cbm_probe(struct platform_device *pdev)
+ 	struct net_device *ndev;
+ 	struct xrx500_cbm *priv;
+ 	void __iomem *rx_win;
++	bool rx_cb_set = false;
+ 	int rx_cid;
+ 	u32 index;
+ 	int ret;
+@@ -3139,6 +3147,7 @@ static int xrx500_cbm_probe(struct platform_device *pdev)
+ 			dev_err(dev, "receive completion callback: %d\n", ret);
+ 			goto err_qidt;
+ 		}
++		rx_cb_set = true;
+ 	}
+ 
+ 	ndev->netdev_ops = &xrx500_cbm_netdev_ops;
+@@ -3200,6 +3209,9 @@ static int xrx500_cbm_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err_qidt:
++	if (rx_cb_set)
++		ltq_dma_chan_pseudo_irq_handler_callback_cfg(priv->rx_chan, NULL,
++							     NULL);
+ 	for (i = 0; i < priv->eg_num; i++)
+ 		xrx500_cbm_qidt_set(priv, priv->eg[i].dp_port, 0);
+ err_free:

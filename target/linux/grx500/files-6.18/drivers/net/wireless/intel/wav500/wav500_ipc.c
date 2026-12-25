@@ -287,6 +287,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				priv->calibrated = false;
 				priv->radar_enabled = false;
 				priv->cac_active = false;
+				priv->cac_ndev = NULL;
+				priv->radar_cac_ndev = NULL;
 				priv->dp_irq_enabled = false;
 				priv->man_slot_busy_mask = 0;
 				wav500_sta_clear_all_atomic(priv);

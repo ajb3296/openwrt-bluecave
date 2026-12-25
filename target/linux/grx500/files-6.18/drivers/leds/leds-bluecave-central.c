@@ -94,7 +94,7 @@ static int bluecave_central_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct bluecave_central_led *led;
 	struct led_init_data init_data = {};
-	int i, ret;
+	int ret;
 
 	led = devm_kzalloc(dev, sizeof(*led), GFP_KERNEL);
 	if (!led)
@@ -112,15 +112,6 @@ static int bluecave_central_probe(struct platform_device *pdev)
 	}
 
 	mutex_init(&led->lock);
-
-	for (i = 0; i < ARRAY_SIZE(bluecave_central_triggers); i++) {
-		ret = devm_led_trigger_register(dev,
-						&bluecave_central_triggers[i]);
-		if (ret)
-			return dev_err_probe(dev, ret,
-					     "failed to register trigger %s\n",
-					     bluecave_central_triggers[i].name);
-	}
 
 	led->cdev.max_brightness = BLUECAVE_CENTRAL_LEVELS;
 	led->cdev.brightness_set_blocking = bluecave_central_set;
@@ -149,7 +140,44 @@ static struct platform_driver bluecave_central_driver = {
 		.of_match_table = bluecave_central_of_match,
 	},
 };
-module_platform_driver(bluecave_central_driver);
+static int __init bluecave_central_init(void)
+{
+	int i, ret;
+
+	/* Register the global private triggers once per module lifetime rather
+	 * than inside probe(), preventing list_head corruption if multiple
+	 * instances probe or rebind.
+	 */
+	for (i = 0; i < ARRAY_SIZE(bluecave_central_triggers); i++) {
+		ret = led_trigger_register(&bluecave_central_triggers[i]);
+		if (ret) {
+			while (--i >= 0)
+				led_trigger_unregister(&bluecave_central_triggers[i]);
+			return ret;
+		}
+	}
+
+	ret = platform_driver_register(&bluecave_central_driver);
+	if (ret) {
+		for (i = ARRAY_SIZE(bluecave_central_triggers) - 1; i >= 0; i--)
+			led_trigger_unregister(&bluecave_central_triggers[i]);
+		return ret;
+	}
+
+	return 0;
+}
+
+static void __exit bluecave_central_exit(void)
+{
+	int i;
+
+	platform_driver_unregister(&bluecave_central_driver);
+	for (i = ARRAY_SIZE(bluecave_central_triggers) - 1; i >= 0; i--)
+		led_trigger_unregister(&bluecave_central_triggers[i]);
+}
+
+module_init(bluecave_central_init);
+module_exit(bluecave_central_exit);
 
 MODULE_DESCRIPTION("ASUS Blue Cave 3-level GPIO central LED driver");
 MODULE_LICENSE("GPL");

@@ -273,8 +273,8 @@ struct wav500_priv {
 	bool radar_enabled;
 	char reg_alpha2[2];
 	enum nl80211_dfs_regions dfs_region;
-	/* DFS CAC & radar event offload (processed outside ind_lock) */
-	struct delayed_work cac_work;
+	/* DFS CAC & radar event offload (processed outside ind_lock, under wiphy_lock) */
+	struct wiphy_delayed_work cac_work;
 	struct cfg80211_chan_def cac_chandef;
 	struct net_device *cac_ndev;
 	unsigned int cac_link_id;
