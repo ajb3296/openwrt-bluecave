@@ -1,0 +1,91 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: cbm_dma: unwind FSQM segments on EQM descriptor setup failure
+
+If cbm_fsqm_buf_alloc() fails partway through setup_eqm_dma_desc() or
+init_cbm_eqm_ldma_port(), clear the already-armed descriptors (OWN = 0)
+and return previously popped FSQM segments via DQM CPU port 0 ptr_rtn
+instead of leaking them.
+
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm_dma.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm_dma.c
+@@ -66,6 +66,16 @@
+  * @buf_offset: data_offset added to the buffer phys addr; must equal
+  *              CBM_FIXED_RX_OFFSET at the init_cbm_eqm_dma_port call site.
+  */
++static void cbm_fsqm_buf_return_phys(u32 phys)
++{
++	if (!g_cbm_dqm_base || !cbm_buf_phys_to_virt(phys))
++		return;
++	if (!cbm_dqm_r32(CBM_DQM_CPU_PORT(0, cfg)))
++		init_cbm_dqm_cpu_port(0);
++	cbm_dqm_w32(CBM_DQM_CPU_PORT(0, ptr_rtn), phys);
++	wmb();
++}
++
+ int setup_eqm_dma_desc(int pid, int desc_count, u32 flags, u32 buf_offset)
+ {
+ 	int desc_idx;
+@@ -116,8 +126,32 @@
+ 			void *va = cbm_fsqm_buf_alloc(cpu_pid, flags, &popped_phys);
+ 
+ 			if (!va) {
++				int prev;
++
+ 				pr_err("cbm: setup_eqm_dma_desc: FSQM pop failed (pid=%d desc=%d)\n",
+ 				       pid, desc_idx);
++				for (prev = desc_idx - 1; prev >= 0; prev--) {
++					u32 prev_base = SDESC0_0_IGP_5 + (pid - 5) * 0x1000
++							+ prev * 16 + jbo_flag * 0x800;
++					u32 prev_reg1, prev_reg2, prev_phys;
++
++#ifdef CONFIG_CPU_BIG_ENDIAN
++					prev_reg2 = __raw_readl(g_cbm_dma_desc_base + prev_base + 0x8);
++					prev_reg1 = __raw_readl(g_cbm_dma_desc_base + prev_base + 0xC);
++					__raw_writel(0, g_cbm_dma_desc_base + prev_base + 0x8);
++					wmb();
++					__raw_writel(0, g_cbm_dma_desc_base + prev_base + 0xC);
++#else
++					prev_reg2 = __raw_readl(g_cbm_dma_desc_base + prev_base + 0xC);
++					prev_reg1 = __raw_readl(g_cbm_dma_desc_base + prev_base + 0x8);
++					__raw_writel(0, g_cbm_dma_desc_base + prev_base + 0xC);
++					wmb();
++					__raw_writel(0, g_cbm_dma_desc_base + prev_base + 0x8);
++#endif
++					wmb();
++					prev_phys = (prev_reg1 | ((prev_reg2 >> 23) & 0x7U)) - buf_offset;
++					cbm_fsqm_buf_return_phys(prev_phys);
++				}
+ 				return -ENOMEM;
+ 			}
+ 			buf_phys = popped_phys;
+@@ -197,6 +231,7 @@
+  */
+ int init_cbm_eqm_ldma_port(void)
+ {
++	u32 popped[32];
+ 	int i;
+ 
+ 	if (!g_cbm_eqm_base) {
+@@ -212,10 +247,22 @@
+ 					      &buf_phys);
+ 
+ 		if (!va) {
++			int prev;
++
+ 			pr_err("cbm: init_cbm_eqm_ldma_port: FSQM pop failed (desc=%d)\n",
+ 			       i);
++			for (prev = i - 1; prev >= 0; prev--) {
++				void __iomem *pdesc = g_cbm_eqm_base + SDESC0_0_IGP_15 + prev * 8;
++
++				__raw_writel(0, pdesc);
++				wmb();
++				__raw_writel(0, pdesc + 0x4);
++				wmb();
++				cbm_fsqm_buf_return_phys(popped[prev]);
++			}
+ 			return -ENOMEM;
+ 		}
++		popped[i] = buf_phys;
+ 		__raw_writel(buf_phys, desc + 0x4);
+ 		wmb();
+ 		__raw_writel(0x80000800, desc);

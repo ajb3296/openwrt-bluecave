@@ -25,7 +25,12 @@ nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\"" && exit 0
 	rl_held=0
 
 	mkdir "$if_lock" 2>/dev/null || exit 0
-	trap '[ "$rl_held" = 1 ] && rmdir "$rl_lock" 2>/dev/null; rmdir "$if_lock" 2>/dev/null' EXIT
+	cleanup() {
+		[ "$rl_held" = 1 ] && rmdir "$rl_lock" 2>/dev/null
+		rmdir "$if_lock" 2>/dev/null
+	}
+	trap cleanup EXIT
+	trap 'exit 1' INT TERM HUP
 
 	i=0
 	while [ "$i" -lt 24 ]; do

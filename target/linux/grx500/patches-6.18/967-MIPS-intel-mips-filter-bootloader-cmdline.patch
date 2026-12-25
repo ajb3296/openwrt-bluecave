@@ -52,9 +52,9 @@ bootloader arguments passed by stock U-Boot:
  		return;
  
  	/*
-@@ -53,20 +67,51 @@
- 	 * Bootloader uses -2 to indicate that the kernel should use
- 	 * the built-in command line.
+@@ -53,7 +67,8 @@
+ 	 * pass the following arguments to the kernel: - $a0: -2. $a1: KSEG0
+ 	 * address of the flattened device-tree blob.
  	 */
 -	if (fw_arg0 == -2)
 +	if ((fw_arg1 & 3) || !prom_addr_in_kseg_dram((unsigned long)fw_arg1) ||
@@ -62,20 +62,20 @@ bootloader arguments passed by stock U-Boot:
  		return;
  
  	argc = fw_arg0;
- 	argv = (char **)KSEG1ADDR(fw_arg1);
- 
+@@ -62,11 +77,41 @@
  	arcs_cmdline[0] = '\0';
  
  	for (i = 0; i < argc; i++) {
 -		char *p = (char *)KSEG1ADDR(argv[i]);
+-
+-		if (argv[i] && *p) {
+-			strlcat(arcs_cmdline, p, sizeof(arcs_cmdline));
+-			strlcat(arcs_cmdline, " ", sizeof(arcs_cmdline));
 +		unsigned long raw = (unsigned long)argv[i];
 +		unsigned long kseg_end;
 +		size_t max_len;
 +		const char *p, *limit;
- 
--		if (argv[i] && *p) {
--			strlcat(arcs_cmdline, p, sizeof(arcs_cmdline));
--			strlcat(arcs_cmdline, " ", sizeof(arcs_cmdline));
++
 +		if (!prom_addr_in_kseg_dram(raw))
 +			continue;
 +
