@@ -7,8 +7,9 @@ Subject: [PATCH] PCI: intel-gw: honor MSI affinity return codes and restore xRX5
    IRQ_SET_MASK_OK_NOCOPY or IRQ_SET_MASK_OK_DONE).
 2. Cache the 16 xRX500 MSI PIC table entries in struct
    intel_pcie_xrx500_msi and restore XRX500_MSI_PIC_ENDIAN + table
-   entries from intel_pcie_host_setup() so suspend/resume cycles do not
-   lose MSI PIC routing or endian configuration.
+   entries in intel_pcie_host_setup() after core reset deassert,
+   core_clk enable, and RC/link setup (just before enabling integrated
+   interrupts) so suspend/resume cycles cleanly restore MSI PIC state.
 
 --- a/drivers/pci/controller/dwc/pcie-intel-gw.c
 +++ b/drivers/pci/controller/dwc/pcie-intel-gw.c
@@ -45,15 +46,16 @@ Subject: [PATCH] PCI: intel-gw: honor MSI affinity return codes and restore xRX5
  static int intel_pcie_host_setup(struct intel_pcie *pcie)
  {
  	int ret;
-@@ -547,6 +566,7 @@
- 	 * intel_pcie_resume_noirq() alike.
+@@ -588,6 +607,8 @@
  	 */
- 	intel_pcie_endian_setup(pcie);
-+	intel_pcie_xrx500_msi_restore(pcie);
+ 	pcie_app_wr(pcie, PCIE_APP_IRNCR, pcie->soc->irn_mask);
  
- 	intel_pcie_core_rst_assert(pcie);
- 	intel_pcie_device_rst_assert(pcie);
-@@ -676,6 +696,7 @@
++	intel_pcie_xrx500_msi_restore(pcie);
++
+ 	/* Enable integrated interrupts */
+ 	pcie_app_wr_mask(pcie, PCIE_APP_IRNEN, pcie->soc->irn_mask,
+ 			 pcie->soc->irn_mask);
+@@ -676,6 +697,7 @@
  	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
  	val = readl(pcie->msi.pic + d->hwirq * 4);
  	val |= XRX500_MSI_PIC_INT_DISABLE;
@@ -61,7 +63,7 @@ Subject: [PATCH] PCI: intel-gw: honor MSI affinity return codes and restore xRX5
  	writel(val, pcie->msi.pic + d->hwirq * 4);
  	(void)readl(pcie->msi.pic + d->hwirq * 4);
  	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
-@@ -694,6 +715,7 @@
+@@ -694,6 +716,7 @@
  	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
  	val = readl(pcie->msi.pic + d->hwirq * 4);
  	val &= ~XRX500_MSI_PIC_INT_DISABLE;
@@ -69,7 +71,7 @@ Subject: [PATCH] PCI: intel-gw: honor MSI affinity return codes and restore xRX5
  	writel(val, pcie->msi.pic + d->hwirq * 4);
  	(void)readl(pcie->msi.pic + d->hwirq * 4);
  	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
-@@ -727,6 +749,7 @@
+@@ -727,6 +750,7 @@
  	if (irqd_irq_masked(d) ||
  	    (readl(pcie->msi.pic + hwirq * 4) & XRX500_MSI_PIC_INT_DISABLE))
  		entry |= XRX500_MSI_PIC_INT_DISABLE;
@@ -77,7 +79,7 @@ Subject: [PATCH] PCI: intel-gw: honor MSI affinity return codes and restore xRX5
  	writel(entry, pcie->msi.pic + hwirq * 4);
  	(void)readl(pcie->msi.pic + hwirq * 4);
  	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
-@@ -758,10 +781,11 @@
+@@ -758,10 +782,11 @@
  				     SINGLE_DEPTH_NESTING);
  	ret = gic_d->chip->irq_set_affinity(gic_d, mask, force);
  	if (ret >= 0) {
@@ -92,7 +94,7 @@ Subject: [PATCH] PCI: intel-gw: honor MSI affinity return codes and restore xRX5
  		irq_data_update_effective_affinity(d, eff ? eff : mask);
  	}
  	raw_spin_unlock_irqrestore(&gic_desc->lock, flags);
-@@ -832,10 +856,8 @@
+@@ -832,10 +857,8 @@
  	raw_spin_lock_init(&pcie->msi.lock);
  
  	for (i = 0; i < XRX500_MSI_PIC_TABLE_SZ; i++)
