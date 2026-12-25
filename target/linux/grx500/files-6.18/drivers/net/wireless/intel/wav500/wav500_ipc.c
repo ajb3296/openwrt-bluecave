@@ -238,8 +238,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 			u16 msg_id = (hdr1 >> 16) & 0xffff;
 
 			priv->man_cfm_count++;
-			if (idx < 32)
-				priv->man_slot_busy_mask &= ~BIT(idx);
+			if (idx < WAV500_MAN_REQ_MAX_SLOTS)
+				__clear_bit(idx, priv->man_slot_busy);
 			if (priv->man_pending && idx == priv->man_pending_idx &&
 			    (msg_id & 0x0fff) == (priv->man_pending_msg_id & 0x0fff)) {
 				wav500_shram_read_bytes(priv,
@@ -286,11 +286,25 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				priv->hdk_configured = false;
 				priv->calibrated = false;
 				priv->radar_enabled = false;
-				priv->cac_active = false;
-				priv->cac_ndev = NULL;
-				priv->radar_cac_ndev = NULL;
+				if (priv->cac_active && priv->cac_chandef.chan) {
+					priv->cac_active = false;
+					priv->radar_was_cac = true;
+					priv->radar_is_radar = false;
+					priv->radar_cac_ndev = priv->cac_ndev;
+					priv->radar_cac_link_id = priv->cac_link_id;
+					priv->cac_ndev = NULL;
+					priv->radar_chandef = priv->cac_chandef;
+					priv->radar_pending = true;
+					schedule_work(&priv->radar_work);
+				} else {
+					priv->cac_active = false;
+					priv->cac_ndev = NULL;
+					if (!priv->radar_pending)
+						priv->radar_cac_ndev = NULL;
+				}
 				priv->dp_irq_enabled = false;
-				priv->man_slot_busy_mask = 0;
+				bitmap_zero(priv->man_slot_busy,
+					    WAV500_MAN_REQ_MAX_SLOTS);
 				wav500_sta_clear_all_atomic(priv);
 				{
 					int v;
@@ -338,6 +352,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					priv->radar_was_cac = false;
 					priv->radar_cac_ndev = NULL;
 				}
+				priv->radar_is_radar = true;
 				priv->radar_pending = true;
 				schedule_work(&priv->radar_work);
 			} else if (ind_id != 0x332a) {
@@ -394,7 +409,8 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	 * timeout (prevents 2-slot SHRAM clobber and stale-CFM ABA mismatch).
 	 */
 	{
-		u16 nslots = min_t(u16, chi->man_req_bdr_cnt, 32);
+		u16 nslots = min_t(u16, chi->man_req_bdr_cnt,
+				   WAV500_MAN_REQ_MAX_SLOTS);
 		u16 k;
 		bool found = false;
 
@@ -402,11 +418,11 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		for (k = 0; k < nslots; k++) {
 			u16 cand = (priv->man_next_slot + k) % chi->man_req_bdr_cnt;
 
-			if (cand >= 32 || !(priv->man_slot_busy_mask & BIT(cand))) {
+			if (cand < WAV500_MAN_REQ_MAX_SLOTS &&
+			    !test_bit(cand, priv->man_slot_busy)) {
 				slot_idx = cand;
 				priv->man_next_slot = (cand + 1) % chi->man_req_bdr_cnt;
-				if (cand < 32)
-					priv->man_slot_busy_mask |= BIT(cand);
+				__set_bit(cand, priv->man_slot_busy);
 				found = true;
 				break;
 			}
@@ -414,8 +430,8 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		spin_unlock_irqrestore(&priv->ind_lock, flags);
 		if (!found) {
 			dev_warn_ratelimited(&priv->pdev->dev,
-					     "UMI MAN_REQ ring busy (mask=0x%x) for id=0x%04x\n",
-					     priv->man_slot_busy_mask, msg_id);
+					     "UMI MAN_REQ ring busy (cnt=%u) for id=0x%04x\n",
+					     chi->man_req_bdr_cnt, msg_id);
 			mutex_unlock(&priv->man_lock);
 			return -EBUSY;
 		}

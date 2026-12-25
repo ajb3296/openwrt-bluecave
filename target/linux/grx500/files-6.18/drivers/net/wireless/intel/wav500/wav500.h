@@ -282,6 +282,7 @@ struct wav500_priv {
 	struct work_struct radar_work;
 	bool radar_pending;
 	bool radar_was_cac;
+	bool radar_is_radar;
 	struct net_device *radar_cac_ndev;
 	unsigned int radar_cac_link_id;
 	struct cfg80211_chan_def radar_chandef;
@@ -360,7 +361,8 @@ struct wav500_priv {
 	u16 man_pending_idx;
 	u16 man_pending_msg_id;
 	u16 man_next_slot;
-	u32 man_slot_busy_mask;
+#define WAV500_MAN_REQ_MAX_SLOTS 1024
+	DECLARE_BITMAP(man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
 	int man_err;
 	u8 man_cfm_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
 	u32 man_cfm_count;

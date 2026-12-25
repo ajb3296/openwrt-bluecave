@@ -773,6 +773,17 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	if (!mgmt_rd_cnt || mgmt_rd_cnt > WAV500_BSS_RING_SIZE)
 		mgmt_rd_cnt = WAV500_BSS_RING_SIZE;
 
+	if (rd_esz < 8 || (rd_base & 3) || (rd_esz & 3) || (rd_dma_off & 3) ||
+	    rd_dma_off > rd_esz - 4 || (rd_idx_off & ~3U) > rd_esz - 4 ||
+	    (u64)rd_base + (u64)(data_rd_cnt + mgmt_rd_cnt) * rd_esz >
+	    priv->bar0_len) {
+		dev_err(dev,
+			"RD pool SHRAM bounds/alignment invalid (base=0x%x esz=%u dma_off=%u idx_off=%u cnt=%u+%u bar0=0x%zx)\n",
+			rd_base, rd_esz, rd_dma_off, rd_idx_off,
+			data_rd_cnt, mgmt_rd_cnt, priv->bar0_len);
+		return -EIO;
+	}
+
 	/* Data TX uses zero-copy streaming DMA (dma_map_single per skb), so
 	 * no 2 MiB coherent buf_pool is needed for tx_ring.
 	 * Data RX uses one fixed streaming page per slot so DMA addresses in

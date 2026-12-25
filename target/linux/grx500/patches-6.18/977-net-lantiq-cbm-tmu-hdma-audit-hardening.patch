@@ -1,0 +1,721 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: cbm/tmu/hdma: fix memremap err check, TMU busy-wait timeouts, HDMA W1C/OOM, ZC VA alias, and EQM unwind
+
+1. cqm/grx500/cbm_buf.c (H1):
+   - Check IS_ERR_OR_NULL(virt) after devm_memremap() in carve_pool_init_one()
+     so ERR_PTR() failures never reach carve_pool_build_freelist().
+2. tmu/drv_tmu_ll.c (H2):
+   - Replace all 19 unbounded while() busy-wait loops inside
+     spin_lock_irqsave(&tmu_lock, flags) with bounded
+     read_poll_timeout_atomic(tmu_r32, ...) via tmu_poll_val() and
+     propagate -ETIMEDOUT out of __tmu_ll_init().
+3. dma/hdma.c (H3, M6):
+   - Move DMA_IRNEN/DMA_IRNEN1 masking inside pctrl->ctrl_lock in
+     dma_chan_cfg() and write W1C DMA_IRNCR/DMA_IRNCR1 directly with
+     ltq_dma_w32() instead of RMW ltq_dma_w32_mask().
+   - Clear pctrl->ports = NULL after devm_kfree() on OOM in dma_cfg_init().
+4. xrx500-cbm.c (M5):
+   - Use va_lo (zc_priv->std.virt) as the base of zc_seg_va for
+     dma_cache_wback_inv() in xrx500_cbm_xmit() to avoid VIPT alias
+     mismatch across conduits.
+5. cqm/grx500/cbm_dma.c (M7):
+   - Return popped buf_addr to CBM DQM ptr_rtn before returning NULL if
+     cbm_buf_phys_to_virt() fails in cbm_fsqm_buf_alloc().
+6. cqm/grx500/cbm.c (M8):
+   - Call ltq_free_dma() on desc_cfg/chan_on error paths in
+     cbm_eqm_rx_chan_open() and check/unwind all 8 channel opens in
+     cbm_hw_init().
+
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm_buf.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm_buf.c
+@@ -223,11 +223,11 @@ static int carve_pool_init_one(struct device *dev,
+ 
+ 	/* (4) Establish a kernel-virtual mapping. devm-managed. */
+ 	virt = devm_memremap(dev, rmem->base, rmem->size, MEMREMAP_WB);
+-	if (!virt) {
++	if (IS_ERR_OR_NULL(virt)) {
+ 		dev_err(dev,
+ 			"cbm: %s: devm_memremap(phys=%pa size=%pa) failed\n",
+ 			pool->name, &rmem->base, &rmem->size);
+-		return -ENOMEM;
++		return virt ? PTR_ERR(virt) : -ENOMEM;
+ 	}
+ 
+ 	/*
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm_dma.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm_dma.c
+@@ -338,6 +338,8 @@ void *cbm_fsqm_buf_alloc(int pid, u32 flags, u32 *buf_phys)
+ 	if (!va) {
+ 		pr_err_ratelimited("cbm: cbm_fsqm_buf_alloc: BUFREQ phys 0x%08x outside carve pool\n",
+ 				   buf_addr);
++		if (g_cbm_dqm_base)
++			cbm_dqm_w32(CBM_DQM_CPU_PORT(pid, ptr_rtn), buf_addr);
+ 		return NULL;
+ 	}
+ 
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
+@@ -130,6 +130,7 @@ static int cbm_eqm_rx_chan_open(int chan, int cbm_port, u32 buf_type)
+ 	ret = ltq_dma_chan_desc_cfg((u32)chan, desc, 2);
+ 	if (ret < 0) {
+ 		pr_err("cbm: EQM RX desc_cfg(chan=%d) = %d\n", chan, ret);
++		ltq_free_dma((u32)chan);
+ 		return ret;
+ 	}
+ 
+@@ -138,6 +139,7 @@ static int cbm_eqm_rx_chan_open(int chan, int cbm_port, u32 buf_type)
+ 	ret = ltq_dma_chan_on((u32)chan);
+ 	if (ret < 0) {
+ 		pr_err("cbm: EQM RX chan_on(chan=%d) = %d\n", chan, ret);
++		ltq_free_dma((u32)chan);
+ 		return ret;
+ 	}
+ 
+@@ -626,16 +628,36 @@ int cbm_hw_init(struct platform_device *pdev)
+ 		}
+ 	}
+ 
+-	cbm_eqm_rx_chan_open(DMA2RX_CBMP5_CLASS14, 5, CBM_PORT_F_STANDARD_BUF);
+-	cbm_eqm_rx_chan_open(DMA2RX_CBMP6_CLASS15, 6, CBM_PORT_F_STANDARD_BUF);
+-	cbm_eqm_rx_chan_open(DMA2RX_CBMP5_CLASS30_JUMBO, 5, CBM_PORT_F_JUMBO_BUF);
+-	cbm_eqm_rx_chan_open(DMA2RX_CBMP6_CLASS31_JUMBO, 6, CBM_PORT_F_JUMBO_BUF);
+-
+-	cbm_eqm_rx_chan_open(DMA1RX_TMU_CLASS0, 7, CBM_PORT_F_STANDARD_BUF);
+-	cbm_eqm_rx_chan_open(DMA1RX_CBM_P8_CLASS5, 8, CBM_PORT_F_STANDARD_BUF);
+-
+-	cbm_eqm_rx_chan_open(DMA1RX_CBM_P7_CLASS6_JUMBO, 7, CBM_PORT_F_JUMBO_BUF);
+-	cbm_eqm_rx_chan_open(DMA1RX_CBM_P8_CLASS11_JUMBO, 8, CBM_PORT_F_JUMBO_BUF);
++	{
++		static const struct {
++			int chan;
++			int port;
++			u32 buf_type;
++		} eqm_rx_chans[] = {
++			{ DMA2RX_CBMP5_CLASS14, 5, CBM_PORT_F_STANDARD_BUF },
++			{ DMA2RX_CBMP6_CLASS15, 6, CBM_PORT_F_STANDARD_BUF },
++			{ DMA2RX_CBMP5_CLASS30_JUMBO, 5, CBM_PORT_F_JUMBO_BUF },
++			{ DMA2RX_CBMP6_CLASS31_JUMBO, 6, CBM_PORT_F_JUMBO_BUF },
++			{ DMA1RX_TMU_CLASS0, 7, CBM_PORT_F_STANDARD_BUF },
++			{ DMA1RX_CBM_P8_CLASS5, 8, CBM_PORT_F_STANDARD_BUF },
++			{ DMA1RX_CBM_P7_CLASS6_JUMBO, 7, CBM_PORT_F_JUMBO_BUF },
++			{ DMA1RX_CBM_P8_CLASS11_JUMBO, 8, CBM_PORT_F_JUMBO_BUF },
++		};
++		int k;
++
++		for (k = 0; k < ARRAY_SIZE(eqm_rx_chans); k++) {
++			ret = cbm_eqm_rx_chan_open(eqm_rx_chans[k].chan,
++						   eqm_rx_chans[k].port,
++						   eqm_rx_chans[k].buf_type);
++			if (ret) {
++				while (--k >= 0) {
++					ltq_dma_chan_off((u32)eqm_rx_chans[k].chan);
++					ltq_free_dma((u32)eqm_rx_chans[k].chan);
++				}
++				goto err_clk;
++			}
++		}
++	}
+ 
+ 	/*
+ 	 * A processor's end of a switch macro's datapath owns no window of its
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -668,20 +668,17 @@ static int dma_chan_cfg(struct dma_ctrl *pctrl, int pid, int cid)
+ 	/* Clear all interrupts and disable. */
+ 	ltq_dma_w32(pctrl, 0, DMA_CIE);
+ 	ltq_dma_w32(pctrl, DMA_CI_ALL, DMA_CIS);
+-	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+-
+-	/* Disable related top-level interrupts. */
++	/* Disable related top-level interrupts and W1C only this channel's bit. */
+ 	if (pch->nr < 32) {
+ 		ltq_dma_w32_mask(pctrl, (1u << (pch->nr & 0x1f)), 0,
+ 				 DMA_IRNEN);
+-		ltq_dma_w32_mask(pctrl, 0, (1u << (pch->nr & 0x1f)),
+-				 DMA_IRNCR);
++		ltq_dma_w32(pctrl, (1u << (pch->nr & 0x1f)), DMA_IRNCR);
+ 	} else {
+ 		ltq_dma_w32_mask(pctrl, (1u << (pch->nr & 0x1f)), 0,
+ 				 DMA_IRNEN1);
+-		ltq_dma_w32_mask(pctrl, 0, (1u << (pch->nr & 0x1f)),
+-				 DMA_IRNCR1);
++		ltq_dma_w32(pctrl, (1u << (pch->nr & 0x1f)), DMA_IRNCR1);
+ 	}
++	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 	pch->alloc = &common_buffer_alloc;
+ 	pch->free = &common_buffer_free;
+ 	mutex_init(&pch->ch_lock);
+@@ -1039,6 +1036,7 @@ static int dma_cfg_init(struct dma_ctrl *pctrl)
+ 				    GFP_KERNEL);
+ 	if (!pport->chans) {
+ 		devm_kfree(pctrl->dev, pctrl->ports);
++		pctrl->ports = NULL;
+ 		return -ENOMEM;
+ 	}
+ 	for (i = 0; i < pport->chan_nrs; i++) {
+--- a/drivers/net/ethernet/lantiq/tmu/drv_tmu_ll.c
++++ b/drivers/net/ethernet/lantiq/tmu/drv_tmu_ll.c
+@@ -13,6 +13,7 @@
+ #include <linux/types.h>
+ #include <linux/io.h>
+ #include <linux/atomic.h>
++#include <linux/iopoll.h>
+ #include <linux/printk.h>
+ #include <linux/jiffies.h>
+ #include <linux/build_bug.h>
+@@ -51,6 +52,21 @@ static inline void tmu_w32(u32 val, u32 off)
+ 	__raw_writel(val, g_cbm_tmu_base + off);
+ }
+ 
++#define TMU_POLL_TIMEOUT_US	10000
++
++static int tmu_poll_val(u32 off, u32 mask)
++{
++	u32 val;
++	int ret;
++
++	ret = read_poll_timeout_atomic(tmu_r32, val, val & mask, 0,
++				       TMU_POLL_TIMEOUT_US, false, off);
++	if (ret)
++		pr_err_ratelimited("tmu: poll timeout off=0x%x mask=0x%x val=0x%x\n",
++				   off, mask, val);
++	return ret;
++}
++
+ /* tmu_enable - flip the CTRL.ACT bit. */
+ static void tmu_enable(bool act)
+ {
+@@ -74,186 +89,199 @@ static void tmu_enable(bool act)
+  */
+ 
+ /* AVM drv_tmu_ll.c:1535-1549 — tmu_cfgcmd_write. */
+-static void tmu_cfgcmd_write(u32 cfgcmd)
++static int tmu_cfgcmd_write(u32 cfgcmd)
+ {
+ 	unsigned long flags;
++	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(cfgcmd, TMU_CFGCMD_OFFSET);
+-	while ((tmu_r32(TMU_CFGCMD_OFFSET) & TMU_CFGCMD_VAL) == 0)
+-		continue;
++	ret = tmu_poll_val(TMU_CFGCMD_OFFSET, TMU_CFGCMD_VAL);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:454-470 — tmu_qemt_write. */
+-static void tmu_qemt_write(u32 qid, u32 epn)
++static int tmu_qemt_write(u32 qid, u32 epn)
+ {
+ 	unsigned long flags;
++	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(epn, TMU_QEMT_OFFSET);
+ 	tmu_w32(TMU_QMTC_QEW | qid, TMU_QMTC_OFFSET);
+-	while ((tmu_r32(TMU_QMTC_OFFSET) & TMU_QMTC_QEV) == 0)
+-		continue;
++	ret = tmu_poll_val(TMU_QMTC_OFFSET, TMU_QMTC_QEV);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:490-506 — tmu_qsmt_write. */
+-static void tmu_qsmt_write(u32 qid, u32 sbin)
++static int tmu_qsmt_write(u32 qid, u32 sbin)
+ {
+ 	unsigned long flags;
++	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(sbin, TMU_QSMT_OFFSET);
+ 	tmu_w32(TMU_QMTC_QSW | qid, TMU_QMTC_OFFSET);
+-	while ((tmu_r32(TMU_QMTC_OFFSET) & TMU_QMTC_QSV) == 0)
+-		continue;
++	ret = tmu_poll_val(TMU_QMTC_OFFSET, TMU_QMTC_QSV);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:526-550 — tmu_qtht_write. */
+-static void tmu_qtht_write(u32 qid, const u32 *qtht)
++static int tmu_qtht_write(u32 qid, const u32 *qtht)
+ {
+ 	unsigned long flags;
++	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(qtht[0], TMU_QTHT0_OFFSET);
+ 	tmu_w32(qtht[1], TMU_QTHT1_OFFSET);
+ 	tmu_w32(qtht[2], TMU_QTHT2_OFFSET);
+ 	tmu_w32(qtht[3], TMU_QTHT3_OFFSET);
+ 	tmu_w32(qtht[4], TMU_QTHT4_OFFSET);
+ 	tmu_w32(TMU_QMTC_QTW | qid, TMU_QMTC_OFFSET);
+-	while ((tmu_r32(TMU_QMTC_OFFSET) & TMU_QMTC_QTV) == 0)
+-		continue;
++	ret = tmu_poll_val(TMU_QMTC_OFFSET, TMU_QMTC_QTV);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:599-624 — tmu_qoct_write. */
+-static void tmu_qoct_write(u32 qid, u32 wq, u32 qrth, u32 qocc, u32 qavg)
++static int tmu_qoct_write(u32 qid, u32 wq, u32 qrth, u32 qocc, u32 qavg)
+ {
+ 	u32 tmp = ((wq << TMU_QOCT0_WQ_OFFSET) & TMU_QOCT0_WQ_MASK) |
+ 		  (qrth & TMU_QOCT0_QRTH_MASK);
+ 	unsigned long flags;
++	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(tmp, TMU_QOCT0_OFFSET);
+ 	tmu_w32(qocc & TMU_QOCT1_QOCC_MASK, TMU_QOCT1_OFFSET);
+ 	tmu_w32(qavg & TMU_QOCT2_QAVG_MASK, TMU_QOCT2_OFFSET);
+ 	tmu_w32(TMU_QMTC_QOW | qid, TMU_QMTC_OFFSET);
+-	while ((tmu_r32(TMU_QMTC_OFFSET) & TMU_QMTC_QOV) == 0)
+-		continue;
++	ret = tmu_poll_val(TMU_QMTC_OFFSET, TMU_QMTC_QOV);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:654-676 — tmu_qdct_write. */
+-static void tmu_qdct_write(u32 qid, const u32 *qdc)
++static int tmu_qdct_write(u32 qid, const u32 *qdc)
+ {
+ 	unsigned long flags;
++	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(qdc[0], TMU_QDCT0_OFFSET);
+ 	tmu_w32(qdc[1], TMU_QDCT1_OFFSET);
+ 	tmu_w32(qdc[2], TMU_QDCT2_OFFSET);
+ 	tmu_w32(qdc[3], TMU_QDCT3_OFFSET);
+ 	tmu_w32(TMU_QMTC_QDW | qid, TMU_QMTC_OFFSET);
+-	while ((tmu_r32(TMU_QMTC_OFFSET) & TMU_QMTC_QDV) == 0)
+-		continue;
++	ret = tmu_poll_val(TMU_QMTC_OFFSET, TMU_QMTC_QDV);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:702-722 — tmu_qfmt_write. */
+-static void tmu_qfmt_write(u32 qid, const u32 *qfm)
++static int tmu_qfmt_write(u32 qid, const u32 *qfm)
+ {
+ 	unsigned long flags;
++	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(qfm[0], TMU_QFMT0_OFFSET);
+ 	tmu_w32(qfm[1], TMU_QFMT1_OFFSET);
+ 	tmu_w32(qfm[2], TMU_QFMT2_OFFSET);
+ 	tmu_w32(TMU_QMTC_QFW | qid, TMU_QMTC_OFFSET);
+-	while ((tmu_r32(TMU_QMTC_OFFSET) & TMU_QMTC_QFV) == 0)
+-		continue;
++	ret = tmu_poll_val(TMU_QMTC_OFFSET, TMU_QMTC_QFV);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:842-864 — tmu_epmt_write. */
+-static void tmu_epmt_write(u32 epn, u32 epe, u32 sbid)
++static int tmu_epmt_write(u32 epn, u32 epe, u32 sbid)
+ {
+ 	u32 tmp = sbid & TMU_EPMT_SBID_MASK;
+ 	unsigned long flags;
++	int ret;
+ 
+ 	if (epe)
+ 		tmp |= TMU_EPMT_EPE;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(tmp, TMU_EPMT_OFFSET);
+ 	tmu_w32(TMU_EPMTC_EMW | epn, TMU_EPMTC_OFFSET);
+-	while ((tmu_r32(TMU_EPMTC_OFFSET) & TMU_EPMTC_VAL) == 0)
+-		continue;
++	ret = tmu_poll_val(TMU_EPMTC_OFFSET, TMU_EPMTC_VAL);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:866-884 — tmu_epmt_read (reduced — used only by
+  * tmu_egress_port_enable's read-modify-write).
+  */
+-static void tmu_epmt_read(u32 epn, u32 *epe, u32 *sbid)
++static int tmu_epmt_read(u32 epn, u32 *epe, u32 *sbid)
+ {
+-	u32 tmp;
++	u32 tmp = 0;
+ 	unsigned long flags;
++	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(TMU_EPMTC_EMR | epn, TMU_EPMTC_OFFSET);
+-	while ((tmu_r32(TMU_EPMTC_OFFSET) & TMU_EPMTC_VAL) == 0)
+-		continue;
+-	tmp = tmu_r32(TMU_EPMT_OFFSET);
++	ret = tmu_poll_val(TMU_EPMTC_OFFSET, TMU_EPMTC_VAL);
++	if (!ret)
++		tmp = tmu_r32(TMU_EPMT_OFFSET);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
+ 
+ 	*sbid = tmp & TMU_EPMT_SBID_MASK;
+ 	*epe = (tmp & TMU_EPMT_EPE) ? 1 : 0;
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:886-904 — tmu_epot_write. */
+-static void tmu_epot_write(u32 epn, const u32 *epoc)
++static int tmu_epot_write(u32 epn, const u32 *epoc)
+ {
+ 	unsigned long flags;
++	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(epoc[0], TMU_EPOT0_OFFSET);
+ 	tmu_w32(epoc[1], TMU_EPOT1_OFFSET);
+ 	tmu_w32(TMU_EPMTC_EOW | epn, TMU_EPMTC_OFFSET);
+-	while ((tmu_r32(TMU_EPMTC_OFFSET) & TMU_EPMTC_VAL) == 0)
+-		continue;
++	ret = tmu_poll_val(TMU_EPMTC_OFFSET, TMU_EPMTC_VAL);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:925-943 — tmu_eptt_write. */
+-static void tmu_eptt_write(u32 epn, const u32 *ept)
++static int tmu_eptt_write(u32 epn, const u32 *ept)
+ {
+ 	unsigned long flags;
++	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(ept[0], TMU_EPTT0_OFFSET);
+ 	tmu_w32(ept[1], TMU_EPTT1_OFFSET);
+ 	tmu_w32(TMU_EPMTC_ETW | epn, TMU_EPMTC_OFFSET);
+-	while ((tmu_r32(TMU_EPMTC_OFFSET) & TMU_EPMTC_VAL) == 0)
+-		continue;
++	ret = tmu_poll_val(TMU_EPMTC_OFFSET, TMU_EPMTC_VAL);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:965-987 — tmu_epdt_write. */
+-static void tmu_epdt_write(u32 epn, const u32 *epd)
++static int tmu_epdt_write(u32 epn, const u32 *epd)
+ {
+ 	unsigned long flags;
++	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(epd[0], TMU_EPDT0_OFFSET);
+ 	tmu_w32(epd[1], TMU_EPDT1_OFFSET);
+ 	tmu_w32(epd[2], TMU_EPDT2_OFFSET);
+ 	tmu_w32(epd[3], TMU_EPDT3_OFFSET);
+ 	tmu_w32(TMU_EPMTC_EDW | epn, TMU_EPMTC_OFFSET);
+-	while ((tmu_r32(TMU_EPMTC_OFFSET) & TMU_EPMTC_VAL) == 0)
+-		continue;
++	ret = tmu_poll_val(TMU_EPMTC_OFFSET, TMU_EPMTC_VAL);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /*
+@@ -388,12 +411,13 @@ static void tmu_basic_init(void)
+  * QOCT / QDCT / QFMT for all EGRESS_QUEUE_ID_MAX=256 queues. KEEP_GPON_ALL
+  * removed; CONFIG_LTQ_TMU_DDR_SIMULATE_REG removed.
+  */
+-static void tmu_egress_queue_table_init(void)
++static int tmu_egress_queue_table_init(void)
+ {
+ 	u32 i;
+ 	u32 qtht[5];
+ 	const u32 qdc[4] = { 0, 0, 0, 0 };
+ 	const u32 qfm[3] = { 0, 0x3FFF3FFF, 0 };
++	int ret;
+ 
+ 	/* qtht[0]: queue disabled (QE=0), WRED dropping mode, color->threshold map */
+ 	qtht[0] = 0x00011320;
+@@ -407,14 +431,27 @@ static void tmu_egress_queue_table_init(void)
+ 	qtht[4] = (TMU_QTHT4_1_DEFAULT << 16) | TMU_QTHT4_0_DEFAULT;
+ 
+ 	for (i = 0; i < EGRESS_QUEUE_ID_MAX; i++) {
+-		tmu_qemt_write(i, EPNNULL_EGRESS_PORT_ID);
+-		tmu_qsmt_write(i, NULL_SCHEDULER_INPUT_ID);
+-		tmu_qtht_write(i, &qtht[0]);
++		ret = tmu_qemt_write(i, EPNNULL_EGRESS_PORT_ID);
++		if (ret)
++			return ret;
++		ret = tmu_qsmt_write(i, NULL_SCHEDULER_INPUT_ID);
++		if (ret)
++			return ret;
++		ret = tmu_qtht_write(i, &qtht[0]);
++		if (ret)
++			return ret;
+ 		/* TMU_SOC_REAL_BOARD = on, AVM: tmu_qoct_write(i, 10, 0, 0, 0) */
+-		tmu_qoct_write(i, 10, 0, 0, 0);
+-		tmu_qdct_write(i, &qdc[0]);
+-		tmu_qfmt_write(i, &qfm[0]);
++		ret = tmu_qoct_write(i, 10, 0, 0, 0);
++		if (ret)
++			return ret;
++		ret = tmu_qdct_write(i, &qdc[0]);
++		if (ret)
++			return ret;
++		ret = tmu_qfmt_write(i, &qfm[0]);
++		if (ret)
++			return ret;
+ 	}
++	return 0;
+ }
+ 
+ /*
+@@ -426,7 +463,7 @@ static void tmu_egress_queue_table_init(void)
+  * is zero before the TMU state machine is activated, eliminating any
+  * stale-counter race the AVM 4.9 boot path was vulnerable to.
+  */
+-static void tmu_egress_port_table_init(void)
++static int tmu_egress_port_table_init(void)
+ {
+ 	u32 i;
+ 	u32 epoc[2] = { 0, 0 };
+@@ -435,29 +472,40 @@ static void tmu_egress_port_table_init(void)
+ 		(TMU_EPTT0_DEFAULT << 16) | TMU_EPTT0_DEFAULT
+ 	};
+ 	u32 epd[4] = { 0, 0, 0, 0 };
++	int ret;
+ 
+ 	for (i = 0; i < EGRESS_PORT_ID_MAX; i++) {
+ 		/* egress port mapping table — all ports disabled,
+ 		 * scheduler block ID = NULL_SCHEDULER_BLOCK_ID
+ 		 */
+-		tmu_epmt_write(i, 0, NULL_SCHEDULER_BLOCK_ID);
++		ret = tmu_epmt_write(i, 0, NULL_SCHEDULER_BLOCK_ID);
++		if (ret)
++			return ret;
+ 		/* egress port fill level for color 0/1/2/3, initially empty */
+-		tmu_epot_write(i, &epoc[0]);
++		ret = tmu_epot_write(i, &epoc[0]);
++		if (ret)
++			return ret;
+ 		/* egress port discard threshold for color 0/1/2/3 */
+-		tmu_eptt_write(i, &ept[0]);
++		ret = tmu_eptt_write(i, &ept[0]);
++		if (ret)
++			return ret;
+ 		/* number of discarded PDUs for color 0/1/2/3 set to 0 */
+-		tmu_epdt_write(i, &epd[0]);
++		ret = tmu_epdt_write(i, &epd[0]);
++		if (ret)
++			return ret;
+ 	}
++	return 0;
+ }
+ 
+ /* AVM drv_tmu_ll.c:1065-1097 — tmu_sched_blk_in_table_init.
+  * Scheduler Block Input Table (SBIT) — all inputs disabled, no shapers,
+  * reserved queue 255 attached. KEEP_GPON_ALL / sim removed.
+  */
+-static void tmu_sched_blk_in_table_init(void)
++static int tmu_sched_blk_in_table_init(void)
+ {
+ 	u32 i;
+ 	unsigned long flags;
++	int ret = 0;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 
+@@ -469,21 +517,24 @@ static void tmu_sched_blk_in_table_init(void)
+ 		tmu_w32(0, TMU_SBITR2_OFFSET);
+ 		tmu_w32(0, TMU_SBITR3_OFFSET);
+ 		tmu_w32(TMU_SBITC_RW_W | TMU_SBITC_SEL | i, TMU_SBITC_OFFSET);
+-		while ((tmu_r32(TMU_SBITC_OFFSET) & TMU_SBITC_VAL) == 0)
+-			continue;
++		ret = tmu_poll_val(TMU_SBITC_OFFSET, TMU_SBITC_VAL);
++		if (ret)
++			break;
+ 	}
+ 
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /* AVM drv_tmu_ll.c:1104-1135 — tmu_sched_blk_out_table_init.
+  * Scheduler Block Output Table (SBOT) — all 128 SBs unused, all outputs
+  * disabled, every output connected to reserved egress port 72.
+  */
+-static void tmu_sched_blk_out_table_init(void)
++static int tmu_sched_blk_out_table_init(void)
+ {
+ 	u32 i;
+ 	unsigned long flags;
++	int ret = 0;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 
+@@ -495,11 +546,13 @@ static void tmu_sched_blk_out_table_init(void)
+ 		/* output initially not filled, default winner leaf, NIL winner QID */
+ 		tmu_w32(0xFF, TMU_SBOTR1_OFFSET);
+ 		tmu_w32(TMU_SBOTC_RW | TMU_SBOTC_SEL | i, TMU_SBOTC_OFFSET);
+-		while ((tmu_r32(TMU_SBOTC_OFFSET) & TMU_SBOTC_VAL) == 0)
+-			continue;
++		ret = tmu_poll_val(TMU_SBOTC_OFFSET, TMU_SBOTC_VAL);
++		if (ret)
++			break;
+ 	}
+ 
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /*
+@@ -507,10 +560,11 @@ static void tmu_sched_blk_out_table_init(void)
+  * Bucket Shaper Table (TBST) — all TBs disabled, color-blind, NIL scheduler
+  * block input ID. KEEP_GPON_ALL / sim removed.
+  */
+-static void tmu_token_bucket_shaper_table_init(void)
++static int tmu_token_bucket_shaper_table_init(void)
+ {
+ 	u32 i;
+ 	unsigned long flags;
++	int ret = 0;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 
+@@ -531,21 +585,24 @@ static void tmu_token_bucket_shaper_table_init(void)
+ 		tmu_w32(0, TMU_TBSTR9_OFFSET);
+ 		tmu_w32(0, TMU_TBSTR10_OFFSET);
+ 		tmu_w32(TMU_TBSTC_RW | TMU_TBSTC_SEL | i, TMU_TBSTC_OFFSET);
+-		while ((tmu_r32(TMU_TBSTC_OFFSET) & TMU_TBSTC_VAL) == 0)
+-			continue;
++		ret = tmu_poll_val(TMU_TBSTC_OFFSET, TMU_TBSTC_VAL);
++		if (ret)
++			break;
+ 	}
+ 
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	return ret;
+ }
+ 
+ /*
+  * AVM drv_tmu_ll.c:1201-1232 — tmu_packet_pointer_table_init. PPT linked-list
+  * set-up. KEEP_GPON_ALL / sim removed.
+  */
+-static void tmu_packet_pointer_table_init(void)
++static int tmu_packet_pointer_table_init(void)
+ {
+ 	u32 i, tmp;
+ 	unsigned long flags;
++	int ret = 0;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 
+@@ -557,15 +614,19 @@ static void tmu_packet_pointer_table_init(void)
+ 		tmu_w32(0, TMU_PPT2_OFFSET);
+ 		tmu_w32(0, TMU_PPT3_OFFSET);
+ 		tmu_w32(TMU_PPTC_RW | i, TMU_PPTC_OFFSET);
+-		while ((tmu_r32(TMU_PPTC_OFFSET) & TMU_PPTC_VAL) == 0)
+-			continue;
++		ret = tmu_poll_val(TMU_PPTC_OFFSET, TMU_PPTC_VAL);
++		if (ret)
++			break;
+ 	}
+ 
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	if (ret)
++		return ret;
+ 
+ 	/* Seed FPL.TFPP with the last linked-list entry. */
+ 	tmu_w32(((PACKET_POINTER_TABLE_INDEX_MAX - 1) << TMU_FPL_TFPP_OFFSET) &
+ 		TMU_FPL_TFPP_MASK, TMU_FPL_OFFSET);
++	return 0;
+ }
+ 
+ /*
+@@ -582,13 +643,27 @@ int __tmu_ll_init(void);
+ 
+ int __tmu_ll_init(void)
+ {
++	int ret;
++
+ 	tmu_basic_init();
+-	tmu_egress_queue_table_init();
+-	tmu_egress_port_table_init();
+-	tmu_sched_blk_in_table_init();
+-	tmu_sched_blk_out_table_init();
+-	tmu_token_bucket_shaper_table_init();
+-	tmu_packet_pointer_table_init();
++	ret = tmu_egress_queue_table_init();
++	if (ret)
++		return ret;
++	ret = tmu_egress_port_table_init();
++	if (ret)
++		return ret;
++	ret = tmu_sched_blk_in_table_init();
++	if (ret)
++		return ret;
++	ret = tmu_sched_blk_out_table_init();
++	if (ret)
++		return ret;
++	ret = tmu_token_bucket_shaper_table_init();
++	if (ret)
++		return ret;
++	ret = tmu_packet_pointer_table_init();
++	if (ret)
++		return ret;
+ 	tmu_enable(true);
+ 	return 0;
+ }
+@@ -650,13 +725,16 @@ static void tmu_ll_sched_blk_create(uint32_t sbid, uint8_t lvl, uint32_t omid,
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(sbot0, TMU_SBOTR0_OFFSET);
+ 	tmu_w32(TMU_SBOTC_RW_W | sbid, TMU_SBOTC_OFFSET);
+-	while ((tmu_r32(TMU_SBOTC_OFFSET) & TMU_SBOTC_VAL) == 0)
+-		continue;
++	if (tmu_poll_val(TMU_SBOTC_OFFSET, TMU_SBOTC_VAL)) {
++		spin_unlock_irqrestore(&tmu_lock, flags);
++		return;
++	}
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
+ 
+ 	if (v == 0) {
+ 		/* tmu_egress_port_link_set: EPMT[omid].SBID = sbid (keep EPE). */
+-		tmu_epmt_read(omid, &epe, &ep_sbid);
++		if (tmu_epmt_read(omid, &epe, &ep_sbid))
++			return;
+ 		tmu_epmt_write(omid, epe, sbid);
+ 	} else {
+ 		/* Higher-level SB input link (unused for flat LAN path). */
+@@ -671,8 +748,7 @@ static void tmu_ll_sched_blk_create(uint32_t sbid, uint8_t lvl, uint32_t omid,
+ 		tmu_w32(0, TMU_SBITR2_OFFSET);
+ 		tmu_w32(0, TMU_SBITR3_OFFSET);
+ 		tmu_w32(TMU_SBITC_RW_W | TMU_SBITC_SEL | omid, TMU_SBITC_OFFSET);
+-		while ((tmu_r32(TMU_SBITC_OFFSET) & TMU_SBITC_VAL) == 0)
+-			continue;
++		(void)tmu_poll_val(TMU_SBITC_OFFSET, TMU_SBITC_VAL);
+ 		spin_unlock_irqrestore(&tmu_lock, flags);
+ 	}
+ }
+@@ -716,8 +792,7 @@ static void tmu_ll_egress_queue_create(uint32_t qid, uint32_t sbin, uint32_t epn
+ 	tmu_w32(0, TMU_SBITR2_OFFSET);
+ 	tmu_w32(0, TMU_SBITR3_OFFSET);
+ 	tmu_w32(TMU_SBITC_RW_W | TMU_SBITC_SEL | sbin, TMU_SBITC_OFFSET);
+-	while ((tmu_r32(TMU_SBITC_OFFSET) & TMU_SBITC_VAL) == 0)
+-		continue;
++	(void)tmu_poll_val(TMU_SBITC_OFFSET, TMU_SBITC_VAL);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
+ }
+ 
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -1940,7 +1940,7 @@ static netdev_tx_t xrx500_cbm_xmit(struct sk_buff *skb,
+ 				    (cur & 3) == 1 &&
+ 				    atomic_cmpxchg(&state[seg_idx], cur,
+ 						   (cur & ~3) | 2) == cur) {
+-					zc_seg_va = (u8 *)priv->std.virt +
++					zc_seg_va = (u8 *)va_lo +
+ 						    (seg_idx << 11);
+ 					rcu_read_unlock();
+ 					consume_skb(skb);

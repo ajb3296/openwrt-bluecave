@@ -48,7 +48,7 @@ bootloader arguments passed by stock U-Boot:
  	 * emulation most likely belongs to this category
  	 */
 -	if (fw_arg0 == 0 || fw_arg1 == 0)
-+	if (fw_arg0 == 0 || fw_arg0 > 64 || fw_arg1 == 0)
++	if (fw_arg0 <= 0 || fw_arg0 > 64 || fw_arg1 == 0)
  		return;
  
  	/*

@@ -209,7 +209,7 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	priv->op_width = 0;
 	priv->op_cf1 = 0;
 	WRITE_ONCE(priv->cur_freq, 0);
-	priv->man_slot_busy_mask = 0;
+	bitmap_zero(priv->man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
 	priv->napi_empty_polls = 0;
 	for (i = 0; i < WAV500_MAX_VAPS; i++) {
 		if (priv->vifs[i]) {
@@ -915,13 +915,14 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	WRITE_ONCE(priv->test_ap_active, false);
 	priv->dp_irq_enabled = false;
 	wav500_w32(priv, WAV500_IRQ_MASK, 0);
+	(void)wav500_r32(priv, WAV500_IRQ_MASK); /* flush PCIe posted write */
+	WRITE_ONCE(priv->fw_ready, false);
+	wav500_put_cpus_to_reset(priv);
 	if (priv->irq_requested) {
 		devm_free_irq(&pdev->dev, priv->irq, priv);
 		priv->irq_requested = false;
 	}
 	pci_free_irq_vectors(pdev);
-	WRITE_ONCE(priv->fw_ready, false);
-	wav500_put_cpus_to_reset(priv);
 	cancel_work_sync(&priv->radar_work);
 	wav500_dma_stop_watchdog(priv);
 	wiphy_lock(priv->wiphy);

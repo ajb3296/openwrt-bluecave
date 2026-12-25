@@ -1953,7 +1953,7 @@ void wav500_radar_work(struct work_struct *w)
 	struct net_device *cac_ndev = NULL;
 	unsigned int cac_link_id = 0;
 	unsigned long flags;
-	bool pending, was_cac, have_chandef = false;
+	bool pending, was_cac, is_radar, have_chandef = false;
 
 	wiphy_lock(priv->wiphy);
 	spin_lock_irqsave(&priv->ind_lock, flags);
@@ -1961,6 +1961,8 @@ void wav500_radar_work(struct work_struct *w)
 	priv->radar_pending = false;
 	was_cac = priv->radar_was_cac;
 	priv->radar_was_cac = false;
+	is_radar = priv->radar_is_radar;
+	priv->radar_is_radar = false;
 	cac_ndev = priv->radar_cac_ndev;
 	priv->radar_cac_ndev = NULL;
 	cac_link_id = priv->radar_cac_link_id;
@@ -1978,7 +1980,7 @@ void wav500_radar_work(struct work_struct *w)
 	if (was_cac)
 		wiphy_delayed_work_cancel(priv->wiphy, &priv->cac_work);
 
-	if (!have_chandef && priv->op_freq) {
+	if (is_radar && !have_chandef && priv->op_freq) {
 		struct ieee80211_channel *ch =
 			ieee80211_get_channel(priv->wiphy, priv->op_freq);
 
@@ -1997,7 +1999,7 @@ void wav500_radar_work(struct work_struct *w)
 		cfg80211_cac_event(cac_ndev, &chandef,
 				   NL80211_RADAR_CAC_ABORTED,
 				   GFP_KERNEL, cac_link_id);
-	if (have_chandef)
+	if (is_radar && have_chandef)
 		cfg80211_radar_event(priv->wiphy, &chandef, GFP_KERNEL);
 	wiphy_unlock(priv->wiphy);
 }
