@@ -385,11 +385,12 @@ static void wav500_sta_link_debug_dump(struct wav500_priv *priv, const u8 *mac,
 		(unsigned long)(jiffies_to_msecs(last_notify &&
 						 time_after_eq(now, last_notify) ?
 						 now - last_notify : 0) / 1000));
-	pr_info("wav500 DBG netdev tx_pkts=%lu rx_pkts=%lu tx_drop=%lu rx_drop=%lu | ring tx_data=%u tx_done=%u in_use=%u rx_mgmt=%u rx_data=%u\n",
-		ndev ? (unsigned long)ndev->stats.tx_packets : 0,
-		ndev ? (unsigned long)ndev->stats.rx_packets : 0,
-		ndev ? (unsigned long)ndev->stats.tx_dropped : 0,
-		ndev ? (unsigned long)ndev->stats.rx_dropped : 0,
+	struct rtnl_link_stats64 st = { };
+
+	if (ndev)
+		dev_get_stats(ndev, &st);
+	pr_info("wav500 DBG netdev tx_pkts=%llu rx_pkts=%llu tx_drop=%llu rx_drop=%llu | ring tx_data=%u tx_done=%u in_use=%u rx_mgmt=%u rx_data=%u\n",
+		st.tx_packets, st.rx_packets, st.tx_dropped, st.rx_dropped,
 		priv->tx_data_count, priv->tx_done_count,
 		bitmap_weight(priv->tx_ring.in_use, WAV500_DP_RING_SIZE),
 		priv->rx_mgmt_count, priv->rx_data_count);
@@ -1231,13 +1232,13 @@ static int wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 
 	if ((vap_id < 0 && !READ_ONCE(priv->test_ap_active)) ||
 	    (vap_id >= 0 && !authorized && proto != htons(ETH_P_PAE))) {
-		ndev->stats.rx_dropped++;
+		dev_core_stats_rx_dropped_inc(ndev);
 		return -EACCES;
 	}
 
 	skb = build_skb(seg_va, XRX500_CBM_ZC_SEG_SIZE);
 	if (unlikely(!skb)) {
-		ndev->stats.rx_dropped++;
+		dev_core_stats_rx_dropped_inc(ndev);
 		return -ENOMEM;
 	}
 	/* Prevent GRO / TCP coalescing from stealing this CBM segment into
@@ -1248,8 +1249,7 @@ static int wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 	skb_reserve(skb, XRX500_CBM_ZC_RX_OFFSET + off);
 	skb_put(skb, len);
 	skb->protocol = eth_type_trans(skb, ndev);
-	ndev->stats.rx_packets++;
-	ndev->stats.rx_bytes += len;
+	dev_sw_netstats_rx_add(ndev, len);
 	priv->rx_data_count++;
 	napi_gro_receive(&priv->napi, skb);
 	return 1;
@@ -1282,13 +1282,13 @@ static int wav500_deliver_eth_zc(struct wav500_priv *priv,
 
 	if ((vap_id < 0 && !READ_ONCE(priv->test_ap_active)) ||
 	    (vap_id >= 0 && !authorized && proto != htons(ETH_P_PAE))) {
-		ndev->stats.rx_dropped++;
+		dev_core_stats_rx_dropped_inc(ndev);
 		return -EACCES;
 	}
 
 	skb = napi_alloc_skb(&priv->napi, WAV500_RX_HDR_COPY);
 	if (unlikely(!skb)) {
-		ndev->stats.rx_dropped++;
+		dev_core_stats_rx_dropped_inc(ndev);
 		return -ENOMEM;
 	}
 	skb_put_data(skb, data, WAV500_RX_HDR_COPY);
@@ -1296,8 +1296,7 @@ static int wav500_deliver_eth_zc(struct wav500_priv *priv,
 	skb_add_rx_frag(skb, 0, page, off + WAV500_RX_HDR_COPY,
 			len - WAV500_RX_HDR_COPY, len - WAV500_RX_HDR_COPY);
 	skb->protocol = eth_type_trans(skb, ndev);
-	ndev->stats.rx_packets++;
-	ndev->stats.rx_bytes += len;
+	dev_sw_netstats_rx_add(ndev, len);
 	priv->rx_data_count++;
 	napi_gro_receive(&priv->napi, skb);
 	return 1;
@@ -1354,7 +1353,7 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 		return;
 	if ((vap_id < 0 && !READ_ONCE(priv->test_ap_active)) ||
 	    (vap_id >= 0 && !authorized && proto != htons(ETH_P_PAE))) {
-		vif->ndev->stats.rx_dropped++;
+		dev_core_stats_rx_dropped_inc(vif->ndev);
 		return;
 	}
 	ndev = vif->ndev;
@@ -1362,13 +1361,12 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 	skb = use_gro ? napi_alloc_skb(&priv->napi, len) :
 			netdev_alloc_skb_ip_align(ndev, len);
 	if (!skb) {
-		ndev->stats.rx_dropped++;
+		dev_core_stats_rx_dropped_inc(ndev);
 		return;
 	}
 	skb_put_data(skb, data, len);
 	skb->protocol = eth_type_trans(skb, ndev);
-	ndev->stats.rx_packets++;
-	ndev->stats.rx_bytes += len;
+	dev_sw_netstats_rx_add(ndev, len);
 	priv->rx_data_count++;
 	if (use_gro)
 		napi_gro_receive(&priv->napi, skb);

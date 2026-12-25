@@ -1,0 +1,61 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: xrx500-cbm: enable ndev->lltx and avoid shinfo DRAM writeback in ZC TX
+
+1. xrx500_cbm_xmit() already uses lockless per-CPU CBM EQM ports
+   (pid 0..3 under local_irq_save), atomic segment state transitions,
+   and per-CPU TSTATS, while DSA user ports (wan/lan1..4) already set
+   user->lltx = true. Setting ndev->lltx = true on cbm0/cbm1 removes
+   the redundant single-queue HARD_TX_LOCK serialization across RPS
+   VPEs during high-rate Wi-Fi -> WAN uploads.
+2. In xrx500_cbm_stop(), add synchronize_net() after netif_tx_disable()
+   and before timer_delete_sync(&priv->restart) so any in-flight LLTX
+   xrx500_cbm_xmit() has exited before draining the restart timer.
+3. In the CBM zero-copy TX fast path, flush only the actual frame range
+   [d_off .. d_off + total) with dma_cache_wback_inv() and discard the
+   dead skb_shared_info tail [sh_off .. 2048) with dma_cache_inv()
+   (Hit_Invalidate_D, zero DRAM writeback) instead of writing back all
+   2048 bytes including unused headroom and 320B dirty skb_shared_info.
+
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -1944,12 +1944,22 @@ static netdev_tx_t xrx500_cbm_xmit(struct sk_buff *skb,
+ 				    atomic_cmpxchg(&state[seg_idx], cur,
+ 						   (cur & ~3) | 2) == cur) {
++					u32 sh_off = XRX500_CBM_STD_SEG_SIZE -
++						     SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
++
+ 					zc_seg_va = (u8 *)va_lo +
+ 						    (seg_idx << 11);
+ 					rcu_read_unlock();
+ 					consume_skb(skb);
+ 					zc_skb_freed = true;
+-					dma_cache_wback_inv((unsigned long)zc_seg_va,
+-							    XRX500_CBM_STD_SEG_SIZE);
++					if (likely(d_off + total <= sh_off)) {
++						dma_cache_wback_inv((unsigned long)zc_seg_va + d_off,
++								    total);
++						dma_cache_inv((unsigned long)zc_seg_va + sh_off,
++							      XRX500_CBM_STD_SEG_SIZE - sh_off);
++					} else {
++						dma_cache_wback_inv((unsigned long)zc_seg_va,
++								    XRX500_CBM_STD_SEG_SIZE);
++					}
+ 					data_pa = (u32)dpa;
+ 					this_cpu_inc(zc_tx_lin_hits);
+ 					this_cpu_inc(zc_tx_hits);
+@@ -2609,6 +2619,7 @@ static int xrx500_cbm_stop(struct net_device *ndev)
+ 	netif_carrier_off(ndev);
+ 	WRITE_ONCE(priv->closing, true);
+ 	netif_tx_disable(ndev);
++	synchronize_net();
+ 
+ 	/*
+ 	 * The release poll rearms itself, and it cannot be shut down here:
+@@ -3154,6 +3165,7 @@ static int xrx500_cbm_probe(struct platform_device *pdev)
+ 
+ 	ndev->netdev_ops = &xrx500_cbm_netdev_ops;
+ 	ndev->ethtool_ops = &xrx500_cbm_ethtool_ops;
++	ndev->lltx = true;
+ 	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+ 	ndev->features |= NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
+ 			  NETIF_F_RXCSUM;

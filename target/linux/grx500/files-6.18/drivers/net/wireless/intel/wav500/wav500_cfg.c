@@ -108,9 +108,10 @@ static struct ieee80211_supported_band wav500_band_2ghz = {
 		       IEEE80211_HT_CAP_SGI_20 |
 		       IEEE80211_HT_CAP_SGI_40 |
 		       IEEE80211_HT_CAP_TX_STBC |
-		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT),
+		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT) |
+		       IEEE80211_HT_CAP_MAX_AMSDU,
 		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K,
-		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_4,
+		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_2,
 		.mcs = {
 			.rx_mask = { 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0 },
 			.tx_params = IEEE80211_HT_MCS_TX_DEFINED,
@@ -132,9 +133,10 @@ static struct ieee80211_supported_band wav500_band_5ghz = {
 		       IEEE80211_HT_CAP_SGI_20 |
 		       IEEE80211_HT_CAP_SGI_40 |
 		       IEEE80211_HT_CAP_TX_STBC |
-		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT),
+		       (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT) |
+		       IEEE80211_HT_CAP_MAX_AMSDU,
 		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K,
-		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_4,
+		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_2,
 		.mcs = {
 			.rx_mask = { 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0 },
 			.tx_params = IEEE80211_HT_MCS_TX_DEFINED,
@@ -142,11 +144,15 @@ static struct ieee80211_supported_band wav500_band_5ghz = {
 	},
 	.vht_cap = {
 		.vht_supported = true,
-		.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_3895 |
+		.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454 |
 		       IEEE80211_VHT_CAP_RXLDPC |
 		       IEEE80211_VHT_CAP_SHORT_GI_80 |
 		       IEEE80211_VHT_CAP_TXSTBC |
 		       IEEE80211_VHT_CAP_RXSTBC_1 |
+		       IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
+		       IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
+		       (3 << IEEE80211_VHT_CAP_BEAMFORMEE_STS_SHIFT) |
+		       (3 << IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_SHIFT) |
 		       IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK,
 		.vht_mcs = {
 			.rx_mcs_map = cpu_to_le16(0xffaa),
@@ -202,7 +208,7 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 
 	if (!priv->dp_inited || !vif->ap_started) {
 		wav500_dma_tx_flush_db(priv);
-		ndev->stats.tx_dropped++;
+		dev_core_stats_tx_dropped_inc(ndev);
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
@@ -213,7 +219,7 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 
 		wav500_dma_tx_flush_db(priv);
 		if (skb->protocol == htons(ETH_P_PAE)) {
-			ndev->stats.tx_dropped++;
+			dev_core_stats_tx_dropped_inc(ndev);
 			dev_kfree_skb_any(skb);
 			return NETDEV_TX_OK;
 		}
@@ -224,23 +230,25 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 		/* Ring full: pause queue and return NETDEV_TX_BUSY so the qdisc
 		 * requeues the skb instead of dropping TCP packets.  Barrier +
 		 * recheck prevents a lost wakeup with concurrent NAPI drain.
+		 * Do NOT call napi_schedule() here: TX completion MSI on the
+		 * radio's pinned IRQ CPU owns IRQ_MASK=0x20 + napi_schedule(),
+		 * and scheduling NAPI from an RPS TX CPU hijacks NAPI off the
+		 * radio's dedicated VPE and saturates the RPS VPE during UL.
 		 */
 		netif_stop_queue(ndev);
 		smp_mb();
 		if (READ_ONCE(priv->tx_ring.in_use_cnt) <= wake_thresh)
 			netif_wake_queue(ndev);
-		napi_schedule(&priv->napi);
 		return NETDEV_TX_BUSY;
 	}
 	if (ret) {
 		wav500_dma_tx_flush_db(priv);
-		ndev->stats.tx_dropped++;
+		dev_core_stats_tx_dropped_inc(ndev);
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
 
-	ndev->stats.tx_packets++;
-	ndev->stats.tx_bytes += len;
+	dev_sw_netstats_tx_add(ndev, 1, len);
 
 	/* Proactively pause before the ring completely fills so backpressure
 	 * engages smoothly without hitting the -EBUSY slow path.
@@ -255,7 +263,6 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 		smp_mb();
 		if (READ_ONCE(priv->tx_ring.in_use_cnt) <= wake_thresh)
 			netif_wake_queue(ndev);
-		napi_schedule(&priv->napi);
 	}
 	return NETDEV_TX_OK;
 }
@@ -304,6 +311,7 @@ static const struct net_device_ops wav500_netdev_ops = {
 	.ndo_open = wav500_ndo_open,
 	.ndo_stop = wav500_ndo_stop,
 	.ndo_start_xmit = wav500_ndo_start_xmit,
+	.ndo_get_stats64 = dev_get_tstats64,
 	.ndo_set_mac_address = eth_mac_addr,
 	.ndo_validate_addr = eth_validate_addr,
 	.ndo_fill_forward_path = wav500_ndo_fill_forward_path,
@@ -655,6 +663,8 @@ wav500_cfg_add_virtual_intf(struct wiphy *wiphy, const char *name,
 	vif->wdev.iftype = type;
 
 	ndev->netdev_ops = &wav500_netdev_ops;
+	ndev->lltx = true;
+	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	ndev->ieee80211_ptr = &vif->wdev;
 	ndev->needs_free_netdev = true;
 	SET_NETDEV_DEV(ndev, &priv->pdev->dev);
@@ -2590,6 +2600,8 @@ int wav500_cfg_register_primary_vif(struct wav500_priv *priv)
 	vif->wdev.iftype = NL80211_IFTYPE_AP;
 
 	ndev->netdev_ops = &wav500_netdev_ops;
+	ndev->lltx = true;
+	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	ndev->ieee80211_ptr = &vif->wdev;
 	ndev->needs_free_netdev = true;
 	SET_NETDEV_DEV(ndev, &priv->pdev->dev);

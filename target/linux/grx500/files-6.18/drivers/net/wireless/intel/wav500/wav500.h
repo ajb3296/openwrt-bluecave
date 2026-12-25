@@ -34,7 +34,7 @@
 #define WAV500_DP_RING_SIZE	1024
 #define WAV500_TX_STOP_HEADROOM	16
 #define WAV500_TX_WAKE_HEADROOM	64
-#define WAV500_TX_DB_BATCH	16
+#define WAV500_TX_DB_BATCH	32
 #define WAV500_BSS_RING_SIZE	64
 #define WAV500_DP_HD_SIZE	20
 /* Covers IEEE 802.11 max 2304B MSDU + DMA offset/headers inside one 4KiB page */
