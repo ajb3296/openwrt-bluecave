@@ -302,7 +302,15 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					if (!priv->radar_pending)
 						priv->radar_cac_ndev = NULL;
 				}
-				priv->dp_irq_enabled = false;
+				{
+					unsigned long iflags;
+
+					spin_lock_irqsave(&priv->irq_mask_lock, iflags);
+					priv->dp_irq_enabled = false;
+					wav500_w32(priv, WAV500_IRQ_MASK, 0);
+					(void)wav500_r32(priv, WAV500_IRQ_MASK);
+					spin_unlock_irqrestore(&priv->irq_mask_lock, iflags);
+				}
 				bitmap_zero(priv->man_slot_busy,
 					    WAV500_MAN_REQ_MAX_SLOTS);
 				wav500_sta_clear_all_atomic(priv);

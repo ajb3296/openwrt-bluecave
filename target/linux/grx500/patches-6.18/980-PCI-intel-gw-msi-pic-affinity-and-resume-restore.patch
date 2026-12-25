@@ -1,0 +1,107 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] PCI: intel-gw: honor MSI affinity return codes and restore xRX500 MSI PIC on resume
+
+1. In intel_pcie_xrx500_msi_set_affinity(), only call
+   irq_data_update_affinity(gic_d, mask) when the parent GIC returns
+   IRQ_SET_MASK_OK (do not overwrite parent affinity on
+   IRQ_SET_MASK_OK_NOCOPY or IRQ_SET_MASK_OK_DONE).
+2. Cache the 16 xRX500 MSI PIC table entries in struct
+   intel_pcie_xrx500_msi and restore XRX500_MSI_PIC_ENDIAN + table
+   entries from intel_pcie_host_setup() so suspend/resume cycles do not
+   lose MSI PIC routing or endian configuration.
+
+--- a/drivers/pci/controller/dwc/pcie-intel-gw.c
++++ b/drivers/pci/controller/dwc/pcie-intel-gw.c
+@@ -115,6 +115,7 @@
+ 	void __iomem			*pic;
+ 	phys_addr_t			phy_base;
+ 	raw_spinlock_t			lock;
++	u32				entries[XRX500_MSI_PIC_TABLE_SZ];
+ 	struct intel_pcie_xrx500_msi_slot slots[XRX500_MSI_MAX_IRQS];
+ };
+ 
+@@ -532,6 +533,24 @@
+ 	pcie_rc_cfg_wr_mask(pcie, PCI_COMMAND, PCI_COMMAND_MEMORY, 0);
+ }
+ 
++static void intel_pcie_xrx500_msi_restore(struct intel_pcie *pcie)
++{
++	unsigned long flags;
++	int i;
++
++	if (!pcie->msi.pic)
++		return;
++
++	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
++	writel((IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) && pcie->inbound_swap) ?
++	       XRX500_MSI_PIC_BIG_ENDIAN : XRX500_MSI_PIC_LITTLE_ENDIAN,
++	       pcie->msi.pic + XRX500_MSI_PIC_ENDIAN);
++	for (i = 0; i < XRX500_MSI_PIC_TABLE_SZ; i++)
++		writel(pcie->msi.entries[i], pcie->msi.pic + i * 4);
++	(void)readl(pcie->msi.pic + XRX500_MSI_PIC_ENDIAN);
++	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
++}
++
+ static int intel_pcie_host_setup(struct intel_pcie *pcie)
+ {
+ 	int ret;
+@@ -547,6 +566,7 @@
+ 	 * intel_pcie_resume_noirq() alike.
+ 	 */
+ 	intel_pcie_endian_setup(pcie);
++	intel_pcie_xrx500_msi_restore(pcie);
+ 
+ 	intel_pcie_core_rst_assert(pcie);
+ 	intel_pcie_device_rst_assert(pcie);
+@@ -676,6 +696,7 @@
+ 	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
+ 	val = readl(pcie->msi.pic + d->hwirq * 4);
+ 	val |= XRX500_MSI_PIC_INT_DISABLE;
++	pcie->msi.entries[d->hwirq] = val;
+ 	writel(val, pcie->msi.pic + d->hwirq * 4);
+ 	(void)readl(pcie->msi.pic + d->hwirq * 4);
+ 	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
+@@ -694,6 +715,7 @@
+ 	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
+ 	val = readl(pcie->msi.pic + d->hwirq * 4);
+ 	val &= ~XRX500_MSI_PIC_INT_DISABLE;
++	pcie->msi.entries[d->hwirq] = val;
+ 	writel(val, pcie->msi.pic + d->hwirq * 4);
+ 	(void)readl(pcie->msi.pic + d->hwirq * 4);
+ 	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
+@@ -727,6 +749,7 @@
+ 	if (irqd_irq_masked(d) ||
+ 	    (readl(pcie->msi.pic + hwirq * 4) & XRX500_MSI_PIC_INT_DISABLE))
+ 		entry |= XRX500_MSI_PIC_INT_DISABLE;
++	pcie->msi.entries[hwirq] = entry;
+ 	writel(entry, pcie->msi.pic + hwirq * 4);
+ 	(void)readl(pcie->msi.pic + hwirq * 4);
+ 	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
+@@ -758,10 +781,11 @@
+ 				     SINGLE_DEPTH_NESTING);
+ 	ret = gic_d->chip->irq_set_affinity(gic_d, mask, force);
+ 	if (ret >= 0) {
+-		const struct cpumask *eff =
+-			irq_data_get_effective_affinity_mask(gic_d);
++		const struct cpumask *eff;
+ 
+-		irq_data_update_affinity(gic_d, mask);
++		if (ret == IRQ_SET_MASK_OK)
++			irq_data_update_affinity(gic_d, mask);
++		eff = irq_data_get_effective_affinity_mask(gic_d);
+ 		irq_data_update_effective_affinity(d, eff ? eff : mask);
+ 	}
+ 	raw_spin_unlock_irqrestore(&gic_desc->lock, flags);
+@@ -832,10 +856,8 @@
+ 	raw_spin_lock_init(&pcie->msi.lock);
+ 
+ 	for (i = 0; i < XRX500_MSI_PIC_TABLE_SZ; i++)
+-		writel(XRX500_MSI_PIC_INT_DISABLE, pcie->msi.pic + i * 4);
+-	writel((IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) && pcie->inbound_swap) ?
+-	       XRX500_MSI_PIC_BIG_ENDIAN : XRX500_MSI_PIC_LITTLE_ENDIAN,
+-	       pcie->msi.pic + XRX500_MSI_PIC_ENDIAN);
++		pcie->msi.entries[i] = XRX500_MSI_PIC_INT_DISABLE;
++	intel_pcie_xrx500_msi_restore(pcie);
+ 
+ 	pp->num_vectors = XRX500_MSI_MAX_IRQS;
+ 	pp->msi_irq_chip = &intel_pcie_xrx500_msi_chip;

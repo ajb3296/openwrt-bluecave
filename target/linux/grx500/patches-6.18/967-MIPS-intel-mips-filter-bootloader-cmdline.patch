@@ -52,7 +52,7 @@ bootloader arguments passed by stock U-Boot:
  		return;
  
  	/*
-@@ -53,20 +67,45 @@
+@@ -53,20 +67,51 @@
  	 * Bootloader uses -2 to indicate that the kernel should use
  	 * the built-in command line.
  	 */
@@ -69,7 +69,9 @@ bootloader arguments passed by stock U-Boot:
  	for (i = 0; i < argc; i++) {
 -		char *p = (char *)KSEG1ADDR(argv[i]);
 +		unsigned long raw = (unsigned long)argv[i];
-+		const char *p;
++		unsigned long kseg_end;
++		size_t max_len;
++		const char *p, *limit;
  
 -		if (argv[i] && *p) {
 -			strlcat(arcs_cmdline, p, sizeof(arcs_cmdline));
@@ -77,17 +79,21 @@ bootloader arguments passed by stock U-Boot:
 +		if (!prom_addr_in_kseg_dram(raw))
 +			continue;
 +
++		kseg_end = (raw >= KSEG1) ? (KSEG1 + 0x10000000UL) :
++					    (KSEG0 + 0x10000000UL);
++		max_len = min_t(size_t, kseg_end - raw, COMMAND_LINE_SIZE);
 +		p = (const char *)KSEG1ADDR(argv[i]);
-+		while (*p) {
++		limit = p + max_len;
++		while (p < limit && *p) {
 +			const char *end;
 +			size_t cur_len, tok_len;
 +
-+			while (*p == ' ' || *p == '\t')
++			while (p < limit && (*p == ' ' || *p == '\t'))
 +				p++;
-+			if (!*p)
++			if (p >= limit || !*p)
 +				break;
 +			end = p;
-+			while (*end && *end != ' ' && *end != '\t')
++			while (end < limit && *end && *end != ' ' && *end != '\t')
 +				end++;
 +			tok_len = end - p;
 +			if (prom_cmdline_token_allowed(p, tok_len)) {
@@ -103,7 +109,7 @@ bootloader arguments passed by stock U-Boot:
  		}
  	}
  }
-@@ -127,8 +155,6 @@
+@@ -127,8 +172,6 @@
  
  	set_io_port_base((unsigned long)KSEG1);
  

@@ -64,24 +64,37 @@ static irqreturn_t wav500_irq_handler(int irq, void *data)
 {
 	struct wav500_priv *priv = data;
 	u32 stat = wav500_r32(priv, WAV500_IRQ_STATUS);
-	u32 mask = priv->dp_irq_enabled ? 0x2f : 0x20;
+	unsigned long flags;
+	bool handled = false;
+	bool do_napi = false;
 
-	if (!(stat & mask))
-		return IRQ_NONE;
-
-	priv->irq_count++;
-
-	/* Acknowledge UMI/management host interrupt and drain FW->Host ring */
+	/* Acknowledge UMI/management host interrupt and drain FW->Host ring.
+	 * Process management indications before checking DP bits so a MAC_FATAL
+	 * arriving in the same interrupt clears dp_irq_enabled first.
+	 */
 	if (stat & 0x20) {
 		wav500_w32(priv, WAV500_IRQ_CLEAR, 1);
 		wav500_ipc_poll_rx(priv);
+		handled = true;
 	}
 
 	/* Mask data-path ring IRQs until NAPI poll drains & clears them */
-	if (priv->dp_irq_enabled && (stat & 0x0f)) {
-		wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
-		napi_schedule(&priv->napi);
+	if (stat & 0x0f) {
+		spin_lock_irqsave(&priv->irq_mask_lock, flags);
+		if (priv->dp_irq_enabled) {
+			wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
+			do_napi = true;
+			handled = true;
+		}
+		spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
 	}
+
+	if (!handled)
+		return IRQ_NONE;
+
+	priv->irq_count++;
+	if (do_napi)
+		napi_schedule(&priv->napi);
 	return IRQ_HANDLED;
 }
 
@@ -222,11 +235,18 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 			       sizeof(priv->vifs[i]->key_valid));
 		}
 	}
-	priv->dp_irq_enabled = false;
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->irq_mask_lock, iflags);
+		priv->dp_irq_enabled = false;
+		wav500_w32(priv, WAV500_IRQ_MASK, 0);
+		(void)wav500_r32(priv, WAV500_IRQ_MASK);
+		spin_unlock_irqrestore(&priv->irq_mask_lock, iflags);
+	}
 	priv->irq_count = 0;
 
-	/* Mask interrupts and halt CPUs BEFORE freeing DMA rings/buffers */
-	wav500_w32(priv, WAV500_IRQ_MASK, 0);
+	/* Halt CPUs BEFORE freeing DMA rings/buffers */
 	wav500_put_cpus_to_reset(priv);
 	if (priv->irq_requested)
 		synchronize_irq(priv->irq);
@@ -755,6 +775,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	priv->is_5ghz = (priv->radio_idx == 1);
 	spin_lock_init(&priv->ring_lock);
 	spin_lock_init(&priv->ind_lock);
+	spin_lock_init(&priv->irq_mask_lock);
 	spin_lock_init(&priv->dp_lock);
 	spin_lock_init(&priv->tx_lock);
 	spin_lock_init(&priv->sta_lock);
@@ -913,9 +934,15 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	device_remove_file(&pdev->dev, &dev_attr_fw_boot);
 	WRITE_ONCE(priv->radio_on, false);
 	WRITE_ONCE(priv->test_ap_active, false);
-	priv->dp_irq_enabled = false;
-	wav500_w32(priv, WAV500_IRQ_MASK, 0);
-	(void)wav500_r32(priv, WAV500_IRQ_MASK); /* flush PCIe posted write */
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->irq_mask_lock, iflags);
+		priv->dp_irq_enabled = false;
+		wav500_w32(priv, WAV500_IRQ_MASK, 0);
+		(void)wav500_r32(priv, WAV500_IRQ_MASK); /* flush PCIe posted write */
+		spin_unlock_irqrestore(&priv->irq_mask_lock, iflags);
+	}
 	WRITE_ONCE(priv->fw_ready, false);
 	wav500_put_cpus_to_reset(priv);
 	if (priv->irq_requested) {

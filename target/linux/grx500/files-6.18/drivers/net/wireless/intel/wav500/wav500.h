@@ -355,6 +355,7 @@ struct wav500_priv {
 	struct wav500_chi chi;
 	spinlock_t ring_lock;
 	spinlock_t ind_lock;
+	spinlock_t irq_mask_lock; /* leaf lock serializing dp_irq_enabled & WAV500_IRQ_MASK */
 	struct mutex man_lock;
 	struct completion man_cfm;
 	bool man_pending;

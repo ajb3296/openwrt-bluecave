@@ -591,19 +591,23 @@ static void wav500_link_wd_work(struct work_struct *w)
 			}
 		}
 
+		/* Hold wiphy_lock across VIF lookup, liveness check, debug stats,
+		 * and cfg80211_cqm_pktloss_notify() so concurrent del_virtual_intf()
+		 * cannot unregister wdev while we notify on it.
+		 */
+		wiphy_lock(priv->wiphy);
 		ndev = NULL;
-		rcu_read_lock();
 		if (c->vap_id < WAV500_MAX_VAPS) {
 			struct wav500_vif *vif = READ_ONCE(priv->vifs[c->vap_id]);
 
-			if (vif && READ_ONCE(vif->ap_started) && vif->ndev) {
+			if (vif && READ_ONCE(vif->ap_started) &&
+			    vif->ndev && netif_running(vif->ndev))
 				ndev = vif->ndev;
-				dev_hold(ndev);
-			}
 		}
-		rcu_read_unlock();
-		if (!ndev)
+		if (!ndev) {
+			wiphy_unlock(priv->wiphy);
 			continue;
+		}
 
 		spin_lock_irqsave(&priv->sta_lock, flags);
 		for (j = 0; j < WAV500_MAX_STAS; j++) {
@@ -629,7 +633,7 @@ static void wav500_link_wd_work(struct work_struct *w)
 						   c->last_rx, c->last_notify,
 						   ndev, now);
 		cfg80211_cqm_pktloss_notify(ndev, c->mac, 0, GFP_KERNEL);
-		dev_put(ndev);
+		wiphy_unlock(priv->wiphy);
 	}
 
 done:
@@ -862,11 +866,16 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 
 	wav500_dma_stop_watchdog(priv);
 
-	/* Serialize dp_inited=false against concurrent TX/BSS-TX submitters
-	 * and drain any in-flight NAPI poll before freeing DMA rings/pools.
+	/* Serialize dp_irq_enabled=false & IRQ_MASK update against hardirq and
+	 * NAPI poll completion, then serialize dp_inited=false against TX/BSS-TX.
 	 */
+	spin_lock_irqsave(&priv->irq_mask_lock, flags);
+	priv->dp_irq_enabled = false;
+	wav500_w32(priv, WAV500_IRQ_MASK, READ_ONCE(priv->fw_ready) ? 0x20 : 0);
+	(void)wav500_r32(priv, WAV500_IRQ_MASK);
+	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
+
 	spin_lock_irqsave(&priv->tx_lock, flags);
-	WRITE_ONCE(priv->dp_irq_enabled, false);
 	WRITE_ONCE(priv->dp_inited, false);
 	spin_unlock_irqrestore(&priv->tx_lock, flags);
 
@@ -912,10 +921,16 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 
 void wav500_dma_enable_irqs(struct wav500_priv *priv)
 {
-	if (!priv->dp_inited)
+	unsigned long flags;
+
+	if (!READ_ONCE(priv->dp_inited))
 		return;
-	priv->dp_irq_enabled = true;
-	wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
+	spin_lock_irqsave(&priv->irq_mask_lock, flags);
+	if (READ_ONCE(priv->dp_inited) && READ_ONCE(priv->fw_ready)) {
+		priv->dp_irq_enabled = true;
+		wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
+	}
+	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
 }
 
 int wav500_sta_find_sid(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
@@ -1724,8 +1739,8 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			u32 def_cap = min_t(u32, WAV500_RX_DEF_MAX,
 					    max_t(u32, ring->buf_count / 2, 1));
 
-			dma_sync_single_for_cpu(dev, ring->rx_dmas[idx] + off,
-						len, DMA_FROM_DEVICE);
+			dma_sync_single_range_for_cpu(dev, ring->rx_dmas[idx],
+						      off, len, DMA_FROM_DEVICE);
 			if (len > WAV500_RX_COPYBREAK &&
 			    ring->rx_def_cnt < def_cap &&
 			    page_ref_count(page) == 1) {
@@ -1929,6 +1944,11 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 		priv->napi_empty_polls = 0;
 
 	if (rx_work < budget && napi_complete_done(napi, rx_work)) {
+		unsigned long flags;
+		bool rearm_napi = false;
+		u32 stuck_stat = 0;
+
+		spin_lock_irqsave(&priv->irq_mask_lock, flags);
 		if (priv->dp_irq_enabled) {
 			u32 stat;
 
@@ -1937,24 +1957,31 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 			 * Re-check status after unmasking: under edge-triggered
 			 * MSI, packets arriving before unmask will not trigger
 			 * a new MSI TLP if the status bit was already high.
-			 * Bound consecutive empty reschedules so a stuck ring
-			 * counter can never livelock ksoftirqd at 100% CPU.
+			 * Holding irq_mask_lock prevents wav500_irq_handler()
+			 * from preempting between unmask and recheck, and
+			 * prevents re-enabling DP IRQs after MAC_FATAL/teardown.
 			 */
 			stat = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
 			if (stat) {
 				if (total_work || ++priv->napi_empty_polls < 3) {
 					if (napi_schedule_prep(napi)) {
 						wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
-						__napi_schedule(napi);
+						rearm_napi = true;
 					}
 				} else {
-					wav500_clear_stuck_dp_irqs(priv, stat);
+					stuck_stat = stat;
 					priv->napi_empty_polls = 0;
 				}
 			} else {
 				priv->napi_empty_polls = 0;
 			}
 		}
+		spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
+
+		if (rearm_napi)
+			__napi_schedule(napi);
+		else if (stuck_stat)
+			wav500_clear_stuck_dp_irqs(priv, stuck_stat);
 	}
 	return rx_work;
 }
