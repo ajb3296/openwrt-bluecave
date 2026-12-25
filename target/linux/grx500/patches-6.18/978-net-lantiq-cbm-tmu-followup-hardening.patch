@@ -1,0 +1,166 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: cbm/tmu: fix tmu_egress_port_enable timeout, drop out-of-pool DQM ptr_rtn, and unwind EQM on populate fail
+
+1. tmu/drv_tmu_ll.c:
+   - Check return values of tmu_epmt_read() and tmu_epmt_write() in
+     tmu_egress_port_enable() so a timed-out read never overwrites
+     EPMT[epn].SBID with 0.
+2. cqm/grx500/cbm_dma.c & xrx500-cbm.c:
+   - Never write an out-of-pool physical address (where
+     cbm_buf_phys_to_virt() / xrx500_cbm_seg_to_virt() returned NULL)
+     back to DQM ptr_rtn; log an error and drop it instead of risking
+     FSQM freelist corruption or FSQM_IRNEN_RAM_VIOL.
+3. cqm/grx500/cbm.c:
+   - Hoist cbm_eqm_rx_chans[] to file scope and unwind all opened EQM RX
+     DMA channels via err_eqm: if devm_of_platform_populate() fails.
+
+--- a/drivers/net/ethernet/lantiq/tmu/drv_tmu_ll.c
++++ b/drivers/net/ethernet/lantiq/tmu/drv_tmu_ll.c
+@@ -690,9 +690,11 @@ void tmu_egress_port_enable(uint32_t epn, bool ena)
+ 
+ 	cfgcmd |= ena ? TMU_CFGCMD_CMD_EP_ON : TMU_CFGCMD_CMD_EP_OFF;
+ 	cfgcmd |= (epn << TMU_CFGEPN_EPN_OFFSET) & TMU_CFGEPN_EPN_MASK;
+-	tmu_epmt_read(epn, &old_epe, &sbid);
+-	tmu_epmt_write(epn, ena ? 1 : 0, sbid);
+-	tmu_cfgcmd_write(cfgcmd);
++	if (tmu_epmt_read(epn, &old_epe, &sbid))
++		return;
++	if (tmu_epmt_write(epn, ena ? 1 : 0, sbid))
++		return;
++	(void)tmu_cfgcmd_write(cfgcmd);
+ }
+ 
+ /*
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm_dma.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm_dma.c
+@@ -338,9 +338,10 @@ void *cbm_fsqm_buf_alloc(int pid, u32 flags, u32 *buf_phys)
+ 	if (!va) {
+ 		pr_err_ratelimited("cbm: cbm_fsqm_buf_alloc: BUFREQ phys 0x%08x outside carve pool\n",
+ 				   buf_addr);
+-		if (g_cbm_dqm_base)
+-			cbm_dqm_w32(CBM_DQM_CPU_PORT(pid, ptr_rtn), buf_addr);
++		/* Do not write an out-of-pool address back to DQM ptr_rtn,
++		 * which could corrupt the FSQM freelist or trigger RAM_VIOL.
++		 */
+ 		return NULL;
+ 	}
+ 
+ 	if (buf_phys)
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -1298,9 +1298,11 @@ static void *xrx500_cbm_seg_get(struct xrx500_cbm *priv, unsigned int pid,
+ 	if (!va) {
+ 		net_err_ratelimited("%s: segment 0x%08x outside both pools\n",
+ 				    netdev_name(priv->ndev), addr);
+-		xrx500_cbm_seg_put(priv, pid, addr);
++		/* Never return an out-of-pool address to DQM ptr_rtn, which
++		 * could corrupt FSQM freelist/refcounts or trigger RAM_VIOL.
++		 */
+ 		return NULL;
+ 	}
+ 
+ 	*pa = addr;
+ 	return va;
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
+@@ -409,16 +409,32 @@ static void cbm_eqm_enable_delay(void)
+ 	}
+ }
+ 
++static const struct {
++	int chan;
++	int port;
++	u32 buf_type;
++} cbm_eqm_rx_chans[] = {
++	{ DMA2RX_CBMP5_CLASS14, 5, CBM_PORT_F_STANDARD_BUF },
++	{ DMA2RX_CBMP6_CLASS15, 6, CBM_PORT_F_STANDARD_BUF },
++	{ DMA2RX_CBMP5_CLASS30_JUMBO, 5, CBM_PORT_F_JUMBO_BUF },
++	{ DMA2RX_CBMP6_CLASS31_JUMBO, 6, CBM_PORT_F_JUMBO_BUF },
++	{ DMA1RX_TMU_CLASS0, 7, CBM_PORT_F_STANDARD_BUF },
++	{ DMA1RX_CBM_P8_CLASS5, 8, CBM_PORT_F_STANDARD_BUF },
++	{ DMA1RX_CBM_P7_CLASS6_JUMBO, 7, CBM_PORT_F_JUMBO_BUF },
++	{ DMA1RX_CBM_P8_CLASS11_JUMBO, 8, CBM_PORT_F_JUMBO_BUF },
++};
++
+ /* cbm_xrx500_probe - DT-bind entry point. */
+ static int cbm_xrx500_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct resource *res;
+ 	void __iomem *base;
+ 	int irqs[1];
+ 	int i;
+ 	int irq;
+ 	int ret;
++	int eqm_opened = 0;
+ 
+ 	/*
+ 	 * (a) Re-entry guard. atomic_inc_return returns the new value so the
+@@ -629,55 +645,37 @@ static int cbm_xrx500_probe(struct platform_device *pdev)
+ 	}
+ 
+-	{
+-		static const struct {
+-			int chan;
+-			int port;
+-			u32 buf_type;
+-		} eqm_rx_chans[] = {
+-			{ DMA2RX_CBMP5_CLASS14, 5, CBM_PORT_F_STANDARD_BUF },
+-			{ DMA2RX_CBMP6_CLASS15, 6, CBM_PORT_F_STANDARD_BUF },
+-			{ DMA2RX_CBMP5_CLASS30_JUMBO, 5, CBM_PORT_F_JUMBO_BUF },
+-			{ DMA2RX_CBMP6_CLASS31_JUMBO, 6, CBM_PORT_F_JUMBO_BUF },
+-			{ DMA1RX_TMU_CLASS0, 7, CBM_PORT_F_STANDARD_BUF },
+-			{ DMA1RX_CBM_P8_CLASS5, 8, CBM_PORT_F_STANDARD_BUF },
+-			{ DMA1RX_CBM_P7_CLASS6_JUMBO, 7, CBM_PORT_F_JUMBO_BUF },
+-			{ DMA1RX_CBM_P8_CLASS11_JUMBO, 8, CBM_PORT_F_JUMBO_BUF },
+-		};
+-		int k;
+-
+-		for (k = 0; k < ARRAY_SIZE(eqm_rx_chans); k++) {
+-			ret = cbm_eqm_rx_chan_open(eqm_rx_chans[k].chan,
+-						   eqm_rx_chans[k].port,
+-						   eqm_rx_chans[k].buf_type);
+-			if (ret) {
+-				while (--k >= 0) {
+-					ltq_dma_chan_off((u32)eqm_rx_chans[k].chan);
+-					ltq_free_dma((u32)eqm_rx_chans[k].chan);
+-				}
+-				goto err_clk;
+-			}
+-		}
++	for (eqm_opened = 0; eqm_opened < ARRAY_SIZE(cbm_eqm_rx_chans); eqm_opened++) {
++		ret = cbm_eqm_rx_chan_open(cbm_eqm_rx_chans[eqm_opened].chan,
++					   cbm_eqm_rx_chans[eqm_opened].port,
++					   cbm_eqm_rx_chans[eqm_opened].buf_type);
++		if (ret)
++			goto err_eqm;
+ 	}
+ 
+ 	/*
+ 	 * A processor's end of a switch macro's datapath owns no window of its
+ 	 * own and is described as a child of this node, so the children get
+ 	 * their devices once the manager is up.
+ 	 */
+ 	ret = devm_of_platform_populate(dev);
+ 	if (ret) {
+ 		dev_err(dev, "cbm: cannot populate the conduits: %d\n", ret);
+-		goto err_clk;
++		goto err_eqm;
+ 	}
+ 
+ 	dev_info(dev,
+ 		 "%s: CBM XRX500 ready (reserved-memory pools 18MiB std / 8MiB jbo)\n",
+ 		 dev_name(dev));
+ 	return 0;
+ 
++err_eqm:
++	while (--eqm_opened >= 0) {
++		ltq_dma_chan_off((u32)cbm_eqm_rx_chans[eqm_opened].chan);
++		ltq_free_dma((u32)cbm_eqm_rx_chans[eqm_opened].chan);
++	}
+ err_clk:
+ 	if (cbm_clk) {
+ 		clk_disable_unprepare(cbm_clk);
+ 		cbm_clk = NULL;
+ 	}
+ err:

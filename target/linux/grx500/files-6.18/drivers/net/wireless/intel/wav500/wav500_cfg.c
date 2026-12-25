@@ -14,6 +14,7 @@
 #include <linux/etherdevice.h>
 #include <linux/ieee80211.h>
 #include <linux/netdevice.h>
+#include <linux/rtnetlink.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 #include <net/cfg80211.h>
@@ -1125,7 +1126,8 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 	struct wav500_priv *priv = vif->priv;
 	u64 c;
 
-	if (!priv->dp_inited || !params->buf || !params->len)
+	if (!READ_ONCE(priv->dp_inited) || !READ_ONCE(priv->fw_ready) ||
+	    !params->buf || !params->len)
 		return -ENODEV;
 
 	if (wav500_is_robust_mgmt_bcast(params->buf, params->len)) {
@@ -2618,12 +2620,24 @@ void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv)
 {
 	int i;
 
+	/* Shut down all UP interfaces under rtnl_lock() BEFORE taking
+	 * wiphy_lock() so cfg80211's NETDEV_GOING_DOWN / NETDEV_DOWN
+	 * notifiers can acquire wiphy_lock() without self-deadlock (same
+	 * pattern as mac80211 ieee80211_remove_interfaces()). Then hold
+	 * rtnl_lock -> wiphy_lock across the entire VIF teardown so
+	 * concurrent nl80211 ops (del_virtual_intf, change_beacon, stop_ap)
+	 * cannot double-free beacon_buf or double-unregister ndev. Under
+	 * rtnl_lock(), cfg80211_unregister_netdevice() defers free_netdev()
+	 * until rtnl_unlock(), so freeing vif-owned buffers immediately after
+	 * unregistration is both race-free and UAF-free.
+	 */
+	rtnl_lock();
+	cfg80211_shutdown_all_interfaces(priv->wiphy);
 	wiphy_lock(priv->wiphy);
 	wiphy_delayed_work_cancel(priv->wiphy, &priv->scan_work);
 	wav500_scan_finish(priv, true);
 	wav500_csa_cancel(priv);
 	wav500_cac_abort(priv, false);
-	wiphy_unlock(priv->wiphy);
 
 	WRITE_ONCE(priv->primary_vif, NULL);
 	for (i = 0; i < WAV500_MAX_VAPS; i++) {
@@ -2633,11 +2647,13 @@ void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv)
 			struct net_device *ndev = vif->ndev;
 
 			WRITE_ONCE(priv->vifs[i], NULL);
+			cfg80211_unregister_netdevice(ndev);
 			wav500_vif_clear_igtk(vif);
 			wav500_vif_free_beacon(vif);
-			unregister_netdev(ndev);
 		}
 	}
+	wiphy_unlock(priv->wiphy);
+	rtnl_unlock();
 
 	if (priv->napi_dev) {
 		netif_napi_del(&priv->napi);
