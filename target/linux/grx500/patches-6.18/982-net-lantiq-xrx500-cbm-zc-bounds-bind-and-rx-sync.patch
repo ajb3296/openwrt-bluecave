@@ -1,0 +1,90 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: xrx500-cbm: harden ZC bounds/alignment, suppress unbind, and restore RX DMA-API sync
+
+1. Check f_seg_pa >= (u32)lo and seg_idx < segs BEFORE indexing
+   state[seg_idx] in xrx500_cbm_xmit(), and validate 2 KiB alignment of
+   std.phys/std.virt when registering the global ZC pool in probe().
+2. Set suppress_bind_attrs = true on xrx500_cbm_driver so runtime sysfs
+   unbind/rebind cannot orphan or prematurely recycle ZC skb segments
+   held by wav500 or queued in the network stack.
+3. Restore standard dma_unmap_single() on the ZC RX path and
+   dma_sync_single_range_for_cpu() on the fallback copy path (no-op on
+   MIPS interAptiv where cpu_needs_post_dma_flush() is false, while
+   satisfying Linux DMA-API contracts) and drop dead sync_len in rx_poll.
+
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -1934,13 +1934,13 @@
+ 				u32 d_off = (u32)dpa - f_seg_pa;
+ 				u32 seg_idx = (f_seg_pa - (u32)lo) >> 11;
+ 				u32 stride = READ_ONCE(zc_tx_stride);
+-				int cur = atomic_read_acquire(&state[seg_idx]);
++				int cur;
+ 
+-				if (seg_idx < segs &&
++				if (f_seg_pa >= (u32)lo && seg_idx < segs &&
+ 				    d_off >= XRX500_CBM_DMA_DATA_OFFSET &&
+ 				    d_off + total <= XRX500_CBM_STD_SEG_SIZE &&
+ 				    (!stride || ((u32)atomic_inc_return(&zc_tx_seq) % stride) != 0) &&
+-				    (cur & 3) == 1 &&
++				    ((cur = atomic_read_acquire(&state[seg_idx])) & 3) == 1 &&
+ 				    atomic_cmpxchg(&state[seg_idx], cur,
+ 						   (cur & ~3) | 2) == cur) {
+ 					u32 d_line = round_down(d_off, L1_CACHE_BYTES);
+@@ -2212,9 +2212,8 @@
+ 			return false;
+ 		}
+ 
+-		dma_unmap_single_attrs(priv->dev, old_dma, rx->buf_len,
+-				       DMA_FROM_DEVICE,
+-				       DMA_ATTR_SKIP_CPU_SYNC);
++		dma_unmap_single(priv->dev, old_dma, rx->buf_len,
++				 DMA_FROM_DEVICE);
+ 		buf->va = new_va;
+ 		buf->dma = new_dma;
+ 		xrx500_cbm_rxd_arm(&rx->ring[idx], new_dma, rx->boff,
+@@ -2244,6 +2243,8 @@
+ 	}
+ 
+ 	/* Fallback copy path if the engine delivered an unaligned offset. */
++	dma_sync_single_range_for_cpu(priv->dev, buf->dma, boff, len,
++				      DMA_FROM_DEVICE);
+ 	frame = (const u8 *)buf->va + XRX500_CBM_RX_HEADROOM + boff;
+ 	rx->stats.bytes += len;
+ 
+@@ -2281,7 +2282,6 @@
+ 	while (done < budget && !rx->aborted) {
+ 		unsigned int idx = rx->next;
+ 		struct xrx500_cbm_rxd d;
+-		u32 sync_len = rx->buf_len;
+ 		bool rearmed = false;
+ 
+ 		xrx500_cbm_rxd_read(&rx->ring[idx], &d);
+@@ -2293,10 +2293,6 @@
+ 		rx->stats.completions++;
+ 
+ 		if (xrx500_cbm_rxd_sane(rx, d.ctl)) {
+-			u32 boff = FIELD_GET(CBM_RXD_CTL_BOFF, d.ctl);
+-			u32 len = FIELD_GET(CBM_RXD_CTL_LEN, d.ctl);
+-
+-			sync_len = min_t(u32, boff + len, rx->buf_len);
+ 			rearmed = xrx500_cbm_rx_one(priv, idx, &d);
+ 		} else {
+ 			rx->stats.malformed++;
+@@ -3190,6 +3186,8 @@
+ 		list_add_tail(&priv->node, &xrx500_cbm_conduits);
+ 
+ 	if (!READ_ONCE(xrx500_cbm_zc_priv) && priv->std.segs > 0 &&
++	    IS_ALIGNED(priv->std.phys, XRX500_CBM_STD_SEG_SIZE) &&
++	    IS_ALIGNED((uintptr_t)priv->std.virt, XRX500_CBM_STD_SEG_SIZE) &&
+ 	    pfn_valid(PFN_DOWN(priv->std.phys))) {
+ 		atomic_t *state = devm_kcalloc(dev, priv->std.segs,
+ 					       sizeof(atomic_t), GFP_KERNEL);
+@@ -3287,6 +3285,7 @@
+ 	.driver = {
+ 		.name = XRX500_CBM_DRV_NAME,
+ 		.of_match_table = xrx500_cbm_of_match,
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ module_platform_driver(xrx500_cbm_driver);

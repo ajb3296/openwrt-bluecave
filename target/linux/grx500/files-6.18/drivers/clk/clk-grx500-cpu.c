@@ -135,7 +135,9 @@ static int grx500_cpu_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 	if (c->cgu_map) {
 		int ret;
 
-		val = grx500_pll0a_read(c);
+		ret = regmap_read(c->cgu_map, GRX500_PLL0A_CFG1, &val);
+		if (ret)
+			return ret;
 		if (val & GRX500_CPU_MUX_BIT)
 			return -EOPNOTSUPP;
 		ret = regmap_update_bits(c->cgu_map, GRX500_PLL0A_CFG1, mask, bits);

@@ -110,7 +110,7 @@ new file mode 100644
 index 000000000000..fa9552753427
 --- /dev/null
 +++ b/drivers/clk/intel/clk-cgu-pll.c
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,169 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + *  Copyright (C) 2018 Intel Corporation.
@@ -253,6 +253,7 @@ index 000000000000..fa9552753427
 +	return hw;
 +
 +err_free_pll:
++	kfree(pll->rate_table);
 +	kfree(pll);
 +	return ERR_PTR(ret);
 +}
