@@ -373,7 +373,9 @@ static void wav500_sta_link_debug_dump(struct wav500_priv *priv, const u8 *mac,
 				       unsigned long now)
 {
 	unsigned long window = msecs_to_jiffies(10000);
+	struct rtnl_link_stats64 st = { };
 	u64 now64 = get_jiffies_64();
+	unsigned long lf;
 	int i;
 
 	pr_info("wav500 DBG sta %pM sid=%u vap=%u ago_tx=%lu ago_rx=%lu ago_notify=%lu\n",
@@ -385,8 +387,6 @@ static void wav500_sta_link_debug_dump(struct wav500_priv *priv, const u8 *mac,
 		(unsigned long)(jiffies_to_msecs(last_notify &&
 						 time_after_eq(now, last_notify) ?
 						 now - last_notify : 0) / 1000));
-	struct rtnl_link_stats64 st = { };
-
 	if (ndev)
 		dev_get_stats(ndev, &st);
 	pr_info("wav500 DBG netdev tx_pkts=%llu rx_pkts=%llu tx_drop=%llu rx_drop=%llu | ring tx_data=%u tx_done=%u in_use=%u rx_mgmt=%u rx_data=%u\n",
@@ -394,8 +394,6 @@ static void wav500_sta_link_debug_dump(struct wav500_priv *priv, const u8 *mac,
 		priv->tx_data_count, priv->tx_done_count,
 		bitmap_weight(priv->tx_ring.in_use, WAV500_DP_RING_SIZE),
 		priv->rx_mgmt_count, priv->rx_data_count);
-
-	unsigned long lf;
 
 	spin_lock_irqsave(&priv->mgmt_log_lock, lf);
 	for (i = 0; i < WAV500_MGMT_LOG_N; i++) {

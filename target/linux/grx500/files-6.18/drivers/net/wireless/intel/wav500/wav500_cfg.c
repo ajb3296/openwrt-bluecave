@@ -190,6 +190,12 @@ static int wav500_ndo_stop(struct net_device *ndev)
 	struct wav500_priv *priv = vif->priv;
 
 	netif_stop_queue(ndev);
+	/* With ndev->lltx = true, wait for any in-flight wav500_ndo_start_xmit()
+	 * on other CPUs to finish and flush any batched TX doorbell before
+	 * disabling NAPI on the last closing VIF.
+	 */
+	synchronize_net();
+	wav500_dma_tx_flush_db(priv);
 	mutex_lock(&priv->napi_lock);
 	if (priv->open_vifs > 0 && --priv->open_vifs == 0)
 		napi_disable(&priv->napi);
