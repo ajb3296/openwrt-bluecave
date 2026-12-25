@@ -1409,10 +1409,19 @@ static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 			}
 
 			if (((w0 >> 15) & 3) == 3 && ((w0 >> 24) & 3) == 2) {
-				/* EAPOL 802.3 frame */
-				wav500_deliver_eth_frame(priv,
-							 (u8)((w0 >> 8) & 0xf),
-							 (u8)(w0 & 0xff),
+				/* EAPOL 802.3 frame on BSS_RX: vendor mtlk_handle_eapol
+				 * (0x012b10) looks up the STA by source MAC (buf+6)
+				 * rather than trusting w0[7:0].
+				 */
+				u8 bss_vap = (u8)((w0 >> 8) & 0xf);
+				u16 eapol_sid = (u8)(w0 & 0xff);
+
+				if (len >= ETH_HLEN)
+					wav500_sta_find_sid(priv, bss_vap,
+							    buf + ETH_ALEN,
+							    &eapol_sid);
+				wav500_deliver_eth_frame(priv, bss_vap,
+							 (u8)eapol_sid,
 							 buf, len, false);
 			} else if (len > WAV500_BSS_RX_HDR_LEN && vif) {
 				size_t flen = len - WAV500_BSS_RX_HDR_LEN;

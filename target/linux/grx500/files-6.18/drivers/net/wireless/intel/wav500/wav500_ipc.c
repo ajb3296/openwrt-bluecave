@@ -1124,8 +1124,10 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 			u32 center_freq)
 {
 	struct device *dev = &priv->pdev->dev;
-	u8 req[20] = { };
-	u8 rsp[20] = { };
+	struct ieee80211_channel *ch;
+	/* Vendor UM_SET_CHAN_PARAMS (core_cfg_send_set_chan @ 0x060bb8): 32 bytes */
+	u8 req[32] = { };
+	u8 rsp[32] = { };
 	int low_ch, pri_ch;
 	u32 bw_half;
 	int ret;
@@ -1145,6 +1147,10 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 	req[0] = (u8)low_ch;
 	req[2] = width;
 	req[3] = (u8)((pri_ch - low_ch) >> 2);
+	/* Vendor core_cfg_send_set_chan (0x060c4c): req[11] = u8RadarDetection */
+	ch = priv->wiphy ? ieee80211_get_channel(priv->wiphy, freq) : NULL;
+	if (ch && (ch->flags & IEEE80211_CHAN_RADAR))
+		req[11] = 1;
 	req[14] = 1; /* chan switch type: normal */
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_CHAN_REQ, 0,
@@ -1154,10 +1160,16 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 			freq, pri_ch, width, ret);
 		return ret;
 	}
+	/* Vendor core_cfg_send_set_chan_by_msg (0x060a88): rsp[10] == u8Status */
+	if (rsp[10]) {
+		dev_err(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u) FW rejected: status=0x%02x (b1=%02x)\n",
+			freq, pri_ch, low_ch, width, rsp[10], rsp[1]);
+		return -EIO;
+	}
 
 	WRITE_ONCE(priv->cur_freq, freq);
-	dev_info(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u) cfm: status=%02x %02x\n",
-		 freq, pri_ch, low_ch, width, rsp[1], rsp[10]);
+	dev_info(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u radar=%u) cfm: status=%02x %02x\n",
+		 freq, pri_ch, low_ch, width, req[11], rsp[1], rsp[10]);
 	return 0;
 }
 
@@ -1578,20 +1590,29 @@ int wav500_umi_set_wmm_default(struct wav500_priv *priv, u8 vap_id)
 	u8 rsp[0x22] = { };
 	int i, ret;
 
-	/* Vendor UMI_SET_WMM_PARAMETERS_REQ (0x040a): byte 0 is vapId.
-	 * Programming WMM on a VAP activates its traffic path in FW (vendor
-	 * flag 0x584), which is also required for STOP_VAP_TRAFFIC(vap_id)
-	 * to complete without timing out on secondary VAPs (vap_id >= 1).
+	/* Vendor UMI_SET_WMM_PARAMETERS_REQ (0x040a):
+	 * Verified end-to-end against Blue Cave hostapd-2.6 (ap_config.c /
+	 * driver_nl80211.c) -> Linux 3.10 nl80211.c:parse_txq_params() ->
+	 * mtlk.ko (05.04.00.131) _set_txq_params (0x052398..0x0523f8) ->
+	 * core_cfg_wmm_param_set_by_params (0x0603d0..0x060438):
+	 * byte 0 = vapId, byte 1 = reserved, followed by 4 x 8-byte AC records
+	 * (AC 0=BE, 1=BK, 2=VI, 3=VO):
+	 *   [0..1] le16 u16CWmin     (2^ecwmin - 1: 15,   15,  7,  3)
+	 *   [2..3] le16 u16CWmax     (2^ecwmax - 1: 63, 1023, 15,  7)
+	 *   [4..5] le16 u16TXOPLimit (32us units:    0,    0, 94, 47)
+	 *   [6]    u8   u8AIFSN      (               3,    7,  1,  1)
+	 *   [7]    u8   u8ACM        (               0,    0,  0,  0)
+	 * Programming WMM on a VAP also activates its traffic path in FW, which
+	 * is required for STOP_VAP_TRAFFIC(vap_id) on secondary VAPs (vap >= 1).
 	 */
 	req[0] = vap_id;
 	for (i = 0; i < 4; i++) {
 		u8 *p = &req[2 + i * 8];
 
-		put_unaligned_le16(ac_txop[i], &p[0]);
+		put_unaligned_le16((1U << ac_cwmin[i]) - 1, &p[0]);
 		put_unaligned_le16((1U << ac_cwmax[i]) - 1, &p[2]);
-		p[4] = (1U << ac_cwmin[i]) - 1;
-		p[5] = ac_aifs[i];
-		p[6] = 0;
+		put_unaligned_le16(ac_txop[i], &p[4]);
+		p[6] = ac_aifs[i];
 		p[7] = 0;
 	}
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_WMM_REQ, vap_id,
@@ -1985,10 +2006,12 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	u8 req[0x54] = { };
 	u8 rsp[0x54] = { };
 	/* bit 1 = WME, bit 2 = Authorized (bit 0 is WDS, must be 0!).
-	 * Vendor mtlk.ko only sends UMI_STA_ADD once on add_station (WAV500 FW
-	 * has no UMI_STA_CHANGE command); pre-auth TX/RX port control is
-	 * strictly enforced fail-closed in host wav500_dma.c via hardware
-	 * (hw_vap_id, hw_sid) lookup and sta->authorized.
+	 * Live testing on Blue Cave FW_5.4.0_r18291 proved that clearing bit 2
+	 * or sending UM_MAN_SET_802_1X_FILTER_REQ (0x0446, open=0) causes the
+	 * FW to drop incoming 4-way handshake EAPOL M2 frames (RX=0) without
+	 * vendor mtlk.ko's full 802.1X MIB/BSS_RX pipeline. Keep FW bit 2 set
+	 * and strictly enforce pre-auth fail-closed TX/RX port control in host
+	 * wav500_dma.c via hardware (hw_vap_id, hw_sid) lookup + sta->authorized.
 	 */
 	u8 flags = 0x06;
 	int ret;
@@ -2062,6 +2085,10 @@ int wav500_umi_add_sta(struct wav500_priv *priv, u8 vap_id, u16 sid,
 		put_unaligned_le16(le16_to_cpu(ht->cap_info), &req[0x30]);
 		req[0x32] = ht->ampdu_params_info;
 		memcpy(&req[0x33], ht->mcs.rx_mask, 10);
+		/* Vendor _add_station (0x0548a8) -> _mtlk_core_ap_add_sta_req (0x005ae0):
+		 * transmitBfCapabilities at byte 76..79 (0x4c..0x4f), raw LE wire bytes.
+		 */
+		put_unaligned_le32(le32_to_cpu(ht->tx_BF_cap_info), &req[0x4c]);
 	}
 	if (params && params->link_sta_params.vht_capa) {
 		const struct ieee80211_vht_cap *vht = params->link_sta_params.vht_capa;
