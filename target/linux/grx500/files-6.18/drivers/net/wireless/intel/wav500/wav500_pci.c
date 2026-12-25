@@ -208,6 +208,7 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	priv->op_freq = 0;
 	priv->op_width = 0;
 	priv->op_cf1 = 0;
+	WRITE_ONCE(priv->cur_freq, 0);
 	priv->man_slot_busy_mask = 0;
 	priv->napi_empty_polls = 0;
 	for (i = 0; i < WAV500_MAX_VAPS; i++) {
@@ -684,7 +685,8 @@ static int wav500_tz_get_temp(struct thermal_zone_device *tz, int *temp)
 	int ret;
 
 	if (!READ_ONCE(priv->fw_ready) || !READ_ONCE(priv->radio_on) ||
-	    !READ_ONCE(priv->calibrated))
+	    !READ_ONCE(priv->calibrated) || !READ_ONCE(priv->cur_freq) ||
+	    READ_ONCE(priv->scanning))
 		return -EAGAIN;
 
 	ret = wav500_umi_get_temperature(priv, t);

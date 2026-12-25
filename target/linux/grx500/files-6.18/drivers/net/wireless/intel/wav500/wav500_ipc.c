@@ -281,6 +281,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				priv->op_freq = 0;
 				priv->op_width = 0;
 				priv->op_cf1 = 0;
+				WRITE_ONCE(priv->cur_freq, 0);
 				WRITE_ONCE(priv->test_ap_active, false);
 				priv->hdk_configured = false;
 				priv->calibrated = false;
@@ -376,7 +377,8 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		return -ENODEV;
 	}
 	if ((msg_id == WAV500_UMI_MAN_GET_TEMPERATURE_REQ &&
-	     (!READ_ONCE(priv->radio_on) || !READ_ONCE(priv->calibrated))) ||
+	     (!READ_ONCE(priv->radio_on) || !READ_ONCE(priv->calibrated) ||
+	      !READ_ONCE(priv->cur_freq) || READ_ONCE(priv->scanning))) ||
 	    ((msg_id == WAV500_UMI_MAN_SET_ANTENNAS_REQ ||
 	      msg_id == WAV500_UMI_MAN_SET_TX_PWR_LIM) &&
 	     !READ_ONCE(priv->radio_on)) ||
@@ -973,6 +975,9 @@ int wav500_umi_set_radio_mode(struct wav500_priv *priv, bool enable)
 	u8 rsp[4] = { };
 	int ret;
 
+	if (!enable)
+		WRITE_ONCE(priv->cur_freq, 0);
+
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_RADIO_MODE_REQ, 0,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
 	if (ret) {
@@ -1150,7 +1155,7 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 		return ret;
 	}
 
-	priv->cur_freq = freq;
+	WRITE_ONCE(priv->cur_freq, freq);
 	dev_info(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u) cfm: status=%02x %02x\n",
 		 freq, pri_ch, low_ch, width, rsp[1], rsp[10]);
 	return 0;
@@ -1315,11 +1320,14 @@ int wav500_umi_get_temperature(struct wav500_priv *priv, s32 temps[3])
 	__le32 rsp[4] = { 0, 0, 0, 0 };
 	int ret;
 
-	/* WAV500 FW requires radio_on (SET_RADIO_MODE=1 + CALIBRATE) before
-	 * UMI 0x042c; querying while radio is off or uncalibrated triggers MAC_FATAL.
+	/* WAV500 FW requires radio_on (SET_RADIO_MODE=1 + CALIBRATE) AND an
+	 * active tuned channel (cur_freq != 0, vendor PARAM_DB_CORE_CHANNEL != 0)
+	 * before UMI 0x042c; querying between CALIBRATE and first SET_CHAN
+	 * triggers MAC_FATAL (GroupID=29 FileID=23 Line=1435).
 	 */
 	if (!READ_ONCE(priv->fw_ready) || !READ_ONCE(priv->radio_on) ||
-	    !READ_ONCE(priv->calibrated))
+	    !READ_ONCE(priv->calibrated) || !READ_ONCE(priv->cur_freq) ||
+	    READ_ONCE(priv->scanning))
 		return -ENODATA;
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_GET_TEMPERATURE_REQ,
