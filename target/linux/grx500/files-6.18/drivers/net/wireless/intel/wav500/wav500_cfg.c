@@ -611,7 +611,8 @@ err_rollback:
 		if (priv->radar_enabled != prev_radar_enabled && priv->fw_ready)
 			wav500_umi_enable_radar(priv, prev_radar_enabled);
 	}
-	if (radar_detected && settings->chandef.chan)
+	if (radar_detected && settings->chandef.chan &&
+	    READ_ONCE(priv->fw_ready) && !READ_ONCE(priv->removing))
 		cfg80211_radar_event(priv->wiphy, &settings->chandef, GFP_KERNEL);
 	return ret;
 }
@@ -1901,7 +1902,8 @@ err_csa_rollback:
 	priv->csa_active = false;
 	priv->csa_ndev = NULL;
 	wav500_csa_free_beacon(priv);
-	if (radar_detected)
+	if (radar_detected &&
+	    READ_ONCE(priv->fw_ready) && !READ_ONCE(priv->removing))
 		cfg80211_radar_event(priv->wiphy, &chandef, GFP_KERNEL);
 }
 
@@ -2059,6 +2061,7 @@ static void wav500_cac_abort_ndev(struct wav500_priv *priv,
 	unsigned long flags;
 	unsigned int link_id = 0;
 	bool was_active = false;
+	bool was_radar = false;
 
 	lockdep_assert_wiphy(priv->wiphy);
 
@@ -2069,11 +2072,19 @@ static void wav500_cac_abort_ndev(struct wav500_priv *priv,
 	spin_lock_irqsave(&priv->ind_lock, flags);
 	if (priv->radar_was_cac &&
 	    (!match_ndev || priv->radar_cac_ndev == match_ndev)) {
-		if (priv->radar_cac_ndev && priv->radar_chandef.chan) {
-			was_active = true;
-			ndev = priv->radar_cac_ndev;
-			chandef = priv->radar_chandef;
-			link_id = priv->radar_cac_link_id;
+		if (priv->radar_chandef.chan) {
+			if (priv->radar_cac_ndev) {
+				was_active = true;
+				ndev = priv->radar_cac_ndev;
+				chandef = priv->radar_chandef;
+				link_id = priv->radar_cac_link_id;
+			}
+			if (priv->radar_is_radar && priv->fw_ready &&
+			    !priv->removing &&
+			    priv->radar_chan_gen == priv->chan_gen) {
+				was_radar = true;
+				chandef = priv->radar_chandef;
+			}
 		}
 		priv->radar_cac_ndev = NULL;
 		priv->radar_was_cac = false;
@@ -2108,6 +2119,9 @@ static void wav500_cac_abort_ndev(struct wav500_priv *priv,
 		cfg80211_cac_event(ndev, &chandef, NL80211_RADAR_CAC_ABORTED,
 				   GFP_KERNEL, link_id);
 	}
+	if (was_radar && chandef.chan &&
+	    READ_ONCE(priv->fw_ready) && !READ_ONCE(priv->removing))
+		cfg80211_radar_event(priv->wiphy, &chandef, GFP_KERNEL);
 }
 
 static void wav500_cac_abort(struct wav500_priv *priv, bool notify)
@@ -2370,7 +2384,8 @@ err_cac_rollback:
 		if (priv->radar_enabled != prev_radar_enabled && priv->fw_ready)
 			wav500_umi_enable_radar(priv, prev_radar_enabled);
 	}
-	if (radar_detected)
+	if (radar_detected &&
+	    READ_ONCE(priv->fw_ready) && !READ_ONCE(priv->removing))
 		cfg80211_radar_event(priv->wiphy, chandef, GFP_KERNEL);
 	return ret;
 }

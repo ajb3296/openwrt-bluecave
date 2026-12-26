@@ -1274,27 +1274,46 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 	/* Bump chan_gen before sending SET_CHAN so any prior-channel radar
 	 * indication is invalidated immediately and any new-channel radar
 	 * arriving before the SET_CHAN CFM carries the new generation.
+	 * If SET_CHAN is never sent (-EBUSY/-ENODEV/-EINVAL) or rejected by
+	 * FW (rsp[10] != 0), restore prev_gen so a valid pending radar on the
+	 * unchanged channel is not suppressed.
 	 */
 	{
 		unsigned long iflags;
+		u32 prev_gen, new_gen;
 
 		spin_lock_irqsave(&priv->ind_lock, iflags);
-		priv->chan_gen++;
+		prev_gen = priv->chan_gen;
+		new_gen = ++priv->chan_gen;
 		spin_unlock_irqrestore(&priv->ind_lock, iflags);
-	}
 
-	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_CHAN_REQ, 0,
-				      req, sizeof(req), rsp, sizeof(rsp), 5000);
-	if (ret) {
-		dev_err(dev, "UMI SET_CHAN(freq=%u ch=%d w=%u) failed: %d\n",
-			freq, pri_ch, width, ret);
-		return ret;
-	}
-	/* Vendor core_cfg_send_set_chan_by_msg (0x060a88): rsp[10] == u8Status */
-	if (rsp[10]) {
-		dev_err(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u) FW rejected: status=0x%02x (b1=%02x)\n",
-			freq, pri_ch, low_ch, width, rsp[10], rsp[1]);
-		return -EIO;
+		ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_CHAN_REQ, 0,
+					      req, sizeof(req), rsp, sizeof(rsp), 5000);
+		if (ret) {
+			if (ret == -EBUSY || ret == -ENODEV || ret == -EINVAL) {
+				spin_lock_irqsave(&priv->ind_lock, iflags);
+				if (priv->chan_gen == new_gen &&
+				    !(priv->radar_pending &&
+				      priv->radar_chan_gen == new_gen))
+					priv->chan_gen = prev_gen;
+				spin_unlock_irqrestore(&priv->ind_lock, iflags);
+			}
+			dev_err(dev, "UMI SET_CHAN(freq=%u ch=%d w=%u) failed: %d\n",
+				freq, pri_ch, width, ret);
+			return ret;
+		}
+		/* Vendor core_cfg_send_set_chan_by_msg (0x060a88): rsp[10] == u8Status */
+		if (rsp[10]) {
+			spin_lock_irqsave(&priv->ind_lock, iflags);
+			if (priv->chan_gen == new_gen &&
+			    !(priv->radar_pending &&
+			      priv->radar_chan_gen == new_gen))
+				priv->chan_gen = prev_gen;
+			spin_unlock_irqrestore(&priv->ind_lock, iflags);
+			dev_err(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u) FW rejected: status=0x%02x (b1=%02x)\n",
+				freq, pri_ch, low_ch, width, rsp[10], rsp[1]);
+			return -EIO;
+		}
 	}
 
 	WRITE_ONCE(priv->cur_freq, freq);
