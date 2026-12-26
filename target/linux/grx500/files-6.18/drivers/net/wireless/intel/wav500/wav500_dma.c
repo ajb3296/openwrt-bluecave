@@ -438,8 +438,7 @@ static void wav500_sta_touch_tx(struct wav500_priv *priv, u8 vap_id,
 			WRITE_ONCE(s->last_tx, now);
 			if (!READ_ONCE(s->tx_no_rx_since))
 				WRITE_ONCE(s->tx_no_rx_since, stamp);
-			WRITE_ONCE(s->tx_pkts_since_rx,
-				   READ_ONCE(s->tx_pkts_since_rx) + 1);
+			atomic_add_unless(&s->tx_pkts_since_rx, 1, INT_MAX);
 			u64_stats_update_begin(&s->tx_syncp);
 			s->tx_packets++;
 			u64_stats_add(&s->tx_bytes, len);
@@ -469,7 +468,7 @@ static int wav500_sta_touch_rx(struct wav500_priv *priv,
 				return hw_vap_id;
 			WRITE_ONCE(s->last_rx, jiffies);
 			WRITE_ONCE(s->tx_no_rx_since, 0);
-			WRITE_ONCE(s->tx_pkts_since_rx, 0);
+			atomic_set(&s->tx_pkts_since_rx, 0);
 			u64_stats_update_begin(&s->rx_syncp);
 			s->rx_packets++;
 			u64_stats_add(&s->rx_bytes, len);
@@ -579,7 +578,7 @@ static void wav500_link_wd_work(struct work_struct *w)
 					    s->sid == c->sid &&
 					    wav500_ether_addr_equal(s->mac, c->mac)) {
 						WRITE_ONCE(s->tx_no_rx_since, 0);
-						WRITE_ONCE(s->tx_pkts_since_rx, 0);
+						atomic_set(&s->tx_pkts_since_rx, 0);
 						break;
 					}
 				}
@@ -609,6 +608,11 @@ static void wav500_link_wd_work(struct work_struct *w)
 			continue;
 		}
 
+		/* Re-verify the station is still associated and stale AFTER
+		 * blocking wav500_umi_poll_client() so disconnect/reconnect or
+		 * fresh RX during the poll cannot trigger a stale low-ack kick.
+		 */
+		still_stale = false;
 		spin_lock_irqsave(&priv->sta_lock, flags);
 		for (j = 0; j < WAV500_MAX_STAS; j++) {
 			struct wav500_sta_entry *s = &priv->stas[j];
@@ -616,13 +620,21 @@ static void wav500_link_wd_work(struct work_struct *w)
 			if (s->used && s->vap_id == c->vap_id &&
 			    s->sid == c->sid &&
 			    wav500_ether_addr_equal(s->mac, c->mac)) {
-				unsigned long nstamp = jiffies;
+				if (READ_ONCE(s->last_rx) == c->last_rx &&
+				    READ_ONCE(s->tx_no_rx_since) != 0) {
+					unsigned long nstamp = jiffies;
 
-				s->last_notify = nstamp ? nstamp : 1UL;
+					s->last_notify = nstamp ? nstamp : 1UL;
+					still_stale = true;
+				}
 				break;
 			}
 		}
 		spin_unlock_irqrestore(&priv->sta_lock, flags);
+		if (!still_stale) {
+			wiphy_unlock(priv->wiphy);
+			continue;
+		}
 
 		pr_info_ratelimited("wav500 link watchdog: %pM vap=%u sid=%u unacked-TX(%u pkts, >%us) -> low-ack notify\n",
 				    c->mac, c->vap_id, cur_sid,
@@ -662,7 +674,7 @@ static void wav500_sta_link_timer(struct timer_list *t)
 			for (i = 0; i < WAV500_MAX_STAS; i++) {
 				struct wav500_sta_entry *s = &priv->stas[i];
 				unsigned long tx_start = READ_ONCE(s->tx_no_rx_since);
-				u32 tx_pkts = READ_ONCE(s->tx_pkts_since_rx);
+				u32 tx_pkts = (u32)atomic_read(&s->tx_pkts_since_rx);
 				unsigned long last_tx = READ_ONCE(s->last_tx);
 				unsigned long last_rx = READ_ONCE(s->last_rx);
 
@@ -1008,7 +1020,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			WRITE_ONCE(priv->stas[i].last_rx, jiffies);
 			WRITE_ONCE(priv->stas[i].last_tx, jiffies);
 			WRITE_ONCE(priv->stas[i].tx_no_rx_since, 0);
-			WRITE_ONCE(priv->stas[i].tx_pkts_since_rx, 0);
+			atomic_set(&priv->stas[i].tx_pkts_since_rx, 0);
 			priv->stas[i].last_notify = 0;
 			u64_stats_update_begin(&priv->stas[i].rx_syncp);
 			u64_stats_set(&priv->stas[i].rx_bytes, 0);
@@ -1039,7 +1051,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	WRITE_ONCE(priv->stas[free_idx].last_rx, jiffies);
 	WRITE_ONCE(priv->stas[free_idx].last_tx, jiffies);
 	WRITE_ONCE(priv->stas[free_idx].tx_no_rx_since, 0);
-	WRITE_ONCE(priv->stas[free_idx].tx_pkts_since_rx, 0);
+	atomic_set(&priv->stas[free_idx].tx_pkts_since_rx, 0);
 	priv->stas[free_idx].last_notify = 0;
 	u64_stats_update_begin(&priv->stas[free_idx].rx_syncp);
 	u64_stats_set(&priv->stas[free_idx].rx_bytes, 0);

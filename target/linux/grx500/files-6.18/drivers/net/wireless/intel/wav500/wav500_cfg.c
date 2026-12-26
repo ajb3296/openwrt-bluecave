@@ -524,21 +524,28 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	return 0;
 
 err_rollback:
-	if (activated_vap) {
-		if (priv->fw_ready) {
-			if (vif->beacon_set && vif->wmm_set)
-				wav500_umi_stop_vap_traffic(priv, vif->vap_id);
-			if (priv->fw_ready)
-				wav500_umi_remove_vap(priv, vif->vap_id);
+	{
+		int rm_ret = 0, db_ret = 0;
+
+		if (activated_vap) {
+			if (priv->fw_ready) {
+				if (vif->beacon_set && vif->wmm_set)
+					wav500_umi_stop_vap_traffic(priv, vif->vap_id);
+				if (priv->fw_ready)
+					rm_ret = wav500_umi_remove_vap(priv, vif->vap_id);
+			}
+			if (!priv->fw_ready || rm_ret == 0) {
+				vif->vap_activated = false;
+				vif->beacon_set = false;
+				vif->wmm_set = false;
+			}
 		}
-		vif->vap_activated = false;
-		vif->beacon_set = false;
-		vif->wmm_set = false;
-	}
-	if (added_vap) {
-		if (priv->fw_ready)
-			wav500_umi_vap_db_op(priv, vif->vap_id, false);
-		vif->vap_added = false;
+		if (added_vap && (!activated_vap || !priv->fw_ready || rm_ret == 0)) {
+			if (priv->fw_ready)
+				db_ret = wav500_umi_vap_db_op(priv, vif->vap_id, false);
+			if (!priv->fw_ready || db_ret == 0)
+				vif->vap_added = false;
+		}
 	}
 	if (turned_radio_on ||
 	    (!wav500_any_ap_started(priv) && !priv->scanning &&
@@ -766,6 +773,13 @@ static int wav500_cfg_del_virtual_intf(struct wiphy *wiphy,
 		}
 		WRITE_ONCE(priv->primary_vif, next);
 	}
+
+	/* NAPI runs on a shared dummy napi_dev, so synchronize against any
+	 * in-flight wav500_napi_poll() before clearing VIF state and
+	 * unregistering/freeing ndev.
+	 */
+	if (READ_ONCE(priv->dp_inited))
+		napi_synchronize(&priv->napi);
 
 	wav500_vif_clear_igtk(vif);
 	wav500_vif_free_beacon(vif);
@@ -1408,10 +1422,14 @@ static void wav500_scan_finish(struct wav500_priv *priv, bool aborted)
 		 "scan: done aborted=%d informs=%u last=%uMHz op_freq=%u\n",
 		 info.aborted, informs, priv->cur_freq, priv->op_freq);
 
-	if (wav500_any_ap_started(priv) && priv->op_freq &&
-	    READ_ONCE(priv->radio_on) && priv->fw_ready) {
-		wav500_umi_set_chan(priv, priv->op_freq, priv->op_width,
-				    priv->op_cf1);
+	if ((wav500_any_ap_started(priv) || READ_ONCE(priv->test_ap_active)) &&
+	    priv->op_freq && READ_ONCE(priv->radio_on) && priv->fw_ready) {
+		if (wav500_umi_set_chan(priv, priv->op_freq, priv->op_width,
+					priv->op_cf1)) {
+			priv->op_freq = 0;
+			priv->op_width = 0;
+			priv->op_cf1 = 0;
+		}
 	} else if (!wav500_any_ap_started(priv) && !priv->cac_active &&
 		   !READ_ONCE(priv->test_ap_active) &&
 		   READ_ONCE(priv->radio_on)) {
@@ -1930,10 +1948,15 @@ static void wav500_cac_abort_ndev(struct wav500_priv *priv,
 	 */
 	spin_lock_irqsave(&priv->ind_lock, flags);
 	if (match_ndev) {
-		if (priv->radar_cac_ndev == match_ndev)
+		if (priv->radar_cac_ndev == match_ndev) {
 			priv->radar_cac_ndev = NULL;
+			priv->radar_was_cac = false;
+			priv->radar_cac_gen = 0;
+		}
 	} else {
 		priv->radar_cac_ndev = NULL;
+		priv->radar_was_cac = false;
+		priv->radar_cac_gen = 0;
 	}
 	if (priv->cac_active &&
 	    (!match_ndev || priv->cac_ndev == match_ndev)) {
@@ -1971,7 +1994,7 @@ void wav500_radar_work(struct work_struct *w)
 	struct net_device *cac_ndev = NULL;
 	unsigned int cac_link_id = 0;
 	unsigned long flags;
-	bool pending, was_cac, is_radar, have_chandef = false;
+	bool pending, was_cac, cancel_cac, is_radar, have_chandef = false;
 
 	wiphy_lock(priv->wiphy);
 	spin_lock_irqsave(&priv->ind_lock, flags);
@@ -1979,6 +2002,9 @@ void wav500_radar_work(struct work_struct *w)
 	priv->radar_pending = false;
 	was_cac = priv->radar_was_cac;
 	priv->radar_was_cac = false;
+	cancel_cac = was_cac && !priv->cac_active &&
+		     priv->radar_cac_gen == priv->cac_gen;
+	priv->radar_cac_gen = 0;
 	is_radar = priv->radar_is_radar;
 	priv->radar_is_radar = false;
 	cac_ndev = priv->radar_cac_ndev;
@@ -1995,10 +2021,11 @@ void wav500_radar_work(struct work_struct *w)
 		return;
 	}
 
-	if (was_cac)
+	if (cancel_cac)
 		wiphy_delayed_work_cancel(priv->wiphy, &priv->cac_work);
 
-	if (is_radar && !have_chandef && priv->op_freq) {
+	if (is_radar && READ_ONCE(priv->fw_ready) && !have_chandef &&
+	    priv->op_freq) {
 		struct ieee80211_channel *ch =
 			ieee80211_get_channel(priv->wiphy, priv->op_freq);
 
@@ -2017,7 +2044,7 @@ void wav500_radar_work(struct work_struct *w)
 		cfg80211_cac_event(cac_ndev, &chandef,
 				   NL80211_RADAR_CAC_ABORTED,
 				   GFP_KERNEL, cac_link_id);
-	if (is_radar && have_chandef)
+	if (is_radar && READ_ONCE(priv->fw_ready) && have_chandef)
 		cfg80211_radar_event(priv->wiphy, &chandef, GFP_KERNEL);
 	wiphy_unlock(priv->wiphy);
 }
@@ -2129,6 +2156,7 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 		unsigned long flags;
 
 		spin_lock_irqsave(&priv->ind_lock, flags);
+		priv->cac_gen++;
 		priv->cac_chandef = *chandef;
 		priv->cac_ndev = dev;
 		priv->cac_link_id = link_id;
@@ -2148,15 +2176,21 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	return 0;
 
 err_cac_rollback:
-	if (activated_vap) {
-		if (priv->fw_ready)
-			wav500_umi_remove_vap(priv, vif->vap_id);
-		vif->vap_activated = false;
-	}
-	if (added_vap) {
-		if (priv->fw_ready)
-			wav500_umi_vap_db_op(priv, vif->vap_id, false);
-		vif->vap_added = false;
+	{
+		int rm_ret = 0, db_ret = 0;
+
+		if (activated_vap) {
+			if (priv->fw_ready)
+				rm_ret = wav500_umi_remove_vap(priv, vif->vap_id);
+			if (!priv->fw_ready || rm_ret == 0)
+				vif->vap_activated = false;
+		}
+		if (added_vap && (!activated_vap || !priv->fw_ready || rm_ret == 0)) {
+			if (priv->fw_ready)
+				db_ret = wav500_umi_vap_db_op(priv, vif->vap_id, false);
+			if (!priv->fw_ready || db_ret == 0)
+				vif->vap_added = false;
+		}
 	}
 	if (turned_radio_on ||
 	    (!wav500_any_ap_started(priv) && !priv->scanning &&
@@ -2398,15 +2432,21 @@ int wav500_coc_set_enabled(struct wav500_priv *priv, bool enable)
 	wiphy_lock(priv->wiphy);
 	WRITE_ONCE(priv->coc_enabled, enable);
 	if (!enable) {
-		bool need_restore = (priv->cur_tx_ant != 0x0f || priv->cur_rx_ant != 0x0f);
+		u8 prev_tx = priv->cur_tx_ant;
+		u8 prev_rx = priv->cur_rx_ant;
+		bool need_restore = (prev_tx != 0x0f || prev_rx != 0x0f);
 
 		wav500_coc_stop(priv);
 		if (READ_ONCE(priv->fw_ready) && READ_ONCE(priv->radio_on) &&
 		    need_restore) {
 			ret = wav500_umi_set_antennas(priv, 0x0f, 0x0f);
-			if (!ret)
+			if (ret) {
+				priv->cur_tx_ant = prev_tx;
+				priv->cur_rx_ant = prev_rx;
+			} else {
 				dev_info(&priv->pdev->dev,
 					 "CoC: disabled -> 4x4 full-power (0x0f/0x0f)\n");
+			}
 		}
 	} else if (wav500_any_ap_started(priv)) {
 		wav500_coc_start(priv);

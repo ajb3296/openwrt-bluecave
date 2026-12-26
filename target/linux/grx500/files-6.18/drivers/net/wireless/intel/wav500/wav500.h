@@ -118,7 +118,7 @@ struct wav500_sta_entry {
 	unsigned long last_tx;
 	unsigned long tx_no_rx_since;
 	unsigned long last_notify;
-	u32 tx_pkts_since_rx;
+	atomic_t tx_pkts_since_rx;
 	struct u64_stats_sync rx_syncp;
 	struct u64_stats_sync tx_syncp;
 	u64_stats_t rx_bytes;
@@ -279,10 +279,12 @@ struct wav500_priv {
 	struct net_device *cac_ndev;
 	unsigned int cac_link_id;
 	bool cac_active;
+	u32 cac_gen;
 	struct work_struct radar_work;
 	bool radar_pending;
 	bool radar_was_cac;
 	bool radar_is_radar;
+	u32 radar_cac_gen;
 	struct net_device *radar_cac_ndev;
 	unsigned int radar_cac_link_id;
 	struct cfg80211_chan_def radar_chandef;
@@ -359,11 +361,14 @@ struct wav500_priv {
 	struct mutex man_lock;
 	struct completion man_cfm;
 	bool man_pending;
+	bool removing;
 	u16 man_pending_idx;
 	u16 man_pending_msg_id;
 	u16 man_next_slot;
 #define WAV500_MAN_REQ_MAX_SLOTS 1024
+#define WAV500_MAN_SLOT_QUARANTINE_MS 30000U
 	DECLARE_BITMAP(man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
+	unsigned long man_slot_quarantine_until[WAV500_MAN_REQ_MAX_SLOTS];
 	int man_err;
 	u8 man_cfm_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
 	u32 man_cfm_count;

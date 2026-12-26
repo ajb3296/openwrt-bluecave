@@ -223,6 +223,8 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	priv->op_cf1 = 0;
 	WRITE_ONCE(priv->cur_freq, 0);
 	bitmap_zero(priv->man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
+	memset(priv->man_slot_quarantine_until, 0,
+	       sizeof(priv->man_slot_quarantine_until));
 	priv->napi_empty_polls = 0;
 	for (i = 0; i < WAV500_MAX_VAPS; i++) {
 		if (priv->vifs[i]) {
@@ -943,7 +945,22 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 		(void)wav500_r32(priv, WAV500_IRQ_MASK); /* flush PCIe posted write */
 		spin_unlock_irqrestore(&priv->irq_mask_lock, iflags);
 	}
-	WRITE_ONCE(priv->fw_ready, false);
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->ind_lock, iflags);
+		priv->removing = true;
+		priv->fw_ready = false;
+		if (priv->man_pending) {
+			priv->man_err = -ENODEV;
+			priv->man_pending = false;
+			complete(&priv->man_cfm);
+		}
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
+	}
+	/* Drain any in-flight process-context UMI poll before cancelling radar_work */
+	mutex_lock(&priv->man_lock);
+	mutex_unlock(&priv->man_lock);
 	wav500_put_cpus_to_reset(priv);
 	if (priv->irq_requested) {
 		devm_free_irq(&pdev->dev, priv->irq, priv);

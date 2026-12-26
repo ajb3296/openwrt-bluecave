@@ -203,7 +203,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 	unsigned int budget;
 
 	spin_lock_irqsave(&priv->ind_lock, flags);
-	if (!priv->fw_ready || !chi->ind_ring_cnt) {
+	if (!priv->fw_ready || priv->removing || !chi->ind_ring_cnt) {
 		spin_unlock_irqrestore(&priv->ind_lock, flags);
 		return;
 	}
@@ -238,8 +238,10 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 			u16 msg_id = (hdr1 >> 16) & 0xffff;
 
 			priv->man_cfm_count++;
-			if (idx < WAV500_MAN_REQ_MAX_SLOTS)
+			if (idx < WAV500_MAN_REQ_MAX_SLOTS) {
 				__clear_bit(idx, priv->man_slot_busy);
+				priv->man_slot_quarantine_until[idx] = 0;
+			}
 			if (priv->man_pending && idx == priv->man_pending_idx &&
 			    (msg_id & 0x0fff) == (priv->man_pending_msg_id & 0x0fff)) {
 				wav500_shram_read_bytes(priv,
@@ -290,17 +292,22 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					priv->cac_active = false;
 					priv->radar_was_cac = true;
 					priv->radar_is_radar = false;
+					priv->radar_cac_gen = priv->cac_gen;
 					priv->radar_cac_ndev = priv->cac_ndev;
 					priv->radar_cac_link_id = priv->cac_link_id;
 					priv->cac_ndev = NULL;
 					priv->radar_chandef = priv->cac_chandef;
 					priv->radar_pending = true;
-					schedule_work(&priv->radar_work);
+					if (!priv->removing)
+						schedule_work(&priv->radar_work);
 				} else {
 					priv->cac_active = false;
 					priv->cac_ndev = NULL;
-					if (!priv->radar_pending)
+					priv->radar_is_radar = false;
+					if (!priv->radar_was_cac) {
+						priv->radar_pending = false;
 						priv->radar_cac_ndev = NULL;
+					}
 				}
 				{
 					unsigned long iflags;
@@ -313,6 +320,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				}
 				bitmap_zero(priv->man_slot_busy,
 					    WAV500_MAN_REQ_MAX_SLOTS);
+				memset(priv->man_slot_quarantine_until, 0,
+				       sizeof(priv->man_slot_quarantine_until));
 				wav500_sta_clear_all_atomic(priv);
 				{
 					int v;
@@ -352,17 +361,20 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				if (priv->cac_active && priv->cac_chandef.chan) {
 					priv->cac_active = false;
 					priv->radar_was_cac = true;
+					priv->radar_cac_gen = priv->cac_gen;
 					priv->radar_cac_ndev = priv->cac_ndev;
 					priv->radar_cac_link_id = priv->cac_link_id;
 					priv->cac_ndev = NULL;
 					priv->radar_chandef = priv->cac_chandef;
 				} else if (!priv->radar_pending) {
 					priv->radar_was_cac = false;
+					priv->radar_cac_gen = 0;
 					priv->radar_cac_ndev = NULL;
 				}
 				priv->radar_is_radar = true;
 				priv->radar_pending = true;
-				schedule_work(&priv->radar_work);
+				if (!priv->removing)
+					schedule_work(&priv->radar_work);
 			} else if (ind_id != 0x332a) {
 				dev_dbg(dev, "MAN_IND rx: idx=%u msg_id=0x%04x p0=0x%08x p1=0x%08x\n",
 					idx, ind_id, p0, p1);
@@ -420,7 +432,7 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		u16 nslots = min_t(u16, chi->man_req_bdr_cnt,
 				   WAV500_MAN_REQ_MAX_SLOTS);
 		u16 k;
-		bool found = false;
+		bool found = false, reclaimed = false;
 
 		spin_lock_irqsave(&priv->ind_lock, flags);
 		for (k = 0; k < nslots; k++) {
@@ -431,11 +443,34 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 				slot_idx = cand;
 				priv->man_next_slot = (cand + 1) % chi->man_req_bdr_cnt;
 				__set_bit(cand, priv->man_slot_busy);
+				priv->man_slot_quarantine_until[cand] = 0;
 				found = true;
 				break;
 			}
 		}
+		if (!found) {
+			unsigned long now = jiffies;
+
+			for (k = 0; k < nslots; k++) {
+				u16 cand = (priv->man_next_slot + k) % chi->man_req_bdr_cnt;
+
+				if (cand < WAV500_MAN_REQ_MAX_SLOTS &&
+				    priv->man_slot_quarantine_until[cand] &&
+				    time_after_eq(now, priv->man_slot_quarantine_until[cand])) {
+					slot_idx = cand;
+					priv->man_next_slot = (cand + 1) % chi->man_req_bdr_cnt;
+					priv->man_slot_quarantine_until[cand] = 0;
+					found = true;
+					reclaimed = true;
+					break;
+				}
+			}
+		}
 		spin_unlock_irqrestore(&priv->ind_lock, flags);
+		if (reclaimed)
+			dev_warn_ratelimited(&priv->pdev->dev,
+					     "UMI MAN_REQ reclaimed quarantined slot %u for id=0x%04x\n",
+					     slot_idx, msg_id);
 		if (!found) {
 			dev_warn_ratelimited(&priv->pdev->dev,
 					     "UMI MAN_REQ ring busy (cnt=%u) for id=0x%04x\n",
@@ -483,7 +518,11 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 
 	spin_lock_irqsave(&priv->ind_lock, flags);
 	if (priv->man_pending) {
+		unsigned long q = jiffies + msecs_to_jiffies(WAV500_MAN_SLOT_QUARANTINE_MS);
+
 		priv->man_pending = false;
+		if (slot_idx < WAV500_MAN_REQ_MAX_SLOTS)
+			priv->man_slot_quarantine_until[slot_idx] = q ? q : 1UL;
 		ret = -ETIMEDOUT;
 	} else if (priv->man_err) {
 		ret = priv->man_err;
@@ -987,9 +1026,18 @@ int wav500_umi_hdk_config(struct wav500_priv *priv, u8 ch_mode,
 		return ret;
 	}
 
-	dev_info(dev, "UMI HDK_CONFIG (0x0450, mode=%u band=%u off=0x%x on=0x%x cal_dma=%pad) cfm: status=%02x %02x\n",
-		 ch_mode, req[14], offline_mask, online_mask,
-		 &priv->cal_dma, rsp[0], rsp[1]);
+	{
+		u16 st = rsp[0] | ((u16)rsp[1] << 8);
+
+		dev_info(dev, "UMI HDK_CONFIG (0x0450, mode=%u band=%u off=0x%x on=0x%x cal_dma=%pad) cfm: status=%02x %02x\n",
+			 ch_mode, req[14], offline_mask, online_mask,
+			 &priv->cal_dma, rsp[0], rsp[1]);
+		if (st) {
+			dev_err(dev, "UMI HDK_CONFIG (0x0450) rejected by FW: status=0x%04x\n",
+				st);
+			return -EIO;
+		}
+	}
 	priv->hdk_configured = true;
 	return 0;
 }
@@ -1096,6 +1144,7 @@ void wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id)
 	bool was_activated = vif ? vif->vap_activated : false;
 	bool was_traffic_active = vif ? (vif->beacon_set && vif->wmm_set) : false;
 	bool was_added = vif ? vif->vap_added : false;
+	int rm_ret = 0, db_ret = 0;
 
 	if (was_activated && priv->fw_ready) {
 		/* WAV500 UMAC stalls on STOP_VAP_TRAFFIC for a VAP whose traffic
@@ -1106,18 +1155,20 @@ void wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id)
 		if (was_traffic_active)
 			wav500_umi_stop_vap_traffic(priv, vap_id);
 		if (priv->fw_ready)
-			wav500_umi_remove_vap(priv, vap_id);
+			rm_ret = wav500_umi_remove_vap(priv, vap_id);
 	}
-	if (vif) {
+	if (vif && (!priv->fw_ready || !was_activated || rm_ret == 0)) {
 		vif->vap_activated = false;
 		vif->beacon_set = false;
 		vif->wmm_set = false;
 		memset(vif->key_valid, 0, sizeof(vif->key_valid));
 	}
 
-	if (was_added && priv->fw_ready)
-		wav500_umi_vap_db_op(priv, vap_id, false);
-	if (vif)
+	if (was_added && priv->fw_ready && (!was_activated || rm_ret == 0))
+		db_ret = wav500_umi_vap_db_op(priv, vap_id, false);
+	if (vif && (!priv->fw_ready ||
+		    (!was_added) ||
+		    ((!was_activated || rm_ret == 0) && db_ret == 0)))
 		vif->vap_added = false;
 }
 
@@ -1932,7 +1983,9 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 	if (ret)
 		goto err_rollback;
 
-	wav500_umi_set_wmm_default(priv, 0);
+	ret = wav500_umi_set_wmm_default(priv, 0);
+	if (ret)
+		goto err_rollback;
 
 	ret = wav500_umi_set_bss(priv, 0);
 	if (ret)
@@ -1944,25 +1997,29 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 	return 0;
 
 err_rollback:
-	if (activated_vap) {
-		if (priv->fw_ready) {
-			if (priv->vifs[0] && priv->vifs[0]->beacon_set &&
-			    priv->vifs[0]->wmm_set)
-				wav500_umi_stop_vap_traffic(priv, 0);
+	{
+		int rm_ret = 0, db_ret = 0;
+
+		if (activated_vap) {
+			if (priv->fw_ready) {
+				if (priv->vifs[0] && priv->vifs[0]->beacon_set &&
+				    priv->vifs[0]->wmm_set)
+					wav500_umi_stop_vap_traffic(priv, 0);
+				if (priv->fw_ready)
+					rm_ret = wav500_umi_remove_vap(priv, 0);
+			}
+			if (priv->vifs[0] && (!priv->fw_ready || rm_ret == 0)) {
+				priv->vifs[0]->vap_activated = false;
+				priv->vifs[0]->beacon_set = false;
+				priv->vifs[0]->wmm_set = false;
+			}
+		}
+		if (added_vap && (!activated_vap || !priv->fw_ready || rm_ret == 0)) {
 			if (priv->fw_ready)
-				wav500_umi_remove_vap(priv, 0);
+				db_ret = wav500_umi_vap_db_op(priv, 0, false);
+			if (priv->vifs[0] && (!priv->fw_ready || db_ret == 0))
+				priv->vifs[0]->vap_added = false;
 		}
-		if (priv->vifs[0]) {
-			priv->vifs[0]->vap_activated = false;
-			priv->vifs[0]->beacon_set = false;
-			priv->vifs[0]->wmm_set = false;
-		}
-	}
-	if (added_vap) {
-		if (priv->fw_ready)
-			wav500_umi_vap_db_op(priv, 0, false);
-		if (priv->vifs[0])
-			priv->vifs[0]->vap_added = false;
 	}
 	if (turned_radio_on) {
 		WRITE_ONCE(priv->radio_on, false);
