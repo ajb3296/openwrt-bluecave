@@ -614,20 +614,23 @@ static void wav500_link_wd_work(struct work_struct *w)
 		 */
 		still_stale = false;
 		spin_lock_irqsave(&priv->sta_lock, flags);
-		for (j = 0; j < WAV500_MAX_STAS; j++) {
-			struct wav500_sta_entry *s = &priv->stas[j];
+		if (READ_ONCE(priv->fw_ready) && READ_ONCE(priv->radio_on)) {
+			for (j = 0; j < WAV500_MAX_STAS; j++) {
+				struct wav500_sta_entry *s = &priv->stas[j];
 
-			if (s->used && s->vap_id == c->vap_id &&
-			    s->sid == c->sid &&
-			    wav500_ether_addr_equal(s->mac, c->mac)) {
-				if (READ_ONCE(s->last_rx) == c->last_rx &&
-				    READ_ONCE(s->tx_no_rx_since) != 0) {
-					unsigned long nstamp = jiffies;
+				if (s->used && s->vap_id == c->vap_id &&
+				    s->sid == c->sid &&
+				    wav500_ether_addr_equal(s->mac, c->mac)) {
+					if (READ_ONCE(s->authorized) &&
+					    READ_ONCE(s->last_rx) == c->last_rx &&
+					    READ_ONCE(s->tx_no_rx_since) != 0) {
+						unsigned long nstamp = jiffies;
 
-					s->last_notify = nstamp ? nstamp : 1UL;
-					still_stale = true;
+						s->last_notify = nstamp ? nstamp : 1UL;
+						still_stale = true;
+					}
+					break;
 				}
-				break;
 			}
 		}
 		spin_unlock_irqrestore(&priv->sta_lock, flags);
@@ -663,7 +666,7 @@ static void wav500_sta_link_timer(struct timer_list *t)
 	unsigned long idle_t = msecs_to_jiffies((u64)sta_link_idle_secs * MSEC_PER_SEC);
 	unsigned long active_w = msecs_to_jiffies((u64)sta_link_active_secs * MSEC_PER_SEC);
 	unsigned long cooldown = msecs_to_jiffies((u64)sta_link_cooldown_secs * MSEC_PER_SEC);
-	u32 min_tx = max_t(u32, sta_link_min_tx_pkts, 1);
+	u32 min_tx = clamp_t(u32, READ_ONCE(sta_link_min_tx_pkts), 1U, (u32)INT_MAX);
 	bool kick_work = false;
 	int i;
 

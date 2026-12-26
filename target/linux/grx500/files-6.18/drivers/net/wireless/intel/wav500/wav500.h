@@ -280,11 +280,13 @@ struct wav500_priv {
 	unsigned int cac_link_id;
 	bool cac_active;
 	u32 cac_gen;
+	u32 chan_gen;
 	struct work_struct radar_work;
 	bool radar_pending;
 	bool radar_was_cac;
 	bool radar_is_radar;
 	u32 radar_cac_gen;
+	u32 radar_chan_gen;
 	struct net_device *radar_cac_ndev;
 	unsigned int radar_cac_link_id;
 	struct cfg80211_chan_def radar_chandef;
@@ -368,6 +370,7 @@ struct wav500_priv {
 #define WAV500_MAN_REQ_MAX_SLOTS 1024
 #define WAV500_MAN_SLOT_QUARANTINE_MS 30000U
 	DECLARE_BITMAP(man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
+	u16 man_slot_inflight[WAV500_MAN_REQ_MAX_SLOTS];
 	unsigned long man_slot_quarantine_until[WAV500_MAN_REQ_MAX_SLOTS];
 	int man_err;
 	u8 man_cfm_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
@@ -406,7 +409,7 @@ int wav500_umi_set_radio_mode(struct wav500_priv *priv, bool enable);
 int wav500_umi_vap_db_op(struct wav500_priv *priv, u8 vap_id, bool add);
 int wav500_umi_stop_vap_traffic(struct wav500_priv *priv, u8 vap_id);
 int wav500_umi_remove_vap(struct wav500_priv *priv, u8 vap_id);
-void wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id);
+int wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id);
 int wav500_umi_enable_radar(struct wav500_priv *priv, bool enable);
 int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 			u32 center_freq);

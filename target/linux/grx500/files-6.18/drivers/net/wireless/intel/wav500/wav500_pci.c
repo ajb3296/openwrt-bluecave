@@ -223,6 +223,7 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	priv->op_cf1 = 0;
 	WRITE_ONCE(priv->cur_freq, 0);
 	bitmap_zero(priv->man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
+	memset(priv->man_slot_inflight, 0, sizeof(priv->man_slot_inflight));
 	memset(priv->man_slot_quarantine_until, 0,
 	       sizeof(priv->man_slot_quarantine_until));
 	priv->napi_empty_polls = 0;

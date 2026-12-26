@@ -239,8 +239,12 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 
 			priv->man_cfm_count++;
 			if (idx < WAV500_MAN_REQ_MAX_SLOTS) {
-				__clear_bit(idx, priv->man_slot_busy);
-				priv->man_slot_quarantine_until[idx] = 0;
+				if (priv->man_slot_inflight[idx] > 0)
+					priv->man_slot_inflight[idx]--;
+				if (priv->man_slot_inflight[idx] == 0) {
+					__clear_bit(idx, priv->man_slot_busy);
+					priv->man_slot_quarantine_until[idx] = 0;
+				}
 			}
 			if (priv->man_pending && idx == priv->man_pending_idx &&
 			    (msg_id & 0x0fff) == (priv->man_pending_msg_id & 0x0fff)) {
@@ -320,6 +324,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				}
 				bitmap_zero(priv->man_slot_busy,
 					    WAV500_MAN_REQ_MAX_SLOTS);
+				memset(priv->man_slot_inflight, 0,
+				       sizeof(priv->man_slot_inflight));
 				memset(priv->man_slot_quarantine_until, 0,
 				       sizeof(priv->man_slot_quarantine_until));
 				wav500_sta_clear_all_atomic(priv);
@@ -372,6 +378,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					priv->radar_cac_ndev = NULL;
 				}
 				priv->radar_is_radar = true;
+				priv->radar_chan_gen = priv->chan_gen;
 				priv->radar_pending = true;
 				if (!priv->removing)
 					schedule_work(&priv->radar_work);
@@ -443,6 +450,8 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 				slot_idx = cand;
 				priv->man_next_slot = (cand + 1) % chi->man_req_bdr_cnt;
 				__set_bit(cand, priv->man_slot_busy);
+				if (priv->man_slot_inflight[cand] < U16_MAX)
+					priv->man_slot_inflight[cand]++;
 				priv->man_slot_quarantine_until[cand] = 0;
 				found = true;
 				break;
@@ -459,6 +468,9 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 				    time_after_eq(now, priv->man_slot_quarantine_until[cand])) {
 					slot_idx = cand;
 					priv->man_next_slot = (cand + 1) % chi->man_req_bdr_cnt;
+					__set_bit(cand, priv->man_slot_busy);
+					if (priv->man_slot_inflight[cand] < U16_MAX)
+						priv->man_slot_inflight[cand]++;
 					priv->man_slot_quarantine_until[cand] = 0;
 					found = true;
 					reclaimed = true;
@@ -495,6 +507,19 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 				 aligned_buf, ALIGN(max_t(size_t, req_len, 4), 4));
 
 	spin_lock_irqsave(&priv->ind_lock, flags);
+	if (!priv->fw_ready || priv->removing) {
+		if (slot_idx < WAV500_MAN_REQ_MAX_SLOTS) {
+			if (priv->man_slot_inflight[slot_idx] > 0)
+				priv->man_slot_inflight[slot_idx]--;
+			if (priv->man_slot_inflight[slot_idx] == 0) {
+				__clear_bit(slot_idx, priv->man_slot_busy);
+				priv->man_slot_quarantine_until[slot_idx] = 0;
+			}
+		}
+		spin_unlock_irqrestore(&priv->ind_lock, flags);
+		mutex_unlock(&priv->man_lock);
+		return -ENODEV;
+	}
 	reinit_completion(&priv->man_cfm);
 	priv->man_pending_idx = slot_idx;
 	priv->man_pending_msg_id = msg_id;
@@ -521,8 +546,12 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		unsigned long q = jiffies + msecs_to_jiffies(WAV500_MAN_SLOT_QUARANTINE_MS);
 
 		priv->man_pending = false;
-		if (slot_idx < WAV500_MAN_REQ_MAX_SLOTS)
+		if (slot_idx < WAV500_MAN_REQ_MAX_SLOTS) {
+			__set_bit(slot_idx, priv->man_slot_busy);
+			if (priv->man_slot_inflight[slot_idx] == 0)
+				priv->man_slot_inflight[slot_idx] = 1;
 			priv->man_slot_quarantine_until[slot_idx] = q ? q : 1UL;
+		}
 		ret = -ETIMEDOUT;
 	} else if (priv->man_err) {
 		ret = priv->man_err;
@@ -946,7 +975,7 @@ static int wav500_umi_set_mib_raw(struct wav500_priv *priv, u16 mib_id,
 	}
 	st = get_unaligned_le16(&rsp[2]);
 	dev_info(dev, "UMI SET_MIB(0x%04x) cfm: status=0x%04x\n", mib_id, st);
-	return 0;
+	return st ? -EIO : 0;
 }
 
 int wav500_umi_pre_activate(struct wav500_priv *priv)
@@ -966,9 +995,15 @@ int wav500_umi_pre_activate(struct wav500_priv *priv)
 	mib_pre[3] = priv->is_5ghz ? 8 : 5; /* 11anac / 11bgn */
 	put_unaligned_le32(priv->is_5ghz ? 0x00000ff0 : 0x00000fff, &mib_pre[8]);
 	put_unaligned_le32(priv->is_5ghz ? 0x00000150 : 0x0000000f, &mib_pre[12]);
-	wav500_umi_set_mib_raw(priv, 0x0109, mib_pre, sizeof(mib_pre));
-	wav500_umi_set_mib_raw(priv, 0x1202, mib_spec, 1);
-	wav500_umi_set_mib_raw(priv, 0x0040, priv->mac_addr, ETH_ALEN);
+	ret = wav500_umi_set_mib_raw(priv, 0x0109, mib_pre, sizeof(mib_pre));
+	if (ret)
+		return ret;
+	ret = wav500_umi_set_mib_raw(priv, 0x1202, mib_spec, 1);
+	if (ret)
+		return ret;
+	ret = wav500_umi_set_mib_raw(priv, 0x0040, priv->mac_addr, ETH_ALEN);
+	if (ret)
+		return ret;
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_PRE_ACTIVATE_REQ, 0,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
@@ -1137,7 +1172,7 @@ int wav500_umi_remove_vap(struct wav500_priv *priv, u8 vap_id)
 	return st ? -EIO : 0;
 }
 
-void wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id)
+int wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id)
 {
 	struct wav500_vif *vif =
 		(vap_id < WAV500_MAX_VAPS) ? priv->vifs[vap_id] : NULL;
@@ -1161,15 +1196,20 @@ void wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id)
 		vif->vap_activated = false;
 		vif->beacon_set = false;
 		vif->wmm_set = false;
-		memset(vif->key_valid, 0, sizeof(vif->key_valid));
 	}
 
 	if (was_added && priv->fw_ready && (!was_activated || rm_ret == 0))
 		db_ret = wav500_umi_vap_db_op(priv, vap_id, false);
 	if (vif && (!priv->fw_ready ||
 		    (!was_added) ||
-		    ((!was_activated || rm_ret == 0) && db_ret == 0)))
+		    ((!was_activated || rm_ret == 0) && db_ret == 0))) {
 		vif->vap_added = false;
+		memset(vif->key_valid, 0, sizeof(vif->key_valid));
+	}
+
+	if (!priv->fw_ready)
+		return 0;
+	return rm_ret ? rm_ret : db_ret;
 }
 
 int wav500_umi_calibrate(struct wav500_priv *priv, u8 ch, u8 width)
@@ -1991,7 +2031,18 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 	if (ret)
 		goto err_rollback;
 
-	WRITE_ONCE(priv->test_ap_active, true);
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->ind_lock, iflags);
+		if (!priv->fw_ready || priv->removing) {
+			spin_unlock_irqrestore(&priv->ind_lock, iflags);
+			ret = -EIO;
+			goto err_rollback;
+		}
+		WRITE_ONCE(priv->test_ap_active, true);
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
+	}
 	wav500_dma_enable_irqs(priv);
 	wav500_check_beacon_stats(priv);
 	return 0;
