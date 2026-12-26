@@ -427,6 +427,11 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	bool added_vap = false;
 	bool activated_vap = false;
 	bool turned_radio_on = false;
+	u32 prev_op_freq = priv->op_freq;
+	u8 prev_op_width = priv->op_width;
+	u32 prev_op_cf1 = priv->op_cf1;
+	bool prev_radar_enabled = priv->radar_enabled;
+	bool changed_chan = false;
 
 	if (!vif->vap_added) {
 		ret = wav500_umi_vap_db_op(priv, vif->vap_id, true);
@@ -472,11 +477,6 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 				READ_ONCE(priv->tx_power_offset));
 	}
 
-	u32 prev_op_freq = priv->op_freq;
-	u8 prev_op_width = priv->op_width;
-	u32 prev_op_cf1 = priv->op_cf1;
-	bool changed_chan = false;
-
 	if (need_chan_set) {
 		struct ieee80211_channel *ch_obj =
 			ieee80211_get_channel(priv->wiphy, freq);
@@ -494,13 +494,6 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		priv->op_freq = freq;
 		priv->op_width = width;
 		priv->op_cf1 = center_freq;
-		{
-			unsigned long iflags;
-
-			spin_lock_irqsave(&priv->ind_lock, iflags);
-			priv->chan_gen++;
-			spin_unlock_irqrestore(&priv->ind_lock, iflags);
-		}
 
 		if (ch_obj && (ch_obj->flags & IEEE80211_CHAN_RADAR)) {
 			if (!priv->radar_enabled)
@@ -540,10 +533,10 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		}
 		WRITE_ONCE(priv->test_ap_active, false);
 		vif->ap_started = true;
+		netif_carrier_on(dev);
 		spin_unlock_irqrestore(&priv->ind_lock, iflags);
 	}
 	wav500_dma_enable_irqs(priv);
-	netif_carrier_on(dev);
 	wav500_coc_start(priv);
 	return 0;
 
@@ -579,8 +572,11 @@ err_rollback:
 		priv->op_freq = 0;
 		priv->op_width = 0;
 		priv->op_cf1 = 0;
-		if (priv->fw_ready)
+		if (priv->fw_ready) {
+			if (priv->radar_enabled)
+				wav500_umi_enable_radar(priv, false);
 			wav500_umi_set_radio_mode(priv, false);
+		}
 	} else if (changed_chan && prev_op_freq && priv->fw_ready &&
 		   READ_ONCE(priv->radio_on)) {
 		if (wav500_umi_set_chan(priv, prev_op_freq, prev_op_width,
@@ -593,6 +589,8 @@ err_rollback:
 			priv->op_width = 0;
 			priv->op_cf1 = 0;
 		}
+		if (priv->radar_enabled != prev_radar_enabled && priv->fw_ready)
+			wav500_umi_enable_radar(priv, prev_radar_enabled);
 	}
 	return ret;
 }
@@ -655,10 +653,12 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	/* Tear down the VAP while the radio is still ON (before scan_finish or
 	 * RADIO_MODE(false) powers the radio down).
 	 */
-	if (wav500_umi_teardown_vap(priv, vif->vap_id))
+	int td_ret = wav500_umi_teardown_vap(priv, vif->vap_id);
+
+	if (td_ret)
 		dev_warn(&priv->pdev->dev,
-			 "stop_ap: VAP %u firmware teardown incomplete\n",
-			 vif->vap_id);
+			 "stop_ap: VAP %u firmware teardown incomplete: %d\n",
+			 vif->vap_id, td_ret);
 
 	if (!wav500_any_ap_started(priv)) {
 		priv->op_freq = 0;
@@ -674,7 +674,7 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 			}
 		}
 	}
-	return 0;
+	return td_ret;
 }
 
 static struct wireless_dev *
@@ -1992,24 +1992,24 @@ static void wav500_cac_abort_ndev(struct wav500_priv *priv,
 	 * move match_ndev into radar_cac_ndev before we unregister it.
 	 */
 	spin_lock_irqsave(&priv->ind_lock, flags);
-	if (match_ndev) {
-		if (priv->radar_cac_ndev == match_ndev) {
-			priv->radar_cac_ndev = NULL;
-			if (priv->radar_was_cac) {
-				priv->radar_was_cac = false;
-				priv->radar_cac_gen = 0;
-				priv->radar_is_radar = false;
-				priv->radar_pending = false;
-			}
+	if (priv->radar_was_cac &&
+	    (!match_ndev || priv->radar_cac_ndev == match_ndev)) {
+		if (priv->radar_cac_ndev && priv->radar_chandef.chan) {
+			was_active = true;
+			ndev = priv->radar_cac_ndev;
+			chandef = priv->radar_chandef;
+			link_id = priv->radar_cac_link_id;
 		}
+		priv->radar_cac_ndev = NULL;
+		priv->radar_was_cac = false;
+		priv->radar_cac_gen = 0;
+		priv->radar_is_radar = false;
+		priv->radar_pending = false;
+	} else if (match_ndev) {
+		if (priv->radar_cac_ndev == match_ndev)
+			priv->radar_cac_ndev = NULL;
 	} else {
 		priv->radar_cac_ndev = NULL;
-		if (priv->radar_was_cac) {
-			priv->radar_was_cac = false;
-			priv->radar_cac_gen = 0;
-			priv->radar_is_radar = false;
-			priv->radar_pending = false;
-		}
 	}
 	if (priv->cac_active &&
 	    (!match_ndev || priv->cac_ndev == match_ndev)) {
@@ -2143,6 +2143,11 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	bool added_vap = false;
 	bool activated_vap = false;
 	bool turned_radio_on = false;
+	u32 prev_op_freq = priv->op_freq;
+	u8 prev_op_width = priv->op_width;
+	u32 prev_op_cf1 = priv->op_cf1;
+	bool prev_radar_enabled = priv->radar_enabled;
+	bool changed_chan = false;
 
 	if (!priv->radio_on) {
 		if (!priv->pre_activated) {
@@ -2191,11 +2196,6 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 				READ_ONCE(priv->tx_power_offset));
 	}
 
-	u32 prev_op_freq = priv->op_freq;
-	u8 prev_op_width = priv->op_width;
-	u32 prev_op_cf1 = priv->op_cf1;
-	bool changed_chan = false;
-
 	wav500_umi_set_tpc_config(priv, chandef->chan->max_power ?: 20);
 	wav500_umi_set_tpc_gen5(priv, ch);
 
@@ -2207,13 +2207,6 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	priv->op_freq = freq;
 	priv->op_width = width;
 	priv->op_cf1 = center_freq;
-	{
-		unsigned long iflags;
-
-		spin_lock_irqsave(&priv->ind_lock, iflags);
-		priv->chan_gen++;
-		spin_unlock_irqrestore(&priv->ind_lock, iflags);
-	}
 
 	ret = wav500_umi_enable_radar(priv, true);
 	if (ret)
@@ -2272,8 +2265,11 @@ err_cac_rollback:
 		priv->op_freq = 0;
 		priv->op_width = 0;
 		priv->op_cf1 = 0;
-		if (priv->fw_ready)
+		if (priv->fw_ready) {
+			if (priv->radar_enabled)
+				wav500_umi_enable_radar(priv, false);
 			wav500_umi_set_radio_mode(priv, false);
+		}
 	} else if (changed_chan && prev_op_freq && priv->fw_ready &&
 		   READ_ONCE(priv->radio_on)) {
 		if (wav500_umi_set_chan(priv, prev_op_freq, prev_op_width,
@@ -2286,6 +2282,8 @@ err_cac_rollback:
 			priv->op_width = 0;
 			priv->op_cf1 = 0;
 		}
+		if (priv->radar_enabled != prev_radar_enabled && priv->fw_ready)
+			wav500_umi_enable_radar(priv, prev_radar_enabled);
 	}
 	return ret;
 }

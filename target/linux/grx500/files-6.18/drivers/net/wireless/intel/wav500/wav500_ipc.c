@@ -464,6 +464,7 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 				u16 cand = (priv->man_next_slot + k) % chi->man_req_bdr_cnt;
 
 				if (cand < WAV500_MAN_REQ_MAX_SLOTS &&
+				    priv->man_slot_inflight[cand] < U16_MAX &&
 				    priv->man_slot_quarantine_until[cand] &&
 				    time_after_eq(now, priv->man_slot_quarantine_until[cand])) {
 					slot_idx = cand;
@@ -1285,6 +1286,13 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 	}
 
 	WRITE_ONCE(priv->cur_freq, freq);
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->ind_lock, iflags);
+		priv->chan_gen++;
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
+	}
 	dev_info(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u radar=%u) cfm: status=%02x %02x\n",
 		 freq, pri_ch, low_ch, width, req[11], rsp[1], rsp[10]);
 	return 0;
