@@ -1578,7 +1578,8 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 		 request ? request->n_channels : 0);
 	if (!priv->fw_ready)
 		return -EBUSY;
-	if (priv->scanning || priv->cac_active || priv->csa_active)
+	if (priv->scanning || priv->cac_active || priv->csa_active ||
+	    READ_ONCE(priv->radar_pending))
 		return -EBUSY;
 	if (!request || !request->n_channels)
 		return -EINVAL;
