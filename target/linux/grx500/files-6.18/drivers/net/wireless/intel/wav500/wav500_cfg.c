@@ -494,10 +494,18 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		priv->op_freq = freq;
 		priv->op_width = width;
 		priv->op_cf1 = center_freq;
+	}
+
+	{
+		struct ieee80211_channel *ch_obj =
+			ieee80211_get_channel(priv->wiphy, freq);
 
 		if (ch_obj && (ch_obj->flags & IEEE80211_CHAN_RADAR)) {
-			if (!priv->radar_enabled)
-				wav500_umi_enable_radar(priv, true);
+			if (!priv->radar_enabled) {
+				ret = wav500_umi_enable_radar(priv, true);
+				if (ret)
+					goto err_rollback;
+			}
 		} else if (priv->radar_enabled) {
 			wav500_umi_enable_radar(priv, false);
 		}
@@ -529,6 +537,13 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		if (!priv->fw_ready || priv->removing) {
 			spin_unlock_irqrestore(&priv->ind_lock, iflags);
 			ret = -EIO;
+			goto err_rollback;
+		}
+		if (priv->radar_enabled && priv->radar_pending &&
+		    priv->radar_is_radar &&
+		    priv->radar_chan_gen == priv->chan_gen) {
+			spin_unlock_irqrestore(&priv->ind_lock, iflags);
+			ret = -EBUSY;
 			goto err_rollback;
 		}
 		WRITE_ONCE(priv->test_ap_active, false);
@@ -1788,8 +1803,18 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 	priv->op_cf1 = cf1;
 
 	if (chandef.chan->flags & IEEE80211_CHAN_RADAR) {
-		if (!priv->radar_enabled)
-			wav500_umi_enable_radar(priv, true);
+		if (!priv->radar_enabled) {
+			ret = wav500_umi_enable_radar(priv, true);
+			if (ret) {
+				dev_err(&priv->pdev->dev,
+					"csa: ENABLE_RADAR(true) failed on DFS %uMHz: %d\n",
+					freq, ret);
+				priv->csa_active = false;
+				priv->csa_ndev = NULL;
+				wav500_csa_free_beacon(priv);
+				return;
+			}
+		}
 	} else if (priv->radar_enabled) {
 		wav500_umi_enable_radar(priv, false);
 	}
@@ -2219,6 +2244,12 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 		if (!priv->fw_ready || priv->removing) {
 			spin_unlock_irqrestore(&priv->ind_lock, flags);
 			ret = -EIO;
+			goto err_cac_rollback;
+		}
+		if (priv->radar_pending && priv->radar_is_radar &&
+		    priv->radar_chan_gen == priv->chan_gen) {
+			spin_unlock_irqrestore(&priv->ind_lock, flags);
+			ret = -EBUSY;
 			goto err_cac_rollback;
 		}
 		priv->cac_gen++;
