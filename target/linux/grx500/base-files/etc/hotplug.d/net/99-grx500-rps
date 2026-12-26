@@ -10,12 +10,22 @@ add|move) ;;
 *) exit 0 ;;
 esac
 [ "$INTERFACE" = lo ] && exit 0
+
+case "$INTERFACE" in
+	cbm0|cbm1)
+		[ -w "/sys/class/net/$INTERFACE/napi_defer_hard_irqs" ] && \
+			echo 1 > "/sys/class/net/$INTERFACE/napi_defer_hard_irqs" 2>/dev/null
+		[ -w "/sys/class/net/$INTERFACE/gro_flush_timeout" ] && \
+			echo 20000 > "/sys/class/net/$INTERFACE/gro_flush_timeout" 2>/dev/null
+		;;
+esac
+
 [ "$(uci -q get network.@globals[0].packet_steering)" = "0" ] && exit 0
 
 case "$INTERFACE" in
-	phy1*|wlan1*) mask=b ;;
+	phy1*|wlan1*) mask=2 ;;
 	phy0*|wlan0*) mask=8 ;;
-	*)            mask=a ;;
+	*)            mask=8 ;;
 esac
 
 for q in /sys/class/net/"$INTERFACE"/queues/rx-*; do
