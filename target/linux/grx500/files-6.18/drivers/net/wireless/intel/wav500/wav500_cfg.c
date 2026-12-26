@@ -1576,11 +1576,19 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 		 "scan op: enter fw_ready=%d scanning=%d cac=%d n_ch=%u\n",
 		 priv->fw_ready, priv->scanning, priv->cac_active,
 		 request ? request->n_channels : 0);
-	if (!priv->fw_ready)
+	if (priv->scanning || priv->csa_active)
 		return -EBUSY;
-	if (priv->scanning || priv->cac_active || priv->csa_active ||
-	    READ_ONCE(priv->radar_pending))
-		return -EBUSY;
+	{
+		unsigned long iflags;
+		bool busy;
+
+		spin_lock_irqsave(&priv->ind_lock, iflags);
+		busy = !priv->fw_ready || priv->removing ||
+		       priv->cac_active || priv->radar_pending;
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
+		if (busy)
+			return -EBUSY;
+	}
 	if (!request || !request->n_channels)
 		return -EINVAL;
 
