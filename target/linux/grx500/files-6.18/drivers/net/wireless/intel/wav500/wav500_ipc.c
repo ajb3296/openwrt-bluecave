@@ -1271,6 +1271,18 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 		req[11] = 1;
 	req[14] = 1; /* chan switch type: normal */
 
+	/* Bump chan_gen before sending SET_CHAN so any prior-channel radar
+	 * indication is invalidated immediately and any new-channel radar
+	 * arriving before the SET_CHAN CFM carries the new generation.
+	 */
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->ind_lock, iflags);
+		priv->chan_gen++;
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
+	}
+
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_CHAN_REQ, 0,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
 	if (ret) {
@@ -1286,13 +1298,6 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 	}
 
 	WRITE_ONCE(priv->cur_freq, freq);
-	{
-		unsigned long iflags;
-
-		spin_lock_irqsave(&priv->ind_lock, iflags);
-		priv->chan_gen++;
-		spin_unlock_irqrestore(&priv->ind_lock, iflags);
-	}
 	dev_info(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u radar=%u) cfm: status=%02x %02x\n",
 		 freq, pri_ch, low_ch, width, req[11], rsp[1], rsp[10]);
 	return 0;

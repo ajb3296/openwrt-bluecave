@@ -432,6 +432,7 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	u32 prev_op_cf1 = priv->op_cf1;
 	bool prev_radar_enabled = priv->radar_enabled;
 	bool changed_chan = false;
+	bool radar_detected = false;
 
 	if (!vif->vap_added) {
 		ret = wav500_umi_vap_db_op(priv, vif->vap_id, true);
@@ -542,6 +543,9 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		if (priv->radar_enabled && priv->radar_pending &&
 		    priv->radar_is_radar &&
 		    priv->radar_chan_gen == priv->chan_gen) {
+			priv->radar_pending = false;
+			priv->radar_is_radar = false;
+			radar_detected = true;
 			spin_unlock_irqrestore(&priv->ind_lock, iflags);
 			ret = -EBUSY;
 			goto err_rollback;
@@ -607,6 +611,8 @@ err_rollback:
 		if (priv->radar_enabled != prev_radar_enabled && priv->fw_ready)
 			wav500_umi_enable_radar(priv, prev_radar_enabled);
 	}
+	if (radar_detected && settings->chandef.chan)
+		cfg80211_radar_event(priv->wiphy, &settings->chandef, GFP_KERNEL);
 	return ret;
 }
 
@@ -1766,6 +1772,11 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 	struct wav500_priv *priv =
 		container_of(dwork, struct wav500_priv, csa_work);
 	struct cfg80211_chan_def chandef = priv->csa_chandef;
+	u32 prev_op_freq = priv->op_freq;
+	u8 prev_op_width = priv->op_width;
+	u32 prev_op_cf1 = priv->op_cf1;
+	bool prev_radar_enabled = priv->radar_enabled;
+	bool radar_detected = false;
 	u32 freq, cf1;
 	u8 width, ch;
 	int pwr_dbm, ret, v;
@@ -1809,14 +1820,31 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 				dev_err(&priv->pdev->dev,
 					"csa: ENABLE_RADAR(true) failed on DFS %uMHz: %d\n",
 					freq, ret);
-				priv->csa_active = false;
-				priv->csa_ndev = NULL;
-				wav500_csa_free_beacon(priv);
-				return;
+				goto err_csa_rollback;
 			}
 		}
 	} else if (priv->radar_enabled) {
 		wav500_umi_enable_radar(priv, false);
+	}
+
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->ind_lock, iflags);
+		if (!priv->fw_ready || priv->removing) {
+			spin_unlock_irqrestore(&priv->ind_lock, iflags);
+			goto err_csa_rollback;
+		}
+		if (priv->radar_enabled && priv->radar_pending &&
+		    priv->radar_is_radar &&
+		    priv->radar_chan_gen == priv->chan_gen) {
+			priv->radar_pending = false;
+			priv->radar_is_radar = false;
+			radar_detected = true;
+			spin_unlock_irqrestore(&priv->ind_lock, iflags);
+			goto err_csa_rollback;
+		}
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
 	}
 
 	priv->csa_active = false;
@@ -1853,6 +1881,28 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 			cfg80211_ch_switch_notify(ndev, &chandef, link_id);
 		}
 	}
+	return;
+
+err_csa_rollback:
+	if (prev_op_freq && priv->fw_ready && READ_ONCE(priv->radio_on)) {
+		if (wav500_umi_set_chan(priv, prev_op_freq, prev_op_width,
+					prev_op_cf1) == 0) {
+			priv->op_freq = prev_op_freq;
+			priv->op_width = prev_op_width;
+			priv->op_cf1 = prev_op_cf1;
+		} else {
+			priv->op_freq = 0;
+			priv->op_width = 0;
+			priv->op_cf1 = 0;
+		}
+		if (priv->radar_enabled != prev_radar_enabled && priv->fw_ready)
+			wav500_umi_enable_radar(priv, prev_radar_enabled);
+	}
+	priv->csa_active = false;
+	priv->csa_ndev = NULL;
+	wav500_csa_free_beacon(priv);
+	if (radar_detected)
+		cfg80211_radar_event(priv->wiphy, &chandef, GFP_KERNEL);
 }
 
 static int wav500_cfg_channel_switch(struct wiphy *wiphy,
@@ -2173,6 +2223,7 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	u32 prev_op_cf1 = priv->op_cf1;
 	bool prev_radar_enabled = priv->radar_enabled;
 	bool changed_chan = false;
+	bool radar_detected = false;
 
 	if (!priv->radio_on) {
 		if (!priv->pre_activated) {
@@ -2248,6 +2299,9 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 		}
 		if (priv->radar_pending && priv->radar_is_radar &&
 		    priv->radar_chan_gen == priv->chan_gen) {
+			priv->radar_pending = false;
+			priv->radar_is_radar = false;
+			radar_detected = true;
 			spin_unlock_irqrestore(&priv->ind_lock, flags);
 			ret = -EBUSY;
 			goto err_cac_rollback;
@@ -2316,6 +2370,8 @@ err_cac_rollback:
 		if (priv->radar_enabled != prev_radar_enabled && priv->fw_ready)
 			wav500_umi_enable_radar(priv, prev_radar_enabled);
 	}
+	if (radar_detected)
+		cfg80211_radar_event(priv->wiphy, chandef, GFP_KERNEL);
 	return ret;
 }
 
