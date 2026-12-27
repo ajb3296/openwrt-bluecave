@@ -143,6 +143,27 @@
 #define WAV500_UMI_ENABLE_RADAR_IND_REQ	0x045d
 #define WAV500_UMI_MAN_SET_TX_PWR_LIM	0x045f
 #define WAV500_UMI_MAN_GET_STATS_DATA	0x0460
+#define WAV500_UMI_MAN_SET_RADAR_RSSI_TH_REQ	0x0469
+#define WAV500_UMI_MAN_SET_MAX_MPDU_LEN_REQ	0x046b
+#define WAV500_UMI_MAN_BF_MODE_CFG_REQ	0x046c
+#define WAV500_UMI_MAN_SLOW_PROBING_MASK_REQ	0x0475
+#define WAV500_UMI_MAN_SET_TXOP_CONFIG_REQ	0x0476
+
+/* Beamforming modes for WAV500_UMI_MAN_BF_MODE_CFG_REQ (0x046c) */
+#define WAV500_BF_MODE_AUTO		0xff
+
+/* Vendor 46630 radio tuning defaults (rc / WiFi_data.xml) */
+#define WAV500_SLOW_PROBING_MASK_DEFAULT	0x3e
+#define WAV500_MAX_MPDU_LEN_DEFAULT		7000
+#define WAV500_RADAR_RSSI_TH_DEFAULT		(-70)
+#define WAV500_TXOP_STA_ALL			255
+#define WAV500_TXOP_MODE_DISABLED		0
+#define WAV500_TXOP_MODE_FORCED			1
+#define WAV500_TXOP_MODE_DYNAMIC		2
+
+/* Vendor mtlk_pdb_initial_values_pcieg5_wrx500 calibration masks (WRX500/514) */
+#define WAV500_OFFLINE_CAL_MASK		0x00001788
+#define WAV500_ONLINE_CAL_MASK		0x00000708
 
 /* FW -> host indication: radar detected (payload: channel, radar_type) */
 #define WAV500_UMI_IND_RADAR_DETECTED	0x332b

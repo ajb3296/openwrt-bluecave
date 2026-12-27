@@ -419,7 +419,8 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 			return ret;
 	}
 	if (!priv->hdk_configured) {
-		ret = wav500_umi_hdk_config(priv, 0, 0x000003ff, 0x000000ff);
+		ret = wav500_umi_hdk_config(priv, 0, WAV500_OFFLINE_CAL_MASK,
+					    WAV500_ONLINE_CAL_MASK);
 		if (ret)
 			return ret;
 	}
@@ -462,20 +463,27 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		msleep(200);
 
 		if (!priv->calibrated) {
-			ret = wav500_umi_calibrate(priv, ch, width);
+			ret = wav500_umi_calibrate_all(priv);
 			if (ret)
 				goto err_rollback;
-
-			WRITE_ONCE(priv->radio_on, true);
-			priv->calibrated = true;
-		} else {
-			WRITE_ONCE(priv->radio_on, true);
 		}
+
+		WRITE_ONCE(priv->radio_on, true);
 		wav500_umi_set_antennas(priv, priv->cur_tx_ant ?: 0x0f,
 					priv->cur_rx_ant ?: 0x0f);
 		if (READ_ONCE(priv->tx_power_offset))
 			wav500_umi_set_tx_power_offset(priv,
 				READ_ONCE(priv->tx_power_offset));
+	}
+	if (!priv->bf_configured) {
+		ret = wav500_umi_set_bf_mode(priv, WAV500_BF_MODE_AUTO);
+		if (ret)
+			goto err_rollback;
+	}
+	if (!priv->radio_tuned) {
+		ret = wav500_umi_apply_radio_tuning(priv);
+		if (ret)
+			goto err_rollback;
 	}
 
 	if (need_chan_set) {
@@ -530,6 +538,16 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	ret = wav500_umi_set_bss(priv, vif->vap_id);
 	if (ret)
 		goto err_rollback;
+
+	if (!priv->txop_configured) {
+		u32 txop_mode = priv->is_5ghz ? WAV500_TXOP_MODE_FORCED :
+						WAV500_TXOP_MODE_DYNAMIC;
+
+		ret = wav500_umi_set_txop_config(priv, WAV500_TXOP_STA_ALL,
+						 txop_mode);
+		if (ret)
+			goto err_rollback;
+	}
 
 	{
 		unsigned long iflags;
@@ -1598,8 +1616,6 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 	 */
 	if (!priv->radio_on) {
 		const u8 *mac;
-		u8 ch0 = (u8)ieee80211_frequency_to_channel(
-					request->channels[0]->center_freq);
 
 		svif = (request->wdev && request->wdev->netdev) ?
 		       netdev_priv(request->wdev->netdev) :
@@ -1613,7 +1629,9 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 				return ret;
 		}
 		if (!priv->hdk_configured) {
-			ret = wav500_umi_hdk_config(priv, 0, 0x000003ff, 0x000000ff);
+			ret = wav500_umi_hdk_config(priv, 0,
+						    WAV500_OFFLINE_CAL_MASK,
+						    WAV500_ONLINE_CAL_MASK);
 			if (ret)
 				return ret;
 		}
@@ -1636,14 +1654,11 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 		turned_radio_on = true;
 		msleep(200);
 		if (!priv->calibrated) {
-			ret = wav500_umi_calibrate(priv, ch0, 0);
+			ret = wav500_umi_calibrate_all(priv);
 			if (ret)
 				goto err_scan_rollback;
-			WRITE_ONCE(priv->radio_on, true);
-			priv->calibrated = true;
-		} else {
-			WRITE_ONCE(priv->radio_on, true);
 		}
+		WRITE_ONCE(priv->radio_on, true);
 		wav500_umi_set_antennas(priv, priv->cur_tx_ant ?: 0x0f,
 					priv->cur_rx_ant ?: 0x0f);
 		if (READ_ONCE(priv->tx_power_offset))
@@ -2181,7 +2196,7 @@ void wav500_radar_work(struct work_struct *w)
 		struct ieee80211_channel *ch =
 			ieee80211_get_channel(priv->wiphy, priv->op_freq);
 
-		if (ch) {
+		if (ch && (ch->flags & IEEE80211_CHAN_RADAR)) {
 			chandef.chan = ch;
 			chandef.width =
 				priv->op_width == 2 ? NL80211_CHAN_WIDTH_80 :
@@ -2196,7 +2211,8 @@ void wav500_radar_work(struct work_struct *w)
 		cfg80211_cac_event(cac_ndev, &chandef,
 				   NL80211_RADAR_CAC_ABORTED,
 				   GFP_KERNEL, cac_link_id);
-	if (is_radar && chan_valid && READ_ONCE(priv->fw_ready) && have_chandef)
+	if (is_radar && chan_valid && READ_ONCE(priv->fw_ready) &&
+	    have_chandef && (chandef.chan->flags & IEEE80211_CHAN_RADAR))
 		cfg80211_radar_event(priv->wiphy, &chandef, GFP_KERNEL);
 	wiphy_unlock(priv->wiphy);
 }
@@ -2256,7 +2272,8 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 		}
 		if (!priv->hdk_configured) {
 			ret = wav500_umi_hdk_config(priv, 0,
-						    0x000003ff, 0x000000ff);
+						    WAV500_OFFLINE_CAL_MASK,
+						    WAV500_ONLINE_CAL_MASK);
 			if (ret)
 				return ret;
 		}
@@ -2280,19 +2297,26 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 		turned_radio_on = true;
 		msleep(200);
 		if (!priv->calibrated) {
-			ret = wav500_umi_calibrate(priv, ch, width);
+			ret = wav500_umi_calibrate_all(priv);
 			if (ret)
 				goto err_cac_rollback;
-			WRITE_ONCE(priv->radio_on, true);
-			priv->calibrated = true;
-		} else {
-			WRITE_ONCE(priv->radio_on, true);
 		}
+		WRITE_ONCE(priv->radio_on, true);
 		wav500_umi_set_antennas(priv, priv->cur_tx_ant ?: 0x0f,
 					priv->cur_rx_ant ?: 0x0f);
 		if (READ_ONCE(priv->tx_power_offset))
 			wav500_umi_set_tx_power_offset(priv,
 				READ_ONCE(priv->tx_power_offset));
+	}
+	if (!priv->bf_configured) {
+		ret = wav500_umi_set_bf_mode(priv, WAV500_BF_MODE_AUTO);
+		if (ret)
+			goto err_cac_rollback;
+	}
+	if (!priv->radio_tuned) {
+		ret = wav500_umi_apply_radio_tuning(priv);
+		if (ret)
+			goto err_cac_rollback;
 	}
 
 	wav500_umi_set_tpc_config(priv, chandef->chan->max_power ?: 20);

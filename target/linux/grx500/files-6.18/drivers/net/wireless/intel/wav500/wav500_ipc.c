@@ -288,10 +288,16 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				priv->op_width = 0;
 				priv->op_cf1 = 0;
 				WRITE_ONCE(priv->cur_freq, 0);
+				WRITE_ONCE(priv->cur_width, 0);
+				WRITE_ONCE(priv->cur_cf1, 0);
 				WRITE_ONCE(priv->test_ap_active, false);
 				priv->hdk_configured = false;
+				priv->bf_configured = false;
+				priv->radio_tuned = false;
+				priv->txop_configured = false;
 				priv->calibrated = false;
-				priv->radar_enabled = false;
+				priv->cal_done_mask = 0;
+				WRITE_ONCE(priv->radar_enabled, false);
 				if (priv->cac_active && priv->cac_chandef.chan) {
 					priv->cac_active = false;
 					priv->radar_was_cac = true;
@@ -357,31 +363,64 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 			} else if (ind_id == WAV500_UMI_IND_RADAR_DETECTED) {
 				u8 chan = p0 & 0xff;
 				u8 rtype = (p0 >> 8) & 0xff;
+				u32 pri_f = 0, cf1 = 0;
+				u8 w = 0;
+				bool dfs_ok = false, chan_ok = false;
 
-				dev_info(dev, "RADAR detected ch=%u type=%u\n",
-					 chan, rtype);
-				/* Defer cancel_delayed_work() and cfg80211 radar/CAC
-				 * notifications to radar_work so we never call external
-				 * cfg80211 APIs while holding hardirq ind_lock/man_lock.
-				 */
 				if (priv->cac_active && priv->cac_chandef.chan) {
-					priv->cac_active = false;
-					priv->radar_was_cac = true;
-					priv->radar_cac_gen = priv->cac_gen;
-					priv->radar_cac_ndev = priv->cac_ndev;
-					priv->radar_cac_link_id = priv->cac_link_id;
-					priv->cac_ndev = NULL;
-					priv->radar_chandef = priv->cac_chandef;
-				} else if (!priv->radar_pending) {
-					priv->radar_was_cac = false;
-					priv->radar_cac_gen = 0;
-					priv->radar_cac_ndev = NULL;
+					pri_f = priv->cac_chandef.chan->center_freq;
+					cf1 = priv->cac_chandef.center_freq1 ?: pri_f;
+					w = priv->cac_chandef.width == NL80211_CHAN_WIDTH_80 ? 2 :
+					    priv->cac_chandef.width == NL80211_CHAN_WIDTH_40 ? 1 : 0;
+					dfs_ok = !!(priv->cac_chandef.chan->flags &
+						    IEEE80211_CHAN_RADAR);
+				} else if (READ_ONCE(priv->radar_enabled)) {
+					pri_f = READ_ONCE(priv->cur_freq);
+					cf1 = READ_ONCE(priv->cur_cf1) ?: pri_f;
+					w = READ_ONCE(priv->cur_width);
+					dfs_ok = priv->is_5ghz && pri_f != 0;
 				}
-				priv->radar_is_radar = true;
-				priv->radar_chan_gen = priv->chan_gen;
-				priv->radar_pending = true;
-				if (!priv->removing)
-					schedule_work(&priv->radar_work);
+
+				if (dfs_ok && chan >= 36 && chan <= 177) {
+					u32 ind_f = 5000U + (u32)chan * 5U;
+					u32 bw_half = (w == 2) ? 40U :
+						      (w == 1) ? 20U : 10U;
+
+					chan_ok = (ind_f == pri_f) ||
+						  (cf1 >= bw_half &&
+						   ind_f >= cf1 - bw_half + 10U &&
+						   ind_f <= cf1 + bw_half - 10U);
+				}
+
+				if (!dfs_ok || !chan_ok) {
+					dev_dbg(dev, "RADAR ignored ch=%u type=%u (dfs=%d cur=%u cf1=%u w=%u)\n",
+						chan, rtype, dfs_ok, pri_f, cf1, w);
+				} else {
+					dev_info(dev, "RADAR detected ch=%u type=%u\n",
+						 chan, rtype);
+					/* Defer cancel_delayed_work() and cfg80211 radar/CAC
+					 * notifications to radar_work so we never call external
+					 * cfg80211 APIs while holding hardirq ind_lock/man_lock.
+					 */
+					if (priv->cac_active && priv->cac_chandef.chan) {
+						priv->cac_active = false;
+						priv->radar_was_cac = true;
+						priv->radar_cac_gen = priv->cac_gen;
+						priv->radar_cac_ndev = priv->cac_ndev;
+						priv->radar_cac_link_id = priv->cac_link_id;
+						priv->cac_ndev = NULL;
+						priv->radar_chandef = priv->cac_chandef;
+					} else if (!priv->radar_pending) {
+						priv->radar_was_cac = false;
+						priv->radar_cac_gen = 0;
+						priv->radar_cac_ndev = NULL;
+					}
+					priv->radar_is_radar = true;
+					priv->radar_chan_gen = priv->chan_gen;
+					priv->radar_pending = true;
+					if (!priv->removing)
+						schedule_work(&priv->radar_work);
+				}
 			} else if (ind_id != 0x332a) {
 				dev_dbg(dev, "MAN_IND rx: idx=%u msg_id=0x%04x p0=0x%08x p1=0x%08x\n",
 					idx, ind_id, p0, p1);
@@ -1045,11 +1084,11 @@ int wav500_umi_hdk_config(struct wav500_priv *priv, u8 ch_mode,
 	/* 0x08: max TX antennas (4), 0x09: max RX antennas (4) */
 	req[8] = 4;
 	req[9] = 4;
-	/* 0x0a..0x0b: EEPROM version (5), 0x0c..0x0d: TPC points */
+	/* 0x0a..0x0b: EEPROM version (5), 0x0c..0x0d: TPCv4 points (0 on Gen5) */
 	req[10] = 5;
 	req[11] = 0;
-	req[12] = 2;
-	req[13] = 2;
+	req[12] = 0;
+	req[13] = 0;
 	/* 0x0e: band (0 = 5GHz, 1 = 2.4GHz) */
 	req[14] = priv->is_5ghz ? 0 : 1;
 	put_unaligned_le32(offline_mask, &req[16]);
@@ -1085,8 +1124,15 @@ int wav500_umi_set_radio_mode(struct wav500_priv *priv, bool enable)
 	u8 rsp[4] = { };
 	int ret;
 
-	if (!enable)
+	if (!enable) {
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->ind_lock, iflags);
 		WRITE_ONCE(priv->cur_freq, 0);
+		WRITE_ONCE(priv->cur_width, 0);
+		WRITE_ONCE(priv->cur_cf1, 0);
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
+	}
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_RADIO_MODE_REQ, 0,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
@@ -1213,7 +1259,8 @@ int wav500_umi_teardown_vap(struct wav500_priv *priv, u8 vap_id)
 	return rm_ret ? rm_ret : db_ret;
 }
 
-int wav500_umi_calibrate(struct wav500_priv *priv, u8 ch, u8 width)
+static int wav500_umi_calibrate_batch(struct wav500_priv *priv,
+				      const u8 *chans, u8 num_chans, u8 width)
 {
 	struct device *dev = &priv->pdev->dev;
 	u8 req[0x2c] = { };
@@ -1221,21 +1268,273 @@ int wav500_umi_calibrate(struct wav500_priv *priv, u8 ch, u8 width)
 	u32 status;
 	int ret;
 
-	req[8] = ch;
-	req[0x28] = 1; /* num_chans = 1 */
+	if (!chans || !num_chans || num_chans > 32)
+		return -EINVAL;
+
+	memcpy(&req[8], chans, num_chans);
+	req[0x28] = num_chans;
 	req[0x29] = width;
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_CALIBRATE_REQ, 0,
 				      req, sizeof(req), rsp, sizeof(rsp), 20000);
 	if (ret) {
-		dev_err(dev, "UMI CALIBRATE(ch=%u w=%u) failed: %d\n",
-			ch, width, ret);
+		dev_err(dev, "UMI CALIBRATE(n=%u ch0=%u w=%u) failed: %d\n",
+			num_chans, chans[0], width, ret);
 		return ret;
 	}
 	status = get_unaligned_le32(&rsp[4]);
-	dev_info(dev, "UMI CALIBRATE(ch=%u w=%u) cfm: status=0x%08x\n",
-		 ch, width, status);
+	dev_info(dev, "UMI CALIBRATE(n=%u ch0=%u w=%u) cfm: status=0x%08x\n",
+		 num_chans, chans[0], width, status);
 	return status ? -EIO : 0;
+}
+
+int wav500_umi_calibrate(struct wav500_priv *priv, u8 ch, u8 width)
+{
+	return wav500_umi_calibrate_batch(priv, &ch, 1, width);
+}
+
+static bool wav500_chan_enabled(struct wiphy *wiphy, enum nl80211_band band,
+				u8 ch_num)
+{
+	int freq = ieee80211_channel_to_frequency(ch_num, band);
+	struct ieee80211_channel *c;
+
+	if (!wiphy || !freq)
+		return false;
+	c = ieee80211_get_channel(wiphy, freq);
+	return c && !(c->flags & IEEE80211_CHAN_DISABLED);
+}
+
+/*
+ * Run cold offline calibration across all enabled channels and channel
+ * widths (20/40/80 MHz on 5GHz, 20/40 MHz on 2.4GHz) in one pass BEFORE the
+ * first SET_CHAN, matching vendor mtlk.ko do_calibrations(). Channels are
+ * dynamically filtered against wiphy regulatory flags, and completed widths
+ * are tracked in priv->cal_done_mask so partial-failure retries do not resend
+ * already-completed batches. The firmware caches all per-(channel, width)
+ * calibration records in priv->cal_buf and loads them on each SET_CHAN;
+ * calling CALIBRATE again after SET_CHAN trips MAC_FATAL (GroupID=29
+ * FileID=23 Line=1435, p0=4).
+ */
+int wav500_umi_calibrate_all(struct wav500_priv *priv)
+{
+	static const u8 ch5_40[] = {
+		36, 44, 52, 60, 100, 108, 116, 124, 132, 140, 149, 157,
+	};
+	static const u8 ch5_80[] = {
+		36, 52, 100, 116, 132, 149,
+	};
+	static const u8 ch2_40[] = {
+		1, 2, 3, 4, 5, 6, 7, 8, 9,
+	};
+	enum nl80211_band band = priv->is_5ghz ? NL80211_BAND_5GHZ :
+						 NL80211_BAND_2GHZ;
+	struct ieee80211_supported_band *sband = priv->wiphy ?
+						 priv->wiphy->bands[band] : NULL;
+	u8 list[32];
+	u8 n;
+	int i, ret;
+
+	if (priv->calibrated)
+		return 0;
+	if (!sband)
+		return -ENODEV;
+
+	/* Width 0 (20 MHz): all non-disabled channels in wiphy band */
+	if (!(priv->cal_done_mask & BIT(0))) {
+		n = 0;
+		if (sband) {
+			for (i = 0; i < sband->n_channels && n < sizeof(list); i++) {
+				struct ieee80211_channel *c = &sband->channels[i];
+				int ch_num;
+
+				if (c->flags & IEEE80211_CHAN_DISABLED)
+					continue;
+				ch_num = ieee80211_frequency_to_channel(c->center_freq);
+				if (ch_num > 0 && ch_num <= 255)
+					list[n++] = (u8)ch_num;
+			}
+		}
+		if (n) {
+			ret = wav500_umi_calibrate_batch(priv, list, n, 0);
+			if (ret)
+				return ret;
+		}
+		priv->cal_done_mask |= BIT(0);
+	}
+
+	/* Width 1 (40 MHz): vendor low_chan_40 filtered by both 20 MHz sub-channels */
+	if (!(priv->cal_done_mask & BIT(1))) {
+		const u8 *tbl = priv->is_5ghz ? ch5_40 : ch2_40;
+		size_t tbl_len = priv->is_5ghz ? sizeof(ch5_40) : sizeof(ch2_40);
+
+		n = 0;
+		for (i = 0; i < tbl_len && n < sizeof(list); i++) {
+			u8 lo = tbl[i];
+
+			if (wav500_chan_enabled(priv->wiphy, band, lo) &&
+			    wav500_chan_enabled(priv->wiphy, band, lo + 4))
+				list[n++] = lo;
+		}
+		if (n) {
+			ret = wav500_umi_calibrate_batch(priv, list, n, 1);
+			if (ret)
+				return ret;
+		}
+		priv->cal_done_mask |= BIT(1);
+	}
+
+	/* Width 2 (80 MHz, 5GHz only): vendor low_chan_80 filtered by all 4 sub-channels */
+	if (priv->is_5ghz && !(priv->cal_done_mask & BIT(2))) {
+		n = 0;
+		for (i = 0; i < sizeof(ch5_80) && n < sizeof(list); i++) {
+			u8 lo = ch5_80[i];
+
+			if (wav500_chan_enabled(priv->wiphy, band, lo) &&
+			    wav500_chan_enabled(priv->wiphy, band, lo + 4) &&
+			    wav500_chan_enabled(priv->wiphy, band, lo + 8) &&
+			    wav500_chan_enabled(priv->wiphy, band, lo + 12))
+				list[n++] = lo;
+		}
+		if (n) {
+			ret = wav500_umi_calibrate_batch(priv, list, n, 2);
+			if (ret)
+				return ret;
+		}
+		priv->cal_done_mask |= BIT(2);
+	}
+
+	WRITE_ONCE(priv->calibrated, true);
+	return 0;
+}
+
+int wav500_umi_set_bf_mode(struct wav500_priv *priv, u8 bf_mode)
+{
+	struct device *dev = &priv->pdev->dev;
+	u8 req[4] = { bf_mode, 0, 0, 0 };
+	u8 rsp[4] = { };
+	int ret;
+
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_BF_MODE_CFG_REQ, 0,
+				      req, sizeof(req), rsp, sizeof(rsp), 5000);
+	if (ret) {
+		dev_warn(dev, "UMI BF_MODE_CFG(0x%02x) failed: %d\n",
+			 bf_mode, ret);
+		return ret;
+	}
+	dev_info(dev, "UMI BF_MODE_CFG(0x%02x) cfm: ok\n", bf_mode);
+	priv->bf_configured = true;
+	return 0;
+}
+
+int wav500_umi_set_max_mpdu_len(struct wav500_priv *priv, u32 max_len)
+{
+	struct device *dev = &priv->pdev->dev;
+	u8 req[4] = { };
+	u8 rsp[4] = { };
+	int ret;
+
+	put_unaligned_le32(max_len, req);
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_MAX_MPDU_LEN_REQ,
+				      0, req, sizeof(req), rsp, sizeof(rsp),
+				      5000);
+	if (ret) {
+		dev_warn(dev, "UMI SET_MAX_MPDU_LEN(%u) failed: %d\n",
+			 max_len, ret);
+		return ret;
+	}
+	dev_info(dev, "UMI SET_MAX_MPDU_LEN(%u) cfm: ok\n", max_len);
+	return 0;
+}
+
+int wav500_umi_set_slow_probing_mask(struct wav500_priv *priv, u8 mask)
+{
+	struct device *dev = &priv->pdev->dev;
+	u8 req[4] = { mask, 0, 0, 0 };
+	u8 rsp[4] = { };
+	int ret;
+
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SLOW_PROBING_MASK_REQ,
+				      0, req, 1, rsp, sizeof(rsp), 5000);
+	if (ret) {
+		dev_warn(dev, "UMI SLOW_PROBING_MASK(0x%02x) failed: %d\n",
+			 mask, ret);
+		return ret;
+	}
+	dev_info(dev, "UMI SLOW_PROBING_MASK(0x%02x) cfm: ok\n", mask);
+	return 0;
+}
+
+int wav500_umi_set_radar_rssi_th(struct wav500_priv *priv, s32 rssi_dbm)
+{
+	struct device *dev = &priv->pdev->dev;
+	u8 req[4] = { };
+	u8 rsp[4] = { };
+	int ret;
+
+	if (!priv->is_5ghz)
+		return 0;
+	rssi_dbm = clamp(rssi_dbm, -128, 0);
+	put_unaligned_le32((u32)rssi_dbm, req);
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_RADAR_RSSI_TH_REQ,
+				      0, req, sizeof(req), rsp, sizeof(rsp),
+				      5000);
+	if (ret) {
+		dev_warn(dev, "UMI SET_RADAR_RSSI_TH(%d) failed: %d\n",
+			 rssi_dbm, ret);
+		return ret;
+	}
+	dev_info(dev, "UMI SET_RADAR_RSSI_TH(%d dBm) cfm: ok\n", rssi_dbm);
+	return 0;
+}
+
+int wav500_umi_set_txop_config(struct wav500_priv *priv, u32 sta_id, u32 mode)
+{
+	struct device *dev = &priv->pdev->dev;
+	u8 req[8] = { };
+	u8 rsp[8] = { };
+	int ret;
+
+	if (sta_id > 255 || mode > WAV500_TXOP_MODE_DYNAMIC)
+		return -EINVAL;
+	put_unaligned_le32(sta_id, &req[0]);
+	put_unaligned_le32(mode, &req[4]);
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_TXOP_CONFIG_REQ,
+				      0, req, sizeof(req), rsp, sizeof(rsp),
+				      5000);
+	if (ret) {
+		dev_warn(dev, "UMI SET_TXOP_CONFIG(sta=%u mode=%u) failed: %d\n",
+			 sta_id, mode, ret);
+		return ret;
+	}
+	dev_info(dev, "UMI SET_TXOP_CONFIG(sta=%u mode=%u) cfm: ok\n",
+		 sta_id, mode);
+	priv->txop_configured = true;
+	return 0;
+}
+
+int wav500_umi_apply_radio_tuning(struct wav500_priv *priv)
+{
+	int ret;
+
+	if (priv->radio_tuned)
+		return 0;
+
+	ret = wav500_umi_set_max_mpdu_len(priv, WAV500_MAX_MPDU_LEN_DEFAULT);
+	if (ret)
+		return ret;
+	ret = wav500_umi_set_slow_probing_mask(priv,
+					       WAV500_SLOW_PROBING_MASK_DEFAULT);
+	if (ret)
+		return ret;
+	if (priv->is_5ghz) {
+		ret = wav500_umi_set_radar_rssi_th(priv,
+						   WAV500_RADAR_RSSI_TH_DEFAULT);
+		if (ret)
+			return ret;
+	}
+	priv->radio_tuned = true;
+	return 0;
 }
 
 int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
@@ -1316,7 +1615,15 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 		}
 	}
 
-	WRITE_ONCE(priv->cur_freq, freq);
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->ind_lock, iflags);
+		WRITE_ONCE(priv->cur_freq, freq);
+		WRITE_ONCE(priv->cur_width, width);
+		WRITE_ONCE(priv->cur_cf1, center_freq ?: freq);
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
+	}
 	dev_info(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u radar=%u) cfm: status=%02x %02x\n",
 		 freq, pri_ch, low_ch, width, req[11], rsp[1], rsp[10]);
 	return 0;
@@ -1336,7 +1643,7 @@ int wav500_umi_enable_radar(struct wav500_priv *priv, bool enable)
 		dev_err(dev, "UMI ENABLE_RADAR(%d) failed: %d\n", enable, ret);
 		return ret;
 	}
-	priv->radar_enabled = enable;
+	WRITE_ONCE(priv->radar_enabled, enable);
 	dev_info(dev, "UMI ENABLE_RADAR(%d) cfm: status=%02x %02x\n",
 		 enable, rsp[0], rsp[1]);
 	return 0;
@@ -1439,7 +1746,7 @@ int wav500_umi_set_tpc_config(struct wav500_priv *priv, int max_pwr_dbm)
 	for (i = 0; i < 10; i++)
 		put_unaligned_le16(lim, &req[i * 2]);
 	req[20] = 0;    /* gen5b (0x0810) */
-	req[21] = 1;    /* closed-loop TPC ON (PDB 0xe = 1) */
+	req[21] = 0;    /* closed-loop TPC ON (vendor PDB 0x0e = 0: Open loop Off) */
 	req[22] = 0xff;
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_TPC_CFG_REQ, 0,
@@ -1931,7 +2238,8 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 	if (mode == 0)
 		ret = wav500_umi_hdk_config(priv, 1, 0, 0);
 	else if (mode == 1)
-		ret = wav500_umi_hdk_config(priv, 0, 0x000003ff, 0x000000ff);
+		ret = wav500_umi_hdk_config(priv, 0, WAV500_OFFLINE_CAL_MASK,
+					    WAV500_ONLINE_CAL_MASK);
 	else
 		ret = wav500_umi_hdk_config(priv, 0, 0, 0);
 	if (ret)
@@ -1956,10 +2264,9 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 		u32 *cb;
 		size_t nz = 0, j;
 
-		ret = wav500_umi_calibrate(priv, ch, 0);
+		ret = wav500_umi_calibrate_all(priv);
 		if (ret)
 			goto err_rollback;
-		WRITE_ONCE(priv->calibrated, true);
 		rmb();
 		cb = priv->cal_buf;
 		if (cb) {
@@ -1978,6 +2285,12 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 
 	WRITE_ONCE(priv->radio_on, true);
 	wav500_umi_set_antennas(priv, 0x0f, 0x0f);
+	ret = wav500_umi_set_bf_mode(priv, WAV500_BF_MODE_AUTO);
+	if (ret)
+		goto err_rollback;
+	ret = wav500_umi_apply_radio_tuning(priv);
+	if (ret)
+		goto err_rollback;
 	if (priv->tx_power_offset)
 		wav500_umi_set_tx_power_offset(priv, priv->tx_power_offset);
 	wav500_umi_set_tpc_config(priv, 20);

@@ -216,12 +216,24 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	WRITE_ONCE(priv->test_ap_active, false);
 	priv->pre_activated = false;
 	priv->hdk_configured = false;
+	priv->bf_configured = false;
+	priv->radio_tuned = false;
+	priv->txop_configured = false;
 	priv->calibrated = false;
-	priv->radar_enabled = false;
+	priv->cal_done_mask = 0;
+	WRITE_ONCE(priv->radar_enabled, false);
 	priv->op_freq = 0;
 	priv->op_width = 0;
 	priv->op_cf1 = 0;
-	WRITE_ONCE(priv->cur_freq, 0);
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->ind_lock, iflags);
+		WRITE_ONCE(priv->cur_freq, 0);
+		WRITE_ONCE(priv->cur_width, 0);
+		WRITE_ONCE(priv->cur_cf1, 0);
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
+	}
 	bitmap_zero(priv->man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
 	memset(priv->man_slot_inflight, 0, sizeof(priv->man_slot_inflight));
 	memset(priv->man_slot_quarantine_until, 0,

@@ -237,7 +237,11 @@ struct wav500_priv {
 	bool irq_requested;
 	bool pre_activated;
 	bool hdk_configured;
+	bool bf_configured;
+	bool radio_tuned;
+	bool txop_configured;
 	bool calibrated;
+	u8 cal_done_mask;
 	void *cal_buf;
 	dma_addr_t cal_dma;
 	size_t cal_alloc_len;
@@ -247,6 +251,8 @@ struct wav500_priv {
 	bool dp_inited;
 	bool dp_irq_enabled;
 	u32 cur_freq;
+	u8 cur_width;
+	u32 cur_cf1;
 	/* Operating channel kept so a scan sweep can restore the AP width. */
 	u32 op_freq;
 	u8 op_width;
@@ -422,6 +428,13 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 			  const u8 *head, size_t head_len,
 			  const u8 *tail, size_t tail_len);
 int wav500_umi_calibrate(struct wav500_priv *priv, u8 ch, u8 width);
+int wav500_umi_calibrate_all(struct wav500_priv *priv);
+int wav500_umi_set_bf_mode(struct wav500_priv *priv, u8 bf_mode);
+int wav500_umi_set_max_mpdu_len(struct wav500_priv *priv, u32 max_len);
+int wav500_umi_set_slow_probing_mask(struct wav500_priv *priv, u8 mask);
+int wav500_umi_set_radar_rssi_th(struct wav500_priv *priv, s32 rssi_dbm);
+int wav500_umi_set_txop_config(struct wav500_priv *priv, u32 sta_id, u32 mode);
+int wav500_umi_apply_radio_tuning(struct wav500_priv *priv);
 int wav500_umi_set_antennas(struct wav500_priv *priv, u8 tx_mask, u8 rx_mask);
 int wav500_umi_get_temperature(struct wav500_priv *priv, s32 temps[3]);
 void wav500_coc_start(struct wav500_priv *priv);
