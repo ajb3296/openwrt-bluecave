@@ -720,10 +720,12 @@ static void wav500_sta_link_timer(struct timer_list *t)
 		spin_unlock_irqrestore(&priv->sta_lock, flags);
 	}
 
-	if (kick_work && priv->link_wd_work_on)
+	if (kick_work && READ_ONCE(priv->link_wd_work_on) &&
+	    !READ_ONCE(priv->removing))
 		schedule_work(&priv->link_wd_work);
 
-	mod_timer(&priv->sta_link_timer, jiffies + msecs_to_jiffies(1000));
+	if (READ_ONCE(priv->sta_link_timer_on) && !READ_ONCE(priv->removing))
+		mod_timer(&priv->sta_link_timer, jiffies + msecs_to_jiffies(1000));
 }
 
 int wav500_dma_init_rings(struct wav500_priv *priv)
@@ -845,13 +847,13 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 		 priv->bss_tx_ring.doorbell_off, priv->bss_rx_ring.doorbell_off);
 
 	INIT_WORK(&priv->poll_work, wav500_poll_client_work);
-	priv->poll_work_on = true;
+	WRITE_ONCE(priv->poll_work_on, true);
 	INIT_WORK(&priv->link_wd_work, wav500_link_wd_work);
 	priv->link_wd_cand_cnt = 0;
-	priv->link_wd_work_on = true;
+	WRITE_ONCE(priv->link_wd_work_on, true);
+	WRITE_ONCE(priv->sta_link_timer_on, true);
 	timer_setup(&priv->sta_link_timer, wav500_sta_link_timer, 0);
 	mod_timer(&priv->sta_link_timer, jiffies + msecs_to_jiffies(1000));
-	priv->sta_link_timer_on = true;
 	return 0;
 
 err_free:
@@ -861,17 +863,17 @@ err_free:
 
 void wav500_dma_stop_watchdog(struct wav500_priv *priv)
 {
-	if (priv->sta_link_timer_on) {
-		timer_delete_sync(&priv->sta_link_timer);
-		priv->sta_link_timer_on = false;
+	if (READ_ONCE(priv->sta_link_timer_on)) {
+		WRITE_ONCE(priv->sta_link_timer_on, false);
+		timer_shutdown_sync(&priv->sta_link_timer);
 	}
-	if (priv->link_wd_work_on) {
+	if (READ_ONCE(priv->link_wd_work_on)) {
+		WRITE_ONCE(priv->link_wd_work_on, false);
 		cancel_work_sync(&priv->link_wd_work);
-		priv->link_wd_work_on = false;
 	}
-	if (priv->poll_work_on) {
+	if (READ_ONCE(priv->poll_work_on)) {
+		WRITE_ONCE(priv->poll_work_on, false);
 		cancel_work_sync(&priv->poll_work);
-		priv->poll_work_on = false;
 	}
 }
 

@@ -1,0 +1,162 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: fix HDMA arb/CIS, GSWIP GPHY reset, CBM QIDT/pool alignment
+
+Fix six code-correctness and teardown-safety bugs across GRX500 wired
+networking drivers:
+1. hdma.c: fix clear mask in dma_ctrl_arb_cfg() DMA_ARB_MUL_BURST
+   (DMA_CTRL_MBRST_CNT instead of DMA_CTRL_MBRSTARB) and write back only
+   the captured pch->cis bits in dma_chan_interrupt() W1C.
+2. lantiq_gswip_xrx500.c: assert GPHY core resets in
+   gswip_xrx500_gphy_release() before unmapping/freeing the GPHY firmware
+   DMA pages to prevent DMA-after-free on teardown.
+3. xrx500-cbm.c: reset QIDT entries to the drop queue (0xFF) instead of
+   queue 0 in probe error and remove paths, and serialize 32-bit shared
+   QIDT word RMW updates in xrx500_cbm_qidt_set() with a spinlock.
+4. cbm_buf.c: align the reserved-memory physical base (rmem->base) rather
+   than the page-aligned kernel virtual address to frm_size.
+
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -322,7 +322,7 @@
+ 	case DMA_ARB_MUL_BURST:
+ 		ltq_dma_w32_mask(pctrl, DMA_CTRL_PKTARB, 0, DMA_CTRL);
+ 		ltq_dma_w32_mask(pctrl, 0, DMA_CTRL_MBRSTARB, DMA_CTRL);
+-		ltq_dma_w32_mask(pctrl, DMA_CTRL_MBRSTARB,
++		ltq_dma_w32_mask(pctrl, DMA_CTRL_MBRST_CNT,
+ 				 SM(DMA_ARB_MUL_BURST_DEFAULT,
+ 				    DMA_CTRL_MBRST_CNT),
+ 				 DMA_CTRL);
+@@ -757,7 +757,7 @@
+ 	ltq_dma_w32_mask(pctrl, DMA_CI_ALL, 0, DMA_CIE);
+ 	/* Record and clear status to prevent dummy interrupts (level irq). */
+ 	pch->cis = ltq_dma_r32(pctrl, DMA_CIS);
+-	ltq_dma_w32(pctrl, DMA_CI_ALL, DMA_CIS);
++	ltq_dma_w32(pctrl, pch->cis, DMA_CIS);
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 
+ 	{
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
+@@ -482,8 +482,10 @@
+ {
+ 	unsigned int i;
+ 
+-	for (i = 0; i < chip->num_gphy; i++)
++	for (i = 0; i < chip->num_gphy; i++) {
++		reset_control_assert(chip->gphy[i].reset);
+ 		reset_control_put(chip->gphy[i].reset);
++	}
+ 
+ 	gswip_xrx500_gphy_free(chip);
+ }
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -1113,17 +1113,22 @@
+ 	wmb(); /* the table must be filled before any endpoint enqueues */
+ }
+ 
++static DEFINE_SPINLOCK(xrx500_cbm_qidt_lock);
++
+ static void xrx500_cbm_qidt_set(struct xrx500_cbm *priv, u32 ep, u8 qid)
+ {
+ 	u32 idx = ((ep << 4) & 0xF0) >> 2;
+ 	u32 shift = (((ep << 4) & 0xF0) % 4) << 3;
+ 	u32 mask = 0xFFU << shift;
++	unsigned long flags;
+ 	u32 val;
+ 
++	spin_lock_irqsave(&xrx500_cbm_qidt_lock, flags);
+ 	val = cbm_r32(priv->qidt, idx * 4);
+ 	val = (val & ~mask) | ((u32)qid << shift);
+ 	cbm_w32(priv->qidt, idx * 4, val);
+ 	wmb(); /* the table must be live before the first enqueue */
++	spin_unlock_irqrestore(&xrx500_cbm_qidt_lock, flags);
+ }
+ 
+ /* Free-segment queue manager */
+@@ -3253,7 +3258,8 @@
+ 	if (napi_added)
+ 		netif_napi_del(&priv->rx.napi);
+ 	for (i = 0; i < priv->eg_num; i++)
+-		xrx500_cbm_qidt_set(priv, priv->eg[i].dp_port, 0);
++		xrx500_cbm_qidt_set(priv, priv->eg[i].dp_port,
++				    (u8)XRX500_CBM_QIDT_DROP);
+ err_free:
+ 	timer_shutdown_sync(&priv->restart);
+ 	free_netdev(ndev);
+@@ -3298,7 +3304,8 @@
+ 
+ 	timer_shutdown_sync(&priv->restart);
+ 	for (i = 0; i < priv->eg_num; i++)
+-		xrx500_cbm_qidt_set(priv, priv->eg[i].dp_port, 0);
++		xrx500_cbm_qidt_set(priv, priv->eg[i].dp_port,
++				    (u8)XRX500_CBM_QIDT_DROP);
+ 	free_netdev(priv->ndev);
+ }
+ 
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm_buf.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm_buf.c
+@@ -16,6 +16,7 @@
+ #include <linux/io.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
++#include <linux/math64.h>
+ #include <linux/sizes.h>
+ 
+ #include "cbm.h"
+@@ -106,24 +107,19 @@
+  *
+  * The contract is unchanged — only the dead-code marker dropped.
+  */
+-static void *buf_addr_adjust(void *raw, u32 frm_size)
++static phys_addr_t buf_phys_adjust(phys_addr_t raw, u32 frm_size)
+ {
+-	uintptr_t a = (uintptr_t)raw;
+-	uintptr_t fs;
++	u64 a = (u64)raw;
++	u32 rem;
+ 
+ 	if (!frm_size)
+ 		return raw;
+ 
+-	fs = (uintptr_t)frm_size;
+-	if ((a % fs) == 0)
++	rem = do_div(a, frm_size);
++	if (!rem)
+ 		return raw;
+ 
+-	/* Otherwise align UP to the next frm_size multiple. Generic
+-	 * arithmetic (no power-of-two mask shortcut) keeps the carve
+-	 * allocator correct even if frm_size is not a power of two.
+-	 */
+-	a = a + (fs - (a % fs));
+-	return (void *)a;
++	return raw + (frm_size - rem);
+ }
+ 
+ /*
+@@ -234,14 +230,19 @@
+ 	 * Compute the same shift on both the kernel-virt pointer and the
+ 	 * physical address so the two stay in lockstep.
+ 	 */
+-	aligned_virt = buf_addr_adjust(virt, frm_size);
+-	aligned_phys = rmem->base +
+-		       ((phys_addr_t)((u8 *)aligned_virt - (u8 *)virt));
++	aligned_phys = buf_phys_adjust(rmem->base, frm_size);
++	if (aligned_phys < rmem->base ||
++	    aligned_phys - rmem->base >= rmem->size) {
++		dev_err(dev,
++			"cbm: %s: alignment overflow (base=%pa size=%pa frm_size=%u)\n",
++			pool->name, &rmem->base, &rmem->size, frm_size);
++		return -EINVAL;
++	}
++	aligned_virt = (u8 *)virt + (size_t)(aligned_phys - rmem->base);
+ 
+ 	/* (7) Frame count after alignment. */
+ 	pool->phys_base = aligned_phys;
+-	pool->size      = rmem->size -
+-			  (size_t)((u8 *)aligned_virt - (u8 *)virt);
++	pool->size      = rmem->size - (size_t)(aligned_phys - rmem->base);
+ 	pool->virt_base = aligned_virt;
+ 	pool->frm_size  = frm_size;
+ 	pool->frm_num   = pool->size / frm_size;
