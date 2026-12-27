@@ -5,7 +5,9 @@ Fix four runtime and probe-teardown issues in xrx500-cbm.c:
 1. After napi_complete_done() + ltq_dma_chan_irq_enable() in
    xrx500_cbm_rx_poll(), re-read the next RX descriptor and reschedule NAPI
    (re-masking the channel IRQ under napi_schedule_prep()) if a frame
-   completed between loop exit and IRQ unmask.
+   completed between loop exit and IRQ unmask. Drain any exiting poll with
+   synchronize_rcu() after napi_disable() before freeing the RX ring in
+   xrx500_cbm_stop() and the xrx500_cbm_open() error path.
 2. Serialize TX queue stop / restart timer arming and wake across CPUs
    under ndev->lltx = true using a dedicated slow-path spinlock
    (tx_stop_lock) so concurrent pool exhaustion never races with the
@@ -128,7 +130,23 @@ Fix four runtime and probe-teardown issues in xrx500-cbm.c:
  
  	return done;
  }
-@@ -2978,6 +2999,7 @@
+@@ -2588,6 +2610,7 @@
+ 			WRITE_ONCE(priv->rx.active, false);
+ 			xrx500_cbm_rx_release(priv);
+ 			napi_disable(&priv->rx.napi);
++			synchronize_rcu();
+ 			scoped_guard(mutex, &xrx500_cbm_lock)
+ 				xrx500_cbm_rx_ring_free(priv);
+ 			return ret;
+@@ -2637,6 +2660,7 @@
+ 		WRITE_ONCE(priv->rx.active, false);
+ 		xrx500_cbm_rx_release(priv);
+ 		napi_disable(&priv->rx.napi);
++		synchronize_rcu();
+ 		ltq_dma_chan_irq_disable(priv->rx_chan);
+ 		ltq_dma_chan_irq_sync(priv->rx_chan);
+ 		scoped_guard(mutex, &xrx500_cbm_lock)
+@@ -2978,6 +3001,7 @@
  	struct xrx500_cbm *priv;
  	void __iomem *rx_win;
  	bool rx_cb_set = false;
@@ -136,7 +154,7 @@ Fix four runtime and probe-teardown issues in xrx500-cbm.c:
  	int rx_cid;
  	u32 index;
  	int ret;
-@@ -3016,6 +3038,7 @@
+@@ -3016,6 +3040,7 @@
  	priv->eg_num = macro->num;
  	priv->rx_relay = macro->rx_relay;
  	INIT_LIST_HEAD(&priv->node);
@@ -144,7 +162,7 @@ Fix four runtime and probe-teardown issues in xrx500-cbm.c:
  	timer_setup(&priv->restart, xrx500_cbm_restart, 0);
  
  	/*
-@@ -3139,6 +3162,7 @@
+@@ -3139,6 +3164,7 @@
  	}
  
  	netif_napi_add(ndev, &priv->rx.napi, xrx500_cbm_rx_poll);
@@ -152,7 +170,7 @@ Fix four runtime and probe-teardown issues in xrx500-cbm.c:
  
  	/*
  	 * The completion callback is registered once and for the lifetime of
-@@ -3223,6 +3247,8 @@
+@@ -3223,6 +3249,8 @@
  	if (rx_cb_set)
  		ltq_dma_chan_pseudo_irq_handler_callback_cfg(priv->rx_chan, NULL,
  							     NULL);
