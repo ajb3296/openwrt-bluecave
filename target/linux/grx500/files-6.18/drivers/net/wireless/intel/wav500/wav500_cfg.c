@@ -374,6 +374,31 @@ bool wav500_any_ap_started(struct wav500_priv *priv)
 	return false;
 }
 
+static int wav500_apply_chan_tpc(struct wav500_priv *priv, u32 freq,
+				 int max_pwr_dbm)
+{
+	u8 ch = (u8)ieee80211_frequency_to_channel(freq);
+	int pwr_dbm = max_pwr_dbm > 0 ? max_pwr_dbm : 20;
+	int ret;
+
+	ret = wav500_umi_set_tpc_config(priv, pwr_dbm);
+	if (ret)
+		return ret;
+	return wav500_umi_set_tpc_gen5(priv, ch);
+}
+
+static void wav500_restore_chan_tpc(struct wav500_priv *priv, u32 prev_freq)
+{
+	struct ieee80211_channel *ch_obj;
+	int pwr_dbm;
+
+	if (!prev_freq || !priv->fw_ready || !READ_ONCE(priv->radio_on))
+		return;
+	ch_obj = ieee80211_get_channel(priv->wiphy, prev_freq);
+	pwr_dbm = (ch_obj && ch_obj->max_power > 0) ? ch_obj->max_power : 20;
+	wav500_apply_chan_tpc(priv, prev_freq, pwr_dbm);
+}
+
 static void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
 			       const u8 *mac, u16 sid);
 
@@ -385,7 +410,6 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	u32 freq = priv->is_5ghz ? 5180 : 2437;
 	u32 center_freq = freq;
 	u8 width = 0;
-	u8 ch;
 	bool need_chan_set;
 	int ret;
 
@@ -411,7 +435,6 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		center_freq = settings->chandef.center_freq1 ?: freq;
 		width = wav500_nl_width_to_umi(settings->chandef.width);
 	}
-	ch = (u8)ieee80211_frequency_to_channel(freq);
 
 	if (!priv->pre_activated) {
 		ret = wav500_umi_pre_activate(priv);
@@ -432,6 +455,7 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	u8 prev_op_width = priv->op_width;
 	u32 prev_op_cf1 = priv->op_cf1;
 	bool prev_radar_enabled = priv->radar_enabled;
+	bool changed_tpc = false;
 	bool changed_chan = false;
 	bool radar_detected = false;
 
@@ -492,8 +516,10 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		int pwr_dbm = (ch_obj && ch_obj->max_power > 0) ?
 			      ch_obj->max_power : 20;
 
-		wav500_umi_set_tpc_config(priv, pwr_dbm);
-		wav500_umi_set_tpc_gen5(priv, ch);
+		changed_tpc = true;
+		ret = wav500_apply_chan_tpc(priv, freq, pwr_dbm);
+		if (ret)
+			goto err_rollback;
 
 		ret = wav500_umi_set_chan(priv, freq, width, center_freq);
 		if (ret)
@@ -614,17 +640,22 @@ err_rollback:
 				wav500_umi_enable_radar(priv, false);
 			wav500_umi_set_radio_mode(priv, false);
 		}
-	} else if (changed_chan && prev_op_freq && priv->fw_ready &&
-		   READ_ONCE(priv->radio_on)) {
-		if (wav500_umi_set_chan(priv, prev_op_freq, prev_op_width,
-					prev_op_cf1) == 0) {
-			priv->op_freq = prev_op_freq;
-			priv->op_width = prev_op_width;
-			priv->op_cf1 = prev_op_cf1;
-		} else {
-			priv->op_freq = 0;
-			priv->op_width = 0;
-			priv->op_cf1 = 0;
+	} else if ((changed_chan || changed_tpc) && prev_op_freq &&
+		   priv->fw_ready && READ_ONCE(priv->radio_on)) {
+		if (changed_tpc)
+			wav500_restore_chan_tpc(priv, prev_op_freq);
+		if (changed_chan) {
+			if (wav500_umi_set_chan(priv, prev_op_freq,
+						prev_op_width,
+						prev_op_cf1) == 0) {
+				priv->op_freq = prev_op_freq;
+				priv->op_width = prev_op_width;
+				priv->op_cf1 = prev_op_cf1;
+			} else {
+				priv->op_freq = 0;
+				priv->op_width = 0;
+				priv->op_cf1 = 0;
+			}
 		}
 		if (priv->radar_enabled != prev_radar_enabled && priv->fw_ready)
 			wav500_umi_enable_radar(priv, prev_radar_enabled);
@@ -639,14 +670,54 @@ static int wav500_cfg_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 				    struct cfg80211_ap_update *info)
 {
 	struct wav500_vif *vif = netdev_priv(dev);
+	const u8 *head = info->beacon.head;
+	size_t head_len = info->beacon.head_len;
+	const u8 *tail = info->beacon.tail;
+	size_t tail_len = info->beacon.tail_len;
+	u8 *saved_head = NULL, *saved_tail = NULL;
+	int ret;
 
-	if (info->beacon.head && info->beacon.head_len)
-		return wav500_umi_set_beacon(vif->priv, vif->vap_id,
-					     info->beacon.head,
-					     info->beacon.head_len,
-					     info->beacon.tail,
-					     info->beacon.tail_len);
-	return 0;
+	if (!head && !tail)
+		return 0;
+
+	if (!head) {
+		if (!vif->beacon_buf || !vif->beacon_head_len ||
+		    vif->beacon_head_len > vif->beacon_alloc_len)
+			return -EINVAL;
+		saved_head = kmemdup(vif->beacon_buf, vif->beacon_head_len,
+				     GFP_KERNEL);
+		if (!saved_head)
+			return -ENOMEM;
+		head = saved_head;
+		head_len = vif->beacon_head_len;
+	} else if (!head_len) {
+		return -EINVAL;
+	}
+
+	if (!tail) {
+		if (vif->beacon_buf && vif->beacon_tail_len &&
+		    vif->beacon_head_len + vif->beacon_tail_len <=
+		    vif->beacon_alloc_len) {
+			saved_tail = kmemdup((u8 *)vif->beacon_buf +
+					     vif->beacon_head_len,
+					     vif->beacon_tail_len, GFP_KERNEL);
+			if (!saved_tail) {
+				kfree(saved_head);
+				return -ENOMEM;
+			}
+			tail = saved_tail;
+			tail_len = vif->beacon_tail_len;
+		} else {
+			tail = NULL;
+			tail_len = 0;
+		}
+	}
+
+	ret = wav500_umi_set_beacon(vif->priv, vif->vap_id,
+				    head, head_len, tail, tail_len);
+	kfree(saved_head);
+	kfree(saved_tail);
+	return ret;
 }
 
 static void wav500_vif_clear_igtk(struct wav500_vif *vif)
@@ -1805,10 +1876,11 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 	u8 prev_op_width = priv->op_width;
 	u32 prev_op_cf1 = priv->op_cf1;
 	bool prev_radar_enabled = priv->radar_enabled;
+	bool changed_tpc = false;
 	bool changed_chan = false;
 	bool radar_detected = false;
 	u32 freq, cf1;
-	u8 width, ch;
+	u8 width;
 	int pwr_dbm, ret, v;
 
 	if (!priv->csa_active || !priv->fw_ready || !priv->radio_on ||
@@ -1822,11 +1894,16 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 	freq = chandef.chan->center_freq;
 	cf1 = chandef.center_freq1 ?: freq;
 	width = wav500_nl_width_to_umi(chandef.width);
-	ch = (u8)ieee80211_frequency_to_channel(freq);
 
 	pwr_dbm = (chandef.chan->max_power > 0) ? chandef.chan->max_power : 20;
-	wav500_umi_set_tpc_config(priv, pwr_dbm);
-	wav500_umi_set_tpc_gen5(priv, ch);
+	changed_tpc = true;
+	ret = wav500_apply_chan_tpc(priv, freq, pwr_dbm);
+	if (ret) {
+		dev_err(&priv->pdev->dev,
+			"csa: TPC setup(%uMHz pwr=%ddBm) failed: %d\n",
+			freq, pwr_dbm, ret);
+		goto err_csa_rollback;
+	}
 
 	ret = wav500_umi_set_chan(priv, freq, width, cf1);
 	if (ret) {
@@ -1915,6 +1992,9 @@ err_csa_rollback:
 	{
 		bool chan_ok = !changed_chan;
 
+		if (changed_tpc && prev_op_freq && priv->fw_ready &&
+		    READ_ONCE(priv->radio_on))
+			wav500_restore_chan_tpc(priv, prev_op_freq);
 		if (changed_chan && prev_op_freq && priv->fw_ready &&
 		    READ_ONCE(priv->radio_on)) {
 			if (wav500_umi_set_chan(priv, prev_op_freq,
@@ -2284,7 +2364,7 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	struct wav500_vif *vif = netdev_priv(dev);
 	struct wav500_priv *priv = vif->priv;
 	u32 freq, center_freq;
-	u8 width, ch;
+	u8 width;
 	int ret;
 
 	if (!chandef || !chandef->chan)
@@ -2307,7 +2387,6 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	freq = chandef->chan->center_freq;
 	center_freq = chandef->center_freq1 ?: freq;
 	width = wav500_nl_width_to_umi(chandef->width);
-	ch = (u8)ieee80211_frequency_to_channel(freq);
 
 	/* Bring the radio up in listen-only mode (no beacon template set) so
 	 * the firmware can tune the DFS channel and emit radar indications
@@ -2320,6 +2399,7 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	u8 prev_op_width = priv->op_width;
 	u32 prev_op_cf1 = priv->op_cf1;
 	bool prev_radar_enabled = priv->radar_enabled;
+	bool changed_tpc = false;
 	bool changed_chan = false;
 	bool radar_detected = false;
 
@@ -2378,8 +2458,10 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 			goto err_cac_rollback;
 	}
 
-	wav500_umi_set_tpc_config(priv, chandef->chan->max_power ?: 20);
-	wav500_umi_set_tpc_gen5(priv, ch);
+	changed_tpc = true;
+	ret = wav500_apply_chan_tpc(priv, freq, chandef->chan->max_power);
+	if (ret)
+		goto err_cac_rollback;
 
 	ret = wav500_umi_set_chan(priv, freq, width, center_freq);
 	if (ret)
@@ -2461,17 +2543,22 @@ err_cac_rollback:
 				wav500_umi_enable_radar(priv, false);
 			wav500_umi_set_radio_mode(priv, false);
 		}
-	} else if (changed_chan && prev_op_freq && priv->fw_ready &&
-		   READ_ONCE(priv->radio_on)) {
-		if (wav500_umi_set_chan(priv, prev_op_freq, prev_op_width,
-					prev_op_cf1) == 0) {
-			priv->op_freq = prev_op_freq;
-			priv->op_width = prev_op_width;
-			priv->op_cf1 = prev_op_cf1;
-		} else {
-			priv->op_freq = 0;
-			priv->op_width = 0;
-			priv->op_cf1 = 0;
+	} else if ((changed_chan || changed_tpc) && prev_op_freq &&
+		   priv->fw_ready && READ_ONCE(priv->radio_on)) {
+		if (changed_tpc)
+			wav500_restore_chan_tpc(priv, prev_op_freq);
+		if (changed_chan) {
+			if (wav500_umi_set_chan(priv, prev_op_freq,
+						prev_op_width,
+						prev_op_cf1) == 0) {
+				priv->op_freq = prev_op_freq;
+				priv->op_width = prev_op_width;
+				priv->op_cf1 = prev_op_cf1;
+			} else {
+				priv->op_freq = 0;
+				priv->op_width = 0;
+				priv->op_cf1 = 0;
+			}
 		}
 		if (priv->radar_enabled != prev_radar_enabled && priv->fw_ready)
 			wav500_umi_enable_radar(priv, prev_radar_enabled);

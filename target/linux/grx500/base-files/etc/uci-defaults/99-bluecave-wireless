@@ -19,12 +19,16 @@ for r in radio0 radio1; do
 	band="$(uci -q get wireless.$r.band)"
 	[ -n "$band" ] || continue
 
-	cur_dis="$(uci -q get wireless.$r.disabled)"
+	cur_rdis="$(uci -q get wireless.$r.disabled)"
+	cur_idis="$(uci -q get wireless.default_$r.disabled)"
 	cur_ssid="$(uci -q get wireless.default_$r.ssid)"
 	cur_enc="$(uci -q get wireless.default_$r.encryption)"
 
-	# Skip radios already customized by the user (e.g. preserved config)
-	[ "$cur_dis" = "1" ] || continue
+	# Skip radios already customized by the user (e.g. preserved config or
+	# explicitly disabled radio device): stock wifi config leaves
+	# wireless.$r.disabled unset and sets wireless.default_$r.disabled='1'.
+	[ -z "$cur_rdis" ] || continue
+	[ "$cur_idis" = "1" ] || continue
 	[ -z "$cur_ssid" ] || [ "$cur_ssid" = "OpenWrt" ] || continue
 	[ -z "$cur_enc" ] || [ "$cur_enc" = "none" ] || continue
 

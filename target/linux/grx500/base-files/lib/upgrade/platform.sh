@@ -100,7 +100,7 @@ bluecave_prepare_ubi() {
 	local ubidev="$1"
 	local rootfs_length="$2"
 	local kernel_length="$3"
-	local leb_size avail_lebs need_lebs data_vol rootfsa_vol rootfsa_bytes
+	local leb_size avail_lebs need_lebs min_data_lebs data_vol data_lebs rootfsa_vol rootfsa_bytes
 
 	bluecave_rm_vol "$ubidev" "$CI_KERNPART" || return 1
 	bluecave_rm_vol "$ubidev" "$CI_ROOTPART" || return 1
@@ -130,15 +130,29 @@ bluecave_prepare_ubi() {
 
 	need_lebs=$(( (kernel_length + leb_size - 1) / leb_size + \
 		      (rootfs_length + leb_size - 1) / leb_size + 2 ))
-	if [ "$avail_lebs" -lt "$need_lebs" ]; then
+	# Reserve at least 16 LEBs (~2 MiB) so a usable UBIFS rootfs_data
+	# volume can always be created after flashing.
+	min_data_lebs=16
+	if [ "$avail_lebs" -lt "$((need_lebs + min_data_lebs))" ]; then
 		data_vol="$(nand_find_volume "$ubidev" rootfs_data)"
-		if [ -n "$data_vol" ]; then
-			ubirmvol "/dev/$ubidev" -N rootfs_data || return 1
+		if [ -z "$data_vol" ]; then
+			echo "Not enough UBI space (${avail_lebs} < ${need_lebs}+${min_data_lebs} LEBs)"
+			return 1
 		fi
+		data_lebs="$(cat "/sys/class/ubi/$data_vol/reserved_ebs" 2>/dev/null)"
+		[ -n "$data_lebs" ] || data_lebs=0
+		if [ "$((avail_lebs + data_lebs))" -lt "$((need_lebs + min_data_lebs))" ]; then
+			echo "Not enough UBI space even after reclaiming rootfs_data (${avail_lebs}+${data_lebs} < ${need_lebs}+${min_data_lebs} LEBs)"
+			return 1
+		fi
+		ubirmvol "/dev/$ubidev" -N rootfs_data || return 1
 	fi
 
 	ubimkvol "/dev/$ubidev" -N "$CI_KERNPART" -s "$kernel_length" || return 1
-	ubimkvol "/dev/$ubidev" -N "$CI_ROOTPART" -s "$rootfs_length" || return 1
+	if ! ubimkvol "/dev/$ubidev" -N "$CI_ROOTPART" -s "$rootfs_length"; then
+		bluecave_rm_vol "$ubidev" "$CI_KERNPART"
+		return 1
+	fi
 	return 0
 }
 
@@ -179,10 +193,14 @@ bluecave_upgrade_tar() {
 	kern_ubivol="$(nand_find_volume "$ubidev" "$CI_KERNPART")"
 	[ -n "$root_ubivol" ] && [ -n "$kern_ubivol" ] || return 1
 
-	$cmd < "$tar_file" | tar xOf - "$board_dir/root" | \
-		ubiupdatevol "/dev/$root_ubivol" -s "$rootfs_length" - || return 1
-	$cmd < "$tar_file" | tar xOf - "$board_dir/kernel" | \
-		ubiupdatevol "/dev/$kern_ubivol" -s "$kernel_length" - || return 1
+	if ! $cmd < "$tar_file" | tar xOf - "$board_dir/root" | \
+		ubiupdatevol "/dev/$root_ubivol" -s "$rootfs_length" - || \
+	   ! $cmd < "$tar_file" | tar xOf - "$board_dir/kernel" | \
+		ubiupdatevol "/dev/$kern_ubivol" -s "$kernel_length" -; then
+		bluecave_rm_vol "$ubidev" "$CI_KERNPART"
+		bluecave_rm_vol "$ubidev" "$CI_ROOTPART"
+		return 1
+	fi
 	return 0
 }
 
@@ -210,64 +228,52 @@ platform_do_upgrade() {
 			nand_do_upgrade_failed
 		fi
 
-		if command -v fw_setenv >/dev/null 2>&1 && [ -s /etc/fw_env.config ]; then
-			# Write kernel + rootfs to the INACTIVE bank and arm stock U-Boot
-			# to switch ONLY after flashing and volume update succeed.
-			local old_chk next_chk
-			if [ "$bank" = "B" ]; then
-				CI_KERNPART="kernelA"
-				CI_ROOTPART="rootfsA"
-				old_chk=2
-				next_chk=3
-			else
-				CI_KERNPART="kernelB"
-				CI_ROOTPART="rootfsB"
-				old_chk=0
-				next_chk=1
-			fi
+		if ! command -v fw_setenv >/dev/null 2>&1 ||
+		   ! command -v fw_printenv >/dev/null 2>&1 ||
+		   [ ! -s /etc/fw_env.config ] ||
+		   ! fw_printenv >/dev/null 2>&1; then
+			echo "Cannot access U-Boot environment; aborting upgrade to protect active bank"
+			nand_do_upgrade_failed
+		fi
 
-			local ubidev="$(nand_find_ubi "$CI_UBIPART")"
-			if bluecave_upgrade_tar "$1" "$cmd" &&
-			   fw_setenv update_chk "$next_chk"; then
-				# Always recreate a clean rootfs_data after flashing
-				# and bank-switch arming succeed so stale overlay
-				# files from the previous firmware never shadow the
-				# new squashfs; nand_do_upgrade_success() then
-				# restores /tmp/sysupgrade.tgz when preserving config.
-				if bluecave_reset_rootfs_data "$ubidev"; then
-					sync
-					nand_do_upgrade_success
-				fi
-				# Roll back update_chk so a failed reset never
-				# boots the new bank with stale/missing overlay.
-				fw_setenv update_chk "$old_chk"
-			fi
-			# If rootfs_data was reclaimed early for space before an
-			# abort, recreate it and restore config for the old bank.
-			if [ -n "$ubidev" ] &&
-			   [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
+		# Write kernel + rootfs to the INACTIVE bank, recreate a clean
+		# rootfs_data, restore config and sync, and ONLY THEN arm stock
+		# U-Boot to switch banks so any failure cleanly stays on the old bank.
+		local next_chk
+		if [ "$bank" = "B" ]; then
+			CI_KERNPART="kernelA"
+			CI_ROOTPART="rootfsA"
+			next_chk=3
+		else
+			CI_KERNPART="kernelB"
+			CI_ROOTPART="rootfsB"
+			next_chk=1
+		fi
+
+		local ubidev="$(nand_find_ubi "$CI_UBIPART")"
+		if bluecave_upgrade_tar "$1" "$cmd" &&
+		   bluecave_reset_rootfs_data "$ubidev" &&
+		   nand_do_restore_config &&
+		   sync &&
+		   fw_setenv update_chk "$next_chk"; then
+			sync
+			echo "sysupgrade successful"
+			umount -a
+			reboot -f
+		fi
+
+		# Upgrade failed before bank switch: drop any partial inactive
+		# volumes, and if rootfs_data was reclaimed early for space,
+		# recreate it and restore config for the active bank.
+		if [ -n "$ubidev" ]; then
+			bluecave_rm_vol "$ubidev" "$CI_KERNPART"
+			bluecave_rm_vol "$ubidev" "$CI_ROOTPART"
+			if [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
 				bluecave_create_rootfs_data "$ubidev" && \
 					nand_do_restore_config
 			fi
-			nand_do_upgrade_failed
-		else
-			# Fallback when fw_setenv is unavailable: update active bank in-place.
-			local ubidev="$(nand_find_ubi "$CI_UBIPART")"
-			if [ "$bank" = "B" ]; then
-				CI_KERNPART="kernelB"
-				CI_ROOTPART="rootfsB"
-			else
-				CI_KERNPART="kernelA"
-				CI_ROOTPART="rootfsA"
-			fi
-			if [ -n "$ubidev" ] &&
-			   [ -z "$(nand_find_volume "$ubidev" "$CI_ROOTPART")" ] &&
-			   [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
-				CI_ROOTPART="rootfs"
-			fi
-
-			nand_do_upgrade "$1"
 		fi
+		nand_do_upgrade_failed
 		;;
 	*)
 		default_do_upgrade "$1"
