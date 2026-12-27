@@ -1,0 +1,22 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: dsa: tag_gswip3: free skb when TX checksum fallback fails
+
+Linux DSA tagger ops->xmit() must free the sk_buff before returning NULL,
+as dsa_user_xmit() assumes the tagger has already consumed the frame.
+Free skb when gswip3_tx_csum() fails in its software fallback path so
+malformed or unpullable CHECKSUM_PARTIAL frames do not leak memory.
+
+--- a/net/dsa/tag_gswip3.c
++++ b/net/dsa/tag_gswip3.c
+@@ -188,8 +188,10 @@
+ 	/* Destination port map, ports 0 to 7 in byte 7 and 8 to 15 in byte 6 */
+ 	put_unaligned_be16(dsa_xmit_port_mask(skb, dev), &gswip3_tag[6]);
+ 
+-	if (unlikely(!gswip3_tx_csum(skb)))
++	if (unlikely(!gswip3_tx_csum(skb))) {
++		kfree_skb(skb);
+ 		return NULL;
++	}
+ 
+ 	return skb;
+ }

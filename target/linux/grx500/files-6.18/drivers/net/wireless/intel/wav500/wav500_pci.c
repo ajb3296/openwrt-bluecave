@@ -68,6 +68,9 @@ static irqreturn_t wav500_irq_handler(int irq, void *data)
 	bool handled = false;
 	bool do_napi = false;
 
+	if (unlikely(stat == U32_MAX))
+		return IRQ_NONE;
+
 	/* Acknowledge UMI/management host interrupt and drain FW->Host ring.
 	 * Process management indications before checking DP bits so a MAC_FATAL
 	 * arriving in the same interrupt clears dp_irq_enabled first.
@@ -212,6 +215,7 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	int ret;
 
 	WRITE_ONCE(priv->fw_ready, false);
+	WRITE_ONCE(priv->ipc_ready, false);
 	WRITE_ONCE(priv->radio_on, false);
 	WRITE_ONCE(priv->test_ap_active, false);
 	priv->pre_activated = false;
@@ -338,7 +342,7 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 				synchronize_irq(priv->irq);
 			return ret;
 		}
-		WRITE_ONCE(priv->fw_ready, true);
+		WRITE_ONCE(priv->ipc_ready, true);
 
 		ipc_ret = wav500_umi_get_mib(priv, 0x0020, &mib_st,
 					     mib_val, sizeof(mib_val));
@@ -358,6 +362,7 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		ret = wav500_dma_init_rings(priv);
 		if (ret) {
 			dev_err(dev, "wav500_dma_init_rings failed: %d\n", ret);
+			WRITE_ONCE(priv->ipc_ready, false);
 			WRITE_ONCE(priv->fw_ready, false);
 			wav500_w32(priv, WAV500_IRQ_MASK, 0);
 			wav500_put_cpus_to_reset(priv);
@@ -387,9 +392,22 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 				goto err_fw_init;
 			}
 		}
+		{
+			unsigned long iflags;
+
+			spin_lock_irqsave(&priv->ind_lock, iflags);
+			if (!priv->removing && priv->ipc_ready)
+				WRITE_ONCE(priv->fw_ready, true);
+			spin_unlock_irqrestore(&priv->ind_lock, iflags);
+		}
+		if (!READ_ONCE(priv->fw_ready)) {
+			ret = -ENODEV;
+			goto err_fw_init;
+		}
 		return 0;
 
 err_fw_init:
+		WRITE_ONCE(priv->ipc_ready, false);
 		WRITE_ONCE(priv->fw_ready, false);
 		wav500_w32(priv, WAV500_IRQ_MASK, 0);
 		wav500_put_cpus_to_reset(priv);
@@ -690,8 +708,12 @@ static int wav500_cdev_set_cur_state(struct thermal_cooling_device *cdev,
 	if (state > WAV500_THERMAL_MAX_STATE)
 		state = WAV500_THERMAL_MAX_STATE;
 	offset = (u8)(state * WAV500_THERMAL_STEP_OFFSET);
-	if (offset == priv->tx_power_offset)
+
+	mutex_lock(&priv->cdev_lock);
+	if (offset == READ_ONCE(priv->tx_power_offset)) {
+		mutex_unlock(&priv->cdev_lock);
 		return 0;
+	}
 
 	if (READ_ONCE(priv->fw_ready) && READ_ONCE(priv->radio_on))
 		ret = wav500_umi_set_tx_power_offset(priv, offset);
@@ -699,6 +721,7 @@ static int wav500_cdev_set_cur_state(struct thermal_cooling_device *cdev,
 		WRITE_ONCE(priv->tx_power_offset, offset);
 		ret = 0;
 	}
+	mutex_unlock(&priv->cdev_lock);
 	return ret;
 }
 
@@ -797,6 +820,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	spin_lock_init(&priv->mgmt_log_lock);
 	memset(priv->sta_by_sid, -1, sizeof(priv->sta_by_sid));
 	mutex_init(&priv->fw_boot_lock);
+	mutex_init(&priv->cdev_lock);
 	mutex_init(&priv->man_lock);
 	mutex_init(&priv->napi_lock);
 	init_completion(&priv->man_cfm);
@@ -963,6 +987,7 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 
 		spin_lock_irqsave(&priv->ind_lock, iflags);
 		priv->removing = true;
+		priv->ipc_ready = false;
 		priv->fw_ready = false;
 		if (priv->man_pending) {
 			priv->man_err = -ENODEV;

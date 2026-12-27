@@ -1572,7 +1572,6 @@ static void wav500_scan_work(struct wiphy *wiphy, struct wiphy_work *work)
 	spin_lock_bh(&priv->dp_lock);
 	priv->scan_chan_idx = next_idx;
 	spin_unlock_bh(&priv->dp_lock);
-	priv->cur_freq = ch->center_freq;
 	wav500_survey_visit_chan(priv, ch->center_freq);
 	wiphy_delayed_work_queue(priv->wiphy, &priv->scan_work,
 				 msecs_to_jiffies(WAV500_SCAN_DWELL_MS));
@@ -1687,7 +1686,6 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 		spin_unlock_bh(&priv->dp_lock);
 		goto err_scan_rollback;
 	}
-	priv->cur_freq = ch->center_freq;
 	wav500_survey_visit_chan(priv, ch->center_freq);
 	wiphy_delayed_work_queue(priv->wiphy, &priv->scan_work,
 				 msecs_to_jiffies(WAV500_SCAN_DWELL_MS));
@@ -1738,6 +1736,12 @@ static void wav500_cfg_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev
 
 static void wav500_csa_free_vif_beacon(struct wav500_vif *vif)
 {
+	kfree(vif->csa_prev_head);
+	vif->csa_prev_head = NULL;
+	vif->csa_prev_head_len = 0;
+	kfree(vif->csa_prev_tail);
+	vif->csa_prev_tail = NULL;
+	vif->csa_prev_tail_len = 0;
 	kfree(vif->csa_after_head);
 	vif->csa_after_head = NULL;
 	vif->csa_after_head_len = 0;
@@ -1801,6 +1805,7 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 	u8 prev_op_width = priv->op_width;
 	u32 prev_op_cf1 = priv->op_cf1;
 	bool prev_radar_enabled = priv->radar_enabled;
+	bool changed_chan = false;
 	bool radar_detected = false;
 	u32 freq, cf1;
 	u8 width, ch;
@@ -1828,12 +1833,10 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 		dev_err(&priv->pdev->dev,
 			"csa: SET_CHAN(%uMHz w=%u cf1=%uMHz) failed: %d\n",
 			freq, width, cf1, ret);
-		priv->csa_active = false;
-		priv->csa_ndev = NULL;
-		wav500_csa_free_beacon(priv);
-		return;
+		goto err_csa_rollback;
 	}
 
+	changed_chan = true;
 	priv->op_freq = freq;
 	priv->op_width = width;
 	priv->op_cf1 = cf1;
@@ -1909,19 +1912,42 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 	return;
 
 err_csa_rollback:
-	if (prev_op_freq && priv->fw_ready && READ_ONCE(priv->radio_on)) {
-		if (wav500_umi_set_chan(priv, prev_op_freq, prev_op_width,
-					prev_op_cf1) == 0) {
-			priv->op_freq = prev_op_freq;
-			priv->op_width = prev_op_width;
-			priv->op_cf1 = prev_op_cf1;
-		} else {
-			priv->op_freq = 0;
-			priv->op_width = 0;
-			priv->op_cf1 = 0;
+	{
+		bool chan_ok = !changed_chan;
+
+		if (changed_chan && prev_op_freq && priv->fw_ready &&
+		    READ_ONCE(priv->radio_on)) {
+			if (wav500_umi_set_chan(priv, prev_op_freq,
+						prev_op_width,
+						prev_op_cf1) == 0) {
+				priv->op_freq = prev_op_freq;
+				priv->op_width = prev_op_width;
+				priv->op_cf1 = prev_op_cf1;
+				chan_ok = true;
+			} else {
+				priv->op_freq = 0;
+				priv->op_width = 0;
+				priv->op_cf1 = 0;
+			}
+			if (chan_ok && priv->radar_enabled != prev_radar_enabled &&
+			    priv->fw_ready)
+				wav500_umi_enable_radar(priv, prev_radar_enabled);
 		}
-		if (priv->radar_enabled != prev_radar_enabled && priv->fw_ready)
-			wav500_umi_enable_radar(priv, prev_radar_enabled);
+		if (chan_ok && priv->fw_ready && READ_ONCE(priv->radio_on)) {
+			for (v = 0; v < WAV500_MAX_VAPS; v++) {
+				struct wav500_vif *vif = priv->vifs[v];
+
+				if (!vif || !vif->csa_pending ||
+				    !vif->ap_started || !vif->csa_prev_head ||
+				    !vif->csa_prev_head_len)
+					continue;
+				wav500_umi_set_beacon(priv, vif->vap_id,
+						      vif->csa_prev_head,
+						      vif->csa_prev_head_len,
+						      vif->csa_prev_tail,
+						      vif->csa_prev_tail_len);
+			}
+		}
 	}
 	priv->csa_active = false;
 	priv->csa_ndev = NULL;
@@ -1966,12 +1992,33 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 	}
 
 	wav500_csa_free_vif_beacon(vif);
+	if (vif->beacon_buf && vif->beacon_head_len &&
+	    vif->beacon_head_len + vif->beacon_tail_len <= vif->beacon_alloc_len) {
+		vif->csa_prev_head = kmemdup(vif->beacon_buf,
+					     vif->beacon_head_len, GFP_KERNEL);
+		if (!vif->csa_prev_head)
+			return -ENOMEM;
+		vif->csa_prev_head_len = vif->beacon_head_len;
+		if (vif->beacon_tail_len) {
+			vif->csa_prev_tail = kmemdup((u8 *)vif->beacon_buf +
+						     vif->beacon_head_len,
+						     vif->beacon_tail_len,
+						     GFP_KERNEL);
+			if (!vif->csa_prev_tail) {
+				wav500_csa_free_vif_beacon(vif);
+				return -ENOMEM;
+			}
+			vif->csa_prev_tail_len = vif->beacon_tail_len;
+		}
+	}
 	if (params->beacon_after.head && params->beacon_after.head_len) {
 		vif->csa_after_head = kmemdup(params->beacon_after.head,
 					      params->beacon_after.head_len,
 					      GFP_KERNEL);
-		if (!vif->csa_after_head)
+		if (!vif->csa_after_head) {
+			wav500_csa_free_vif_beacon(vif);
 			return -ENOMEM;
+		}
 		vif->csa_after_head_len = params->beacon_after.head_len;
 	}
 	if (params->beacon_after.tail && params->beacon_after.tail_len) {
@@ -1992,6 +2039,18 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 					    params->beacon_csa.tail,
 					    params->beacon_csa.tail_len);
 		if (ret) {
+			if (vif->beacon_buf && vif->csa_prev_head &&
+			    vif->csa_prev_head_len + vif->csa_prev_tail_len <=
+			    vif->beacon_alloc_len) {
+				memcpy(vif->beacon_buf, vif->csa_prev_head,
+				       vif->csa_prev_head_len);
+				if (vif->csa_prev_tail && vif->csa_prev_tail_len)
+					memcpy((u8 *)vif->beacon_buf +
+					       vif->csa_prev_head_len,
+					       vif->csa_prev_tail,
+					       vif->csa_prev_tail_len);
+				wmb();
+			}
 			wav500_csa_free_vif_beacon(vif);
 			return ret;
 		}
@@ -2434,7 +2493,7 @@ static void wav500_cfg_end_cac(struct wiphy *wiphy, struct net_device *dev,
 	if (dev->ieee80211_ptr &&
 	    link_id < ARRAY_SIZE(dev->ieee80211_ptr->links))
 		dev->ieee80211_ptr->links[link_id].cac_started = false;
-	if (!wav500_any_ap_started(priv) &&
+	if (!wav500_any_ap_started(priv) && !priv->scanning &&
 	    !READ_ONCE(priv->test_ap_active) && READ_ONCE(priv->radio_on)) {
 		wav500_coc_stop(priv);
 		WRITE_ONCE(priv->radio_on, false);

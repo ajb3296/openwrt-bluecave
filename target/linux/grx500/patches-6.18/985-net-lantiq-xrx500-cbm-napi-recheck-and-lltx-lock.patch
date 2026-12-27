@@ -1,0 +1,163 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] net: lantiq: xrx500-cbm: recheck RX ring after NAPI unmask and serialize LLTX stop
+
+Fix four runtime and probe-teardown issues in xrx500-cbm.c:
+1. After napi_complete_done() + ltq_dma_chan_irq_enable() in
+   xrx500_cbm_rx_poll(), re-read the next RX descriptor and reschedule NAPI
+   (re-masking the channel IRQ under napi_schedule_prep()) if a frame
+   completed between loop exit and IRQ unmask.
+2. Serialize TX queue stop / restart timer arming and wake across CPUs
+   under ndev->lltx = true using a dedicated slow-path spinlock
+   (tx_stop_lock) so concurrent pool exhaustion never races with the
+   restart timer or xrx500_cbm_stop().
+3. Distinguish out-of-pool segment address 0 from FSQM_POOL_EMPTY in
+   xrx500_cbm_seg_get() so an invalid 0 pop drops the frame instead of
+   stopping TX queues.
+4. Remove the NAPI context with netif_napi_del() on xrx500_cbm_probe()
+   failure before calling free_netdev().
+
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -679,6 +679,7 @@
+ 	unsigned int eg_num;
+ 
+ 	struct timer_list restart;
++	spinlock_t tx_stop_lock;
+ 
+ 	struct xrx500_cbm_stats stats;
+ 	atomic_t force_empty;
+@@ -1288,16 +1289,18 @@
+ 
+ 	if ((addr & FSQM_POOL_EMPTY) == FSQM_POOL_EMPTY) {
+ 		atomic64_inc(&priv->stats.pool_empty);
++		*pa = 0;
+ 		return NULL;
+ 	}
+ 
+ 	atomic64_inc(&priv->stats.pops);
+-	*pa = addr;
+ 
+-	va = xrx500_cbm_seg_to_virt(priv, *pa);
++	va = xrx500_cbm_seg_to_virt(priv, addr);
+ 	if (!va) {
+ 		net_err_ratelimited("%s: segment 0x%08x outside both pools\n",
+ 				    netdev_name(priv->ndev), addr);
++		/* Non-zero sentinel so caller distinguishes invalid addr from empty pool. */
++		*pa = addr ? addr : ~0U;
+ 		/* Never return an out-of-pool address to DQM ptr_rtn, which
+ 		 * could corrupt FSQM freelist/refcounts or trigger RAM_VIOL.
+ 		 */
+@@ -1778,10 +1781,14 @@
+ static void xrx500_cbm_restart(struct timer_list *t)
+ {
+ 	struct xrx500_cbm *priv = timer_container_of(priv, t, restart);
++	unsigned long flags;
+ 	bool forced;
+ 
+-	if (READ_ONCE(priv->closing))
++	spin_lock_irqsave(&priv->tx_stop_lock, flags);
++	if (READ_ONCE(priv->closing)) {
++		spin_unlock_irqrestore(&priv->tx_stop_lock, flags);
+ 		return;
++	}
+ 
+ 	priv->stats.polls++;
+ 
+@@ -1797,11 +1804,13 @@
+ 	if (forced ||
+ 	    xrx500_cbm_free_segs(priv) < XRX500_CBM_RESTART_WATERMARK) {
+ 		mod_timer(&priv->restart, jiffies + XRX500_CBM_RESTART_DELAY);
++		spin_unlock_irqrestore(&priv->tx_stop_lock, flags);
+ 		return;
+ 	}
+ 
+ 	priv->stats.wakes++;
+ 	netif_tx_wake_all_queues(priv->ndev);
++	spin_unlock_irqrestore(&priv->tx_stop_lock, flags);
+ }
+ 
+ /**
+@@ -1982,6 +1991,7 @@
+ 
+ 	buf = xrx500_cbm_seg_get(priv, pid, &seg_pa);
+ 	if (!buf) {
++		local_irq_restore(flags);
+ 		/*
+ 		 * An exhausted pool is the only back pressure this path has.
+ 		 * Stop the queue and let the release poll reopen it. A segment
+@@ -1989,15 +1999,15 @@
+ 		 * frame is simply dropped.
+ 		 */
+ 		if (!seg_pa) {
++			spin_lock_irqsave(&priv->tx_stop_lock, flags);
+ 			atomic64_inc(&priv->stats.stops);
+ 			netif_tx_stop_all_queues(ndev);
+ 			if (!READ_ONCE(priv->closing))
+ 				mod_timer(&priv->restart,
+ 					  jiffies + XRX500_CBM_RESTART_DELAY);
+-			local_irq_restore(flags);
++			spin_unlock_irqrestore(&priv->tx_stop_lock, flags);
+ 			return NETDEV_TX_BUSY;
+ 		}
+-		local_irq_restore(flags);
+ 		goto drop;
+ 	}
+ 	local_irq_restore(flags);
+@@ -2349,9 +2359,21 @@
+ 	 * Say so instead.
+ 	 */
+ 	if (done < budget && napi_complete_done(napi, done) &&
+-	    !rx->aborted && READ_ONCE(rx->active) &&
+-	    ltq_dma_chan_irq_enable(priv->rx_chan))
+-		xrx500_cbm_rx_abort(priv, "channel interrupt not rearmed");
++	    !rx->aborted && READ_ONCE(rx->active)) {
++		if (ltq_dma_chan_irq_enable(priv->rx_chan)) {
++			xrx500_cbm_rx_abort(priv, "channel interrupt not rearmed");
++		} else {
++			struct xrx500_cbm_rxd d;
++
++			xrx500_cbm_rxd_read(&rx->ring[rx->next], &d);
++			if (!(d.ctl & CBM_RXD_CTL_OWN) &&
++			    (d.ctl & CBM_RXD_CTL_C) &&
++			    napi_schedule_prep(napi)) {
++				ltq_dma_chan_irq_disable(priv->rx_chan);
++				__napi_schedule(napi);
++			}
++		}
++	}
+ 
+ 	return done;
+ }
+@@ -2978,6 +2999,7 @@
+ 	struct xrx500_cbm *priv;
+ 	void __iomem *rx_win;
+ 	bool rx_cb_set = false;
++	bool napi_added = false;
+ 	int rx_cid;
+ 	u32 index;
+ 	int ret;
+@@ -3016,6 +3038,7 @@
+ 	priv->eg_num = macro->num;
+ 	priv->rx_relay = macro->rx_relay;
+ 	INIT_LIST_HEAD(&priv->node);
++	spin_lock_init(&priv->tx_stop_lock);
+ 	timer_setup(&priv->restart, xrx500_cbm_restart, 0);
+ 
+ 	/*
+@@ -3139,6 +3162,7 @@
+ 	}
+ 
+ 	netif_napi_add(ndev, &priv->rx.napi, xrx500_cbm_rx_poll);
++	napi_added = true;
+ 
+ 	/*
+ 	 * The completion callback is registered once and for the lifetime of
+@@ -3223,6 +3247,8 @@
+ 	if (rx_cb_set)
+ 		ltq_dma_chan_pseudo_irq_handler_callback_cfg(priv->rx_chan, NULL,
+ 							     NULL);
++	if (napi_added)
++		netif_napi_del(&priv->rx.napi);
+ 	for (i = 0; i < priv->eg_num; i++)
+ 		xrx500_cbm_qidt_set(priv, priv->eg[i].dp_port, 0);
+ err_free:

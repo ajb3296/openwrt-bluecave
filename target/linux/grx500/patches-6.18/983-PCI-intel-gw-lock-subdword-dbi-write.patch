@@ -1,9 +1,9 @@
 From: Blue Cave OpenWrt Bringup <bringup@bluecave>
-Subject: [PATCH] PCI: intel-gw: serialize sub-dword DBI RMW writes with raw_spinlock
+Subject: [PATCH] PCI: intel-gw: serialize DBI writes with raw_spinlock
 
-Protect the readl/writel RMW sequence in intel_pcie_xrx500_write_dbi()
-for sub-32-bit accesses with a per-controller raw_spinlock_t so callers
-outside pci_lock cannot race on adjacent bytes in the same dword.
+Protect both 32-bit and sub-32-bit writes in intel_pcie_xrx500_write_dbi()
+with a per-controller raw_spinlock_t so a concurrent 32-bit write cannot
+race with a sub-dword readl/writel RMW on the same 32-bit register.
 
 --- a/drivers/pci/controller/dwc/pcie-intel-gw.c
 +++ b/drivers/pci/controller/dwc/pcie-intel-gw.c
@@ -15,7 +15,7 @@ outside pci_lock cannot race on adjacent bytes in the same dword.
  	const struct intel_pcie_soc *soc;
  	void __iomem		*app_base;
  	struct gpio_desc	*reset_gpio;
-@@ -196,7 +197,9 @@
+@@ -196,18 +197,24 @@
  static void intel_pcie_xrx500_write_dbi(struct dw_pcie *pci, void __iomem *base,
  					u32 reg, size_t size, u32 val)
  {
@@ -25,7 +25,12 @@ outside pci_lock cannot race on adjacent bytes in the same dword.
  	u32 mask, shift;
  
  	if (size == 4) {
-@@ -207,7 +210,9 @@
++		raw_spin_lock_irqsave(&pcie->dbi_lock, flags);
+ 		writel(val, addr);
++		raw_spin_unlock_irqrestore(&pcie->dbi_lock, flags);
+ 		return;
+ 	}
+ 
  	shift = (reg & 0x3) * BITS_PER_BYTE;
  	mask = (BIT(size * BITS_PER_BYTE) - 1) << shift;
  
@@ -35,7 +40,7 @@ outside pci_lock cannot race on adjacent bytes in the same dword.
  }
  
  static const struct dw_pcie_ops intel_pcie_xrx500_ops = {
-@@ -956,6 +961,8 @@
+@@ -956,6 +962,8 @@
  	if (!pcie)
  		return -ENOMEM;
  

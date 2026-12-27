@@ -55,8 +55,22 @@ tune_cbm_napi() {
 	done
 }
 
+dev_rps_mask() {
+	local dev="$1" pdev
+	pdev="$(readlink -f "/sys/class/net/$dev/device" 2>/dev/null)"
+	case "$pdev" in
+		*/0001:01:00.0) echo 2; return ;; # 5GHz -> CPU1 (Core 0, off Core 1 5GHz NAPI)
+		*/0000:01:00.0) echo 8; return ;; # 2.4GHz -> CPU3 (Core 1, off Core 0 DMA/2.4G)
+	esac
+	case "$dev" in
+		phy1*|wlan1*) echo 2 ;;
+		phy0*|wlan0*) echo 8 ;;
+		*)            echo "$mask" ;;
+	esac
+}
+
 apply() {
-	local q dev steering
+	local q dev steering rmask
 	pin_irqs
 	tune_cbm_napi
 	steering="$(uci -q get network.@globals[0].packet_steering)"
@@ -65,12 +79,9 @@ apply() {
 		[ -e "$q/rps_cpus" ] || continue
 		dev=${q#/sys/class/net/}
 		dev=${dev%%/*}
-		case "$dev" in
-			lo)           continue ;;
-			phy1*|wlan1*) echo 2 > "$q/rps_cpus" 2>/dev/null ;; # CPU1 (Core 0, off Core 1 5GHz NAPI)
-			phy0*|wlan0*) echo 8 > "$q/rps_cpus" 2>/dev/null ;; # CPU3 (Core 1, off Core 0 DMA/2.4G)
-			*)            echo "$mask" > "$q/rps_cpus" 2>/dev/null ;; # CPU3 (Core 1, off Core 0 DMA)
-		esac
+		[ "$dev" = "lo" ] && continue
+		rmask="$(dev_rps_mask "$dev")"
+		echo "$rmask" > "$q/rps_cpus" 2>/dev/null
 	done
 }
 

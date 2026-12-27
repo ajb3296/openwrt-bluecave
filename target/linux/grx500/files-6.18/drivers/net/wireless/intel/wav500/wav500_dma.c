@@ -1571,7 +1571,7 @@ static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 								break;
 							}
 						}
-						if (!target)
+						if (!target && wav500_is_bcast_unaligned(f + 16))
 							target = READ_ONCE(priv->primary_vif);
 						if (target)
 							cfg80211_rx_mgmt(&target->wdev, freq,

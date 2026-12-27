@@ -203,7 +203,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 	unsigned int budget;
 
 	spin_lock_irqsave(&priv->ind_lock, flags);
-	if (!priv->fw_ready || priv->removing || !chi->ind_ring_cnt) {
+	if (!priv->ipc_ready || priv->removing || !chi->ind_ring_cnt) {
 		spin_unlock_irqrestore(&priv->ind_lock, flags);
 		return;
 	}
@@ -214,7 +214,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 		u32 type = entry & WAV500_RING_TYPE_MASK;
 		u16 idx = (entry & 0x7fff) >> 5;
 
-		if (!type)
+		if (unlikely(entry == U32_MAX) || !type)
 			break;
 
 		/* Consume ring slot and acknowledge host interrupt */
@@ -281,6 +281,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					"MAC_FATAL (%s): GroupID=%u FileID=%u Line=%u TS=0x%08x (p0=0x%08x p1=0x%08x) - marking radio offline\n",
 					origin ? "upper" : "lower",
 					gid, fid, line, ts, p0, p1);
+				priv->ipc_ready = false;
 				priv->fw_ready = false;
 				priv->radio_on = false;
 				priv->pre_activated = false;
@@ -448,14 +449,14 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	unsigned long deadline, flags;
 	int ret = 0;
 
-	if (!READ_ONCE(priv->fw_ready) || !chi->man_req_bdr_cnt)
+	if (!READ_ONCE(priv->ipc_ready) || !chi->man_req_bdr_cnt)
 		return -ENODEV;
 	if (req_len > WAV500_MAN_REQ_PAYLOAD_MAX ||
 	    rsp_len > WAV500_MAN_REQ_PAYLOAD_MAX)
 		return -EINVAL;
 
 	mutex_lock(&priv->man_lock);
-	if (!READ_ONCE(priv->fw_ready)) {
+	if (!READ_ONCE(priv->ipc_ready)) {
 		mutex_unlock(&priv->man_lock);
 		return -ENODEV;
 	}
@@ -547,7 +548,7 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 				 aligned_buf, ALIGN(max_t(size_t, req_len, 4), 4));
 
 	spin_lock_irqsave(&priv->ind_lock, flags);
-	if (!priv->fw_ready || priv->removing) {
+	if (!priv->ipc_ready || priv->removing) {
 		if (slot_idx < WAV500_MAN_REQ_MAX_SLOTS) {
 			if (priv->man_slot_inflight[slot_idx] > 0)
 				priv->man_slot_inflight[slot_idx]--;
@@ -1999,6 +2000,8 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 		vap_id, &vif->beacon_dma, head_len, tail_len, rsp[13]);
 	if (rsp[13])
 		return -EIO;
+	vif->beacon_head_len = head_len;
+	vif->beacon_tail_len = tail_len;
 	vif->beacon_set = true;
 	return 0;
 }

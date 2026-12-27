@@ -161,7 +161,13 @@ struct wav500_vif {
 	void *beacon_buf;
 	dma_addr_t beacon_dma;
 	size_t beacon_alloc_len;
-	/* Per-VAP post-CSA beacon state */
+	size_t beacon_head_len;
+	size_t beacon_tail_len;
+	/* Per-VAP pre/post-CSA beacon state */
+	u8 *csa_prev_head;
+	size_t csa_prev_head_len;
+	u8 *csa_prev_tail;
+	size_t csa_prev_tail_len;
 	u8 *csa_after_head;
 	size_t csa_after_head_len;
 	u8 *csa_after_tail;
@@ -230,6 +236,8 @@ struct wav500_priv {
 	} tpc_entries[48];
 	u8 mac_addr[ETH_ALEN] __aligned(2);
 	struct mutex fw_boot_lock;
+	struct mutex cdev_lock;
+	bool ipc_ready;
 	bool fw_ready;
 	bool fw_booted_once;
 	bool test_ap_active;
