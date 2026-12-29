@@ -137,11 +137,11 @@ return baseclass.extend({
 						E('td', { 'class': 'td' },
 							E('div', {
 									'class': 'cbi-progressbar',
-									'title': (cpuLoadFlag && cpuLoadObj.valid) ?
+									'title': (cpuLoadFlag) ?
 										cpuLoadObj.loadAvg + '%' :
 										_('Calculating') + '...',
 								},
-								E('div', { 'style': 'width:' + (cpuLoadObj.valid ? cpuLoadObj.loadAvg : 0) + '%' })
+								E('div', { 'style': 'width:' + (cpuLoadFlag ? cpuLoadObj.loadAvg : 0) + '%' })
 							)
 						),
 					])
@@ -191,23 +191,23 @@ return baseclass.extend({
 										_('Calculating') + '...',
 									'style': 'min-width:8em !important',
 								},
-								E('div', { 'style': 'width:' + cpuLoadObj.loadAvg + '%' })
+								E('div', { 'style': 'width:' + (cpuLoadFlag ? cpuLoadObj.loadAvg : 0) + '%' })
 							)
 						),
 						E('td', { 'class': 'td center',
-							'data-title': this.cpuTableTitles[2] }, cpuLoadObj.loadUser),
+							'data-title': this.cpuTableTitles[2] }, cpuLoadFlag ? cpuLoadObj.loadUser : '-'),
 						E('td', { 'class': 'td center',
-							'data-title': this.cpuTableTitles[3] }, cpuLoadObj.loadNice),
+							'data-title': this.cpuTableTitles[3] }, cpuLoadFlag ? cpuLoadObj.loadNice : '-'),
 						E('td', { 'class': 'td center',
-							'data-title': this.cpuTableTitles[4] }, cpuLoadObj.loadSys),
+							'data-title': this.cpuTableTitles[4] }, cpuLoadFlag ? cpuLoadObj.loadSys : '-'),
 						E('td', { 'class': 'td center',
-							'data-title': this.cpuTableTitles[5] }, cpuLoadObj.loadIdle),
+							'data-title': this.cpuTableTitles[5] }, cpuLoadFlag ? cpuLoadObj.loadIdle : '-'),
 						E('td', { 'class': 'td center',
-							'data-title': this.cpuTableTitles[6] }, cpuLoadObj.loadIo),
+							'data-title': this.cpuTableTitles[6] }, cpuLoadFlag ? cpuLoadObj.loadIo : '-'),
 						E('td', { 'class': 'td center',
-							'data-title': this.cpuTableTitles[7] }, cpuLoadObj.loadIrq),
+							'data-title': this.cpuTableTitles[7] }, cpuLoadFlag ? cpuLoadObj.loadIrq : '-'),
 						E('td', { 'class': 'td center',
-							'data-title': this.cpuTableTitles[8] }, cpuLoadObj.loadSirq),
+							'data-title': this.cpuTableTitles[8] }, cpuLoadFlag ? cpuLoadObj.loadSirq : '-'),
 					])
 				);
 			};
@@ -230,7 +230,7 @@ return baseclass.extend({
 									cpuLoadObj.loadAvg + '%' :
 									_('Calculating') + '...',
 							},
-							E('div', { 'style': 'width:' + cpuLoadObj.loadAvg + '%' })
+							E('div', { 'style': 'width:' + (cpuLoadFlag ? cpuLoadObj.loadAvg : 0) + '%' })
 						)
 					),
 				])
@@ -278,23 +278,23 @@ return baseclass.extend({
 									_('Calculating') + '...',
 								'style': 'min-width:8em !important',
 							},
-							E('div', { 'style': 'width:' + cpuLoadObj.loadAvg + '%' })
+							E('div', { 'style': 'width:' + (cpuLoadFlag ? cpuLoadObj.loadAvg : 0) + '%' })
 						)
 					),
 					E('td', { 'class': 'td center',
-						'data-title': this.cpuTableTitles[2] }, cpuLoadObj.loadUser),
+						'data-title': this.cpuTableTitles[2] }, cpuLoadFlag ? cpuLoadObj.loadUser : '-'),
 					E('td', { 'class': 'td center',
-						'data-title': this.cpuTableTitles[3] }, cpuLoadObj.loadNice),
+						'data-title': this.cpuTableTitles[3] }, cpuLoadFlag ? cpuLoadObj.loadNice : '-'),
 					E('td', { 'class': 'td center',
-						'data-title': this.cpuTableTitles[4] }, cpuLoadObj.loadSys),
+						'data-title': this.cpuTableTitles[4] }, cpuLoadFlag ? cpuLoadObj.loadSys : '-'),
 					E('td', { 'class': 'td center',
-						'data-title': this.cpuTableTitles[5] }, cpuLoadObj.loadIdle),
+						'data-title': this.cpuTableTitles[5] }, cpuLoadFlag ? cpuLoadObj.loadIdle : '-'),
 					E('td', { 'class': 'td center',
-						'data-title': this.cpuTableTitles[6] }, cpuLoadObj.loadIo),
+						'data-title': this.cpuTableTitles[6] }, cpuLoadFlag ? cpuLoadObj.loadIo : '-'),
 					E('td', { 'class': 'td center',
-						'data-title': this.cpuTableTitles[7] }, cpuLoadObj.loadIrq),
+						'data-title': this.cpuTableTitles[7] }, cpuLoadFlag ? cpuLoadObj.loadIrq : '-'),
 					E('td', { 'class': 'td center',
-						'data-title': this.cpuTableTitles[8] }, cpuLoadObj.loadSirq),
+						'data-title': this.cpuTableTitles[8] }, cpuLoadFlag ? cpuLoadObj.loadSirq : '-'),
 				])
 			);
 		},
@@ -306,7 +306,7 @@ return baseclass.extend({
 			this[this.availableViewModes[0][0]];
 		currentView.makeTable();
 		cpuLoadArray.forEach((c, i) => {
-			currentView.append(c.cpuNum, c, (this.lastStatArray !== null));
+			currentView.append(c.cpuNum, c, (this.lastStatArray !== null && c.valid));
 		});
 		return currentView.table;
 	},

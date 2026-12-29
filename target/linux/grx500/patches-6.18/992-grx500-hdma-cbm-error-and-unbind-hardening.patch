@@ -91,8 +91,7 @@ xRX500 datapath drivers:
 +	mutex_unlock(&pch->ch_lock);
  	return 0;
  }
- 
-@@ -2177,8 +2185,11 @@
+@@ -2177,8 +2183,11 @@
  	if (pctrl->port_nrs) {
  		pctrl->ports = kcalloc(pctrl->port_nrs, sizeof(*pport),
  				       GFP_KERNEL);
@@ -105,7 +104,7 @@ xRX500 datapath drivers:
  		pport = &pctrl->ports[0];
  		pport->chan_nrs = pctrl->chans;
  		pport->pid = 0;
-@@ -2192,8 +2203,13 @@
+@@ -2192,8 +2201,13 @@
  		pport->flush_memcpy = 0;	/* AVM:4298 DMA3/DMA4 */
  		pport->chans = kcalloc(pport->chan_nrs, sizeof(*pch),
  				       GFP_KERNEL);
@@ -120,7 +119,7 @@ xRX500 datapath drivers:
  		for (i = 0; i < pport->chan_nrs; i++) {
  			pch = &pport->chans[i];
  			pch->nr = i;
-@@ -2248,6 +2264,10 @@
+@@ -2248,6 +2262,10 @@
  		if (ret) {
  			pr_err("hdma_port_enable(%d): ltq_request_dma(%s) failed: %d\n",
  			       port_id, e->label, ret);

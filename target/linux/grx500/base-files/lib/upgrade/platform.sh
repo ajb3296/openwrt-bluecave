@@ -106,6 +106,10 @@ bluecave_attach_ubi() {
 	ubiattach -m "$mtdnum" -O 2048
 }
 
+bluecave_keeping_config() {
+	[ -n "$UPGRADE_BACKUP" ] || [ -f /tmp/sysupgrade.tgz ]
+}
+
 bluecave_rm_vol() {
 	local ubidev="$1"
 	local name="$2"
@@ -200,7 +204,7 @@ bluecave_prepare_ubi() {
 	# settings/overlay: abort BEFORE touching inactive volumes if the image
 	# itself cannot fit alongside rootfs_data.
 	if [ "$((avail_lebs + reclaim_lebs))" -lt "$img_lebs" ] &&
-	   [ "${SAVE_CONFIG:-1}" != "0" ]; then
+	   bluecave_keeping_config; then
 		echo "Not enough free UBI space without deleting rootfs_data first (${avail_lebs}+${reclaim_lebs} < ${img_lebs} LEBs); aborting to preserve user overlay"
 		return 1
 	fi
@@ -220,9 +224,9 @@ bluecave_prepare_ubi() {
 
 	# Compare actual image size (img_lebs) against avail_lebs so 0-1 LEB
 	# headroom never triggers premature rootfs_data deletion. Only allow
-	# pre-switch reclamation under sysupgrade -n (SAVE_CONFIG=0).
+	# pre-switch reclamation under sysupgrade -n (no UPGRADE_BACKUP).
 	if [ "$avail_lebs" -lt "$img_lebs" ]; then
-		if [ "${SAVE_CONFIG:-1}" != "0" ] ||
+		if bluecave_keeping_config ||
 		   [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
 			echo "Not enough free UBI space (${avail_lebs} < ${img_lebs} LEBs)"
 			return 1

@@ -641,6 +641,40 @@ static void gswip_pae_handle_free(struct gswip_pae *pae, s16 h)
  * Caller holds pae->lock. On success, @old_slot is back on the free list and
  * the foreign bucket's HW/SW chain transparently traverses the new slot.
  */
+/*
+ * Pin an extra reference on every sub-table entry referenced by @n so a
+ * quarantined HW session copy cannot have its IP/MAC/MTU indices reallocated
+ * if the live flow is later deleted. Caller holds pae->lock.
+ */
+static void gswip_pae_pin_subtables(struct gswip_pae *pae,
+				    const struct gswip_pae_node *n)
+{
+	if (n->dst_ip_idx < GSWIP_PAE_IP_USABLE &&
+	    pae->ip_tbl[n->dst_ip_idx].refcnt > 0 &&
+	    pae->ip_tbl[n->dst_ip_idx].refcnt < U16_MAX)
+		pae->ip_tbl[n->dst_ip_idx].refcnt++;
+	if (n->src_ip_idx < GSWIP_PAE_IP_USABLE &&
+	    pae->ip_tbl[n->src_ip_idx].refcnt > 0 &&
+	    pae->ip_tbl[n->src_ip_idx].refcnt < U16_MAX)
+		pae->ip_tbl[n->src_ip_idx].refcnt++;
+	if (n->nat_ip_idx < GSWIP_PAE_IP_USABLE &&
+	    pae->ip_tbl[n->nat_ip_idx].refcnt > 0 &&
+	    pae->ip_tbl[n->nat_ip_idx].refcnt < U16_MAX)
+		pae->ip_tbl[n->nat_ip_idx].refcnt++;
+	if (n->src_mac_idx > 0 && n->src_mac_idx < GSWIP_PAE_MAC_SIZE &&
+	    pae->mac_tbl[n->src_mac_idx].refcnt > 0 &&
+	    pae->mac_tbl[n->src_mac_idx].refcnt < U16_MAX)
+		pae->mac_tbl[n->src_mac_idx].refcnt++;
+	if (n->dst_mac_idx > 0 && n->dst_mac_idx < GSWIP_PAE_MAC_SIZE &&
+	    pae->mac_tbl[n->dst_mac_idx].refcnt > 0 &&
+	    pae->mac_tbl[n->dst_mac_idx].refcnt < U16_MAX)
+		pae->mac_tbl[n->dst_mac_idx].refcnt++;
+	if (n->mtu_idx < GSWIP_PAE_MTU_SIZE &&
+	    pae->mtu_tbl[n->mtu_idx].refcnt > 0 &&
+	    pae->mtu_tbl[n->mtu_idx].refcnt < U16_MAX)
+		pae->mtu_tbl[n->mtu_idx].refcnt++;
+}
+
 static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 {
 	struct gswip_pae_node *old_n = &pae->nodes[old_slot];
@@ -707,6 +741,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 		inv.valid = false;
 		inv.key[5] = new_slot;
 		if (gswip_pae_rtbl_write(pae->priv, &inv, 6, 13)) {
+			gswip_pae_pin_subtables(pae, old_n);
 			new_n->quarantined = true;
 			pae->stat_quarantined++;
 			dev_warn_ratelimited(pae->priv->dev,
@@ -776,6 +811,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 	old_n->chain_next = -1;
 	pae->stat_relocs++;
 	if (err) {
+		gswip_pae_pin_subtables(pae, new_n);
 		old_n->quarantined = true;
 		pae->stat_quarantined++;
 		dev_warn_ratelimited(pae->priv->dev,

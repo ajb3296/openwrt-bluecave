@@ -54,19 +54,19 @@ sh -c '
 					return 1
 				fi
 			fi
-			reap_held="$reap"
 			echo "$$" > "$reap/pid" 2>/dev/null
+			reap_held="$reap"
 			pid="$(cat "$dir/pid" 2>/dev/null)"
 			if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
 				rm -rf "$dir" 2>/dev/null
 				if mkdir "$dir" 2>/dev/null; then
 					echo "$$" > "$dir/pid" 2>/dev/null
-					rm -rf "$reap" 2>/dev/null
+					release_lock "$reap"
 					reap_held=""
 					return 0
 				fi
 			fi
-			rm -rf "$reap" 2>/dev/null
+			release_lock "$reap"
 			reap_held=""
 		fi
 		return 1
@@ -79,7 +79,7 @@ sh -c '
 
 	acquire_lock "$if_lock" || exit 0
 	cleanup() {
-		[ -n "$reap_held" ] && rm -rf "$reap_held" 2>/dev/null
+		[ -n "$reap_held" ] && release_lock "$reap_held"
 		[ "$rl_held" = 1 ] && release_lock "$rl_lock"
 		release_lock "$if_lock"
 	}

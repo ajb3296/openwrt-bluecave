@@ -698,6 +698,9 @@ static int wav500_cfg_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 	u8 *saved_head = NULL, *saved_tail = NULL;
 	int ret;
 
+	if (!vif->ap_started || !vif->vap_activated)
+		return -ENETDOWN;
+
 	if (!head && !tail)
 		return 0;
 
@@ -1892,6 +1895,33 @@ static void wav500_csa_cancel_vif(struct wav500_vif *vif)
 		wav500_csa_cancel(priv);
 }
 
+static void wav500_halt_ap_vif(struct wav500_priv *priv, struct wav500_vif *vif)
+{
+	u8 macs[WAV500_MAX_STAS][ETH_ALEN];
+	u16 sids[WAV500_MAX_STAS];
+	int i, n, td_ret;
+
+	vif->ap_started = false;
+	wav500_vif_clear_igtk(vif);
+	if (vif->ndev)
+		netif_carrier_off(vif->ndev);
+
+	n = wav500_sta_snapshot_vap(priv, vif->vap_id, macs, sids,
+				    WAV500_MAX_STAS);
+	for (i = 0; i < n; i++)
+		wav500_del_one_sta(priv, vif->vap_id, macs[i], sids[i]);
+
+	/* Tear down the VAP while the radio is still ON so later stop_ap() or
+	 * del_virtual_intf() never sends a duplicate STOP_VAP_TRAFFIC or tears
+	 * down a VAP with live STAs.
+	 */
+	td_ret = wav500_umi_teardown_vap(priv, vif->vap_id);
+	if (td_ret)
+		dev_warn(&priv->pdev->dev,
+			 "csa halt: VAP %u firmware teardown incomplete: %d\n",
+			 vif->vap_id, td_ret);
+}
+
 static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 {
 	struct wiphy_delayed_work *dwork =
@@ -2010,12 +2040,11 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 			}
 			if (ret) {
 				dev_err(&priv->pdev->dev,
-					"csa: vap=%u post-switch SET_BEACON failed (%d); stopping VAP traffic to avoid stale CSA beacon\n",
+					"csa: vap=%u post-switch SET_BEACON failed (%d); tearing down VAP to avoid stale CSA beacon\n",
 					vif->vap_id, ret);
-				if (priv->fw_ready)
-					wav500_umi_stop_vap_traffic(priv, vif->vap_id);
-				vif->ap_started = false;
-				netif_carrier_off(vif->ndev);
+				wav500_halt_ap_vif(priv, vif);
+				wav500_csa_free_vif_beacon(vif);
+				continue;
 			}
 		}
 		{
@@ -2024,6 +2053,21 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 
 			wav500_csa_free_vif_beacon(vif);
 			cfg80211_ch_switch_notify(ndev, &chandef, link_id);
+		}
+	}
+	if (!wav500_any_ap_started(priv) && !priv->scanning &&
+	    !priv->cac_active && !READ_ONCE(priv->test_ap_active) &&
+	    READ_ONCE(priv->radio_on)) {
+		wav500_coc_stop(priv);
+		WRITE_ONCE(priv->radio_on, false);
+		priv->op_freq = 0;
+		priv->op_width = 0;
+		priv->op_cf1 = 0;
+		priv->cur_txpower_dbm = 0;
+		if (priv->fw_ready) {
+			if (priv->radar_enabled)
+				wav500_umi_enable_radar(priv, false);
+			wav500_umi_set_radio_mode(priv, false);
 		}
 	}
 	return;
@@ -2063,17 +2107,16 @@ err_csa_rollback:
 			/*
 			 * Do not leave APs transmitting with unverified TX
 			 * power or on an unknown channel after failed rollback.
+			 * Stop CoC and cleanly tear down STAs + VAPs while the
+			 * radio is still ON before powering the radio down.
 			 */
+			wav500_coc_stop(priv);
 			for (v = 0; v < WAV500_MAX_VAPS; v++) {
 				struct wav500_vif *vif = priv->vifs[v];
 
 				if (!vif || !vif->ap_started)
 					continue;
-				if (priv->fw_ready && vif->beacon_set && vif->wmm_set)
-					wav500_umi_stop_vap_traffic(priv, vif->vap_id);
-				vif->ap_started = false;
-				if (vif->ndev)
-					netif_carrier_off(vif->ndev);
+				wav500_halt_ap_vif(priv, vif);
 			}
 			WRITE_ONCE(priv->radio_on, false);
 			priv->op_freq = 0;

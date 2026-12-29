@@ -390,32 +390,36 @@ return view.extend({
 						E('td', { 'class': 'td right top' }, E('strong', {}, _('Peak:'))),
 						E('td', { 'class': 'td', 'data-graph': 'temp_peak' }, '-'),
 					]),
-					(!isNaN(tsource_hot) ?
-						E('tr', { 'class': 'tr' }, [
-							E('td', { 'class': 'td right top' }, E('strong', { 'class': 'graph_legend hot' }, _('Hot:'))),
-							E('td', { 'class': 'td', 'data-graph': 'temp_hot' }, tsource_hot + ' °C'),
+					E('tr', {
+						'class': 'tr',
+						'data-graph': 'temp_hot_row',
+						'style': isNaN(tsource_hot) ? 'display:none' : '',
+					}, [
+						E('td', { 'class': 'td right top' }, E('strong', { 'class': 'graph_legend hot' }, _('Hot:'))),
+						E('td', { 'class': 'td', 'data-graph': 'temp_hot' }, !isNaN(tsource_hot) ? (tsource_hot + ' °C') : '-'),
 
-							E('td', { 'class': 'td right top' }),
-							E('td', { 'class': 'td right top' }),
-							E('td', { 'class': 'td right top' }),
-							E('td', { 'class': 'td right top' }),
-							E('td', { 'class': 'td right top' }),
-							E('td', { 'class': 'td right top' }),
-						]) : ''
-					),
-					(!isNaN(tsource_overheat) ?
-						E('tr', { 'class': 'tr' }, [
-							E('td', { 'class': 'td right top' }, E('strong', { 'class': 'graph_legend overheat' }, _('Overheat:'))),
-							E('td', { 'class': 'td', 'data-graph': 'temp_overheat' }, tsource_overheat + ' °C'),
+						E('td', { 'class': 'td right top' }),
+						E('td', { 'class': 'td right top' }),
+						E('td', { 'class': 'td right top' }),
+						E('td', { 'class': 'td right top' }),
+						E('td', { 'class': 'td right top' }),
+						E('td', { 'class': 'td right top' }),
+					]),
+					E('tr', {
+						'class': 'tr',
+						'data-graph': 'temp_overheat_row',
+						'style': isNaN(tsource_overheat) ? 'display:none' : '',
+					}, [
+						E('td', { 'class': 'td right top' }, E('strong', { 'class': 'graph_legend overheat' }, _('Overheat:'))),
+						E('td', { 'class': 'td', 'data-graph': 'temp_overheat' }, !isNaN(tsource_overheat) ? (tsource_overheat + ' °C') : '-'),
 
-							E('td', { 'class': 'td right top' }),
-							E('td', { 'class': 'td right top' }),
-							E('td', { 'class': 'td right top' }),
-							E('td', { 'class': 'td right top' }),
-							E('td', { 'class': 'td right top' }),
-							E('td', { 'class': 'td right top' }),
-						]) : ''
-					),
+						E('td', { 'class': 'td right top' }),
+						E('td', { 'class': 'td right top' }),
+						E('td', { 'class': 'td right top' }),
+						E('td', { 'class': 'td right top' }),
+						E('td', { 'class': 'td right top' }),
+						E('td', { 'class': 'td right top' }),
+					]),
 				]),
 				E('br'),
 				tpoints_section || '',
@@ -440,13 +444,21 @@ return view.extend({
 					dom.content(tab.querySelector('[data-graph="temp_min"]'), !isNaN(info.line_min[0]) ? (info.line_min[0] + ' °C') : '-');
 					dom.content(tab.querySelector('[data-graph="temp_avg"]'), !isNaN(info.line_average[0]) ? (info.line_average[0] + ' °C') : '-');
 					dom.content(tab.querySelector('[data-graph="temp_peak"]'), !isNaN(info.line_peak[0]) ? (info.line_peak[0] + ' °C') : '-');
+					let hotRow = tab.querySelector('[data-graph="temp_hot_row"]');
 					let hotEl = tab.querySelector('[data-graph="temp_hot"]');
 					if(hotEl) {
 						dom.content(hotEl, !isNaN(info.temp_hot) ? (info.temp_hot + ' °C') : '-');
 					};
+					if(hotRow) {
+						hotRow.style.display = isNaN(info.temp_hot) ? 'none' : '';
+					};
+					let ohRow = tab.querySelector('[data-graph="temp_overheat_row"]');
 					let ohEl = tab.querySelector('[data-graph="temp_overheat"]');
 					if(ohEl) {
 						dom.content(ohEl, !isNaN(info.temp_overheat) ? (info.temp_overheat + ' °C') : '-');
+					};
+					if(ohRow) {
+						ohRow.style.display = isNaN(info.temp_overheat) ? 'none' : '';
 					};
 				}
 			);
