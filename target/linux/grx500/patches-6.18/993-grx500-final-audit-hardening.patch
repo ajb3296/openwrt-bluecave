@@ -1,0 +1,629 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] grx500: harden CBM NAPI/EQM, HDMA/CBM probe, CGU PLL, PCIe MSI remove, and SSO LEDs
+
+Address verified findings from the full-codebase audit of 59a6d8b5:
+- xrx500-cbm.c: prevent rx->next out-of-bounds read and data race after
+  napi_complete_done(); keep per-port CBM_EQM_IGP_IRNEN masked (0) and
+  preserve POCC when !own_cbm.
+- hdma.h / hdma.c: validate DMA_ID and DT IRQ presence, clear stale
+  pctrl->dev/ports/membase on probe failure, unwind chained IRQ/domain/
+  descs/tasklet on devm_request_irq() failure, and hold pch->ch_lock
+  across HW register writes in desc_clear / p2p_cfg / p2p_clear.
+- cbm.c: use devm_clk_get_optional_enabled() so devm LIFO unregisters
+  cbm_isr_0 before disabling cbm_clk, and clear g_cbm_*_base globals on
+  probe failure/remove.
+- clk-cgu-pll.c: read PLL lock bit directly in .is_enabled instead of
+  sleeping in regmap_read_poll_timeout() under clk_enable_lock().
+- pcie-intel-gw.c: wire .deinit = intel_pcie_rc_deinit to tear down
+  xRX500 MSI PIC and chained GIC handlers before gating core_clk and
+  asserting core_rst (also covering late dw_pcie_host_init() errors),
+  and report endianness accurately on LE builds.
+- leds-lgm-sso.c: compute hardware blink delays into locals before
+  software-blink fallback checks and guard against 32-bit sum overflow
+  and zero rate.
+- arch/mips/intel-mips/{time,irq}.c: release DT node refs with of_node_put().
+
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -1515,13 +1515,18 @@
+ /* Manager port bring-up */
+ 
+ /* Arm one CPU ingress port of the enqueue manager. */
+-static void xrx500_cbm_eqm_cpu_port(struct xrx500_cbm *priv, u32 pid)
++static void xrx500_cbm_eqm_cpu_port(struct xrx500_cbm *priv, u32 pid,
++				    bool own_cbm)
+ {
+ 	cbm_w32(priv->eqm, eqm_cpu_off(pid, CBM_EQM_IGP_CFG),
+ 		CBM_EQM_CPU_IGP_CFG_VAL);
+-	cbm_w32(priv->eqm, eqm_cpu_off(pid, CBM_EQM_IGP_POCC), 0);
+-	cbm_w32(priv->eqm, eqm_cpu_off(pid, CBM_EQM_IGP_IRNEN),
+-		CBM_EQM_CPU_IGP_IRNEN_ALL);
++	if (own_cbm)
++		cbm_w32(priv->eqm, eqm_cpu_off(pid, CBM_EQM_IGP_POCC), 0);
++	/* Keep per-port EQM CPU interrupts masked (matching cbm.c eqm_intr_ctrl(0)):
++	 * cbm_isr_0 only services port 0, and leaving ports 1..3 unmasked would
++	 * raise unhandled IRNs under LLTX across all 4 VPEs.
++	 */
++	cbm_w32(priv->eqm, eqm_cpu_off(pid, CBM_EQM_IGP_IRNEN), 0);
+ 	wmb(); /* the port must be armed before it is requested through */
+ }
+ 
+@@ -2416,10 +2421,14 @@
+ 					   rx->boff, rx->buf_len - rx->boff);
+ 		}
+ 
+-		rx->next = idx + 1;
+-		if (rx->next == rx->ring_len) {
+-			rx->next = 0;
+-			rx->stats.wraps++;
++		{
++			unsigned int next = idx + 1;
++
++			if (next == rx->ring_len) {
++				next = 0;
++				rx->stats.wraps++;
++			}
++			WRITE_ONCE(rx->next, next);
+ 		}
+ 		done++;
+ 	}
+@@ -2427,21 +2436,26 @@
+ 	/*
+ 	 * Unmasking the channel is what makes the next frame arrive, so a
+ 	 * failure here is a receive path that goes quiet with nothing to read.
+-	 * Say so instead.
++	 * Say so instead. Snapshot rx->next before napi_complete_done() so a
++	 * concurrent poll on another VPE cannot race with the recheck index.
+ 	 */
+-	if (done < budget && napi_complete_done(napi, done) &&
+-	    !rx->aborted && READ_ONCE(rx->active)) {
+-		if (ltq_dma_chan_irq_enable(priv->rx_chan)) {
+-			xrx500_cbm_rx_abort(priv, "channel interrupt not rearmed");
+-		} else {
+-			struct xrx500_cbm_rxd d;
++	{
++		unsigned int recheck_idx = rx->next;
++
++		if (done < budget && napi_complete_done(napi, done) &&
++		    !rx->aborted && READ_ONCE(rx->active)) {
++			if (ltq_dma_chan_irq_enable(priv->rx_chan)) {
++				xrx500_cbm_rx_abort(priv, "channel interrupt not rearmed");
++			} else {
++				struct xrx500_cbm_rxd d;
+ 
+-			xrx500_cbm_rxd_read(&rx->ring[rx->next], &d);
+-			if (!(d.ctl & CBM_RXD_CTL_OWN) &&
+-			    (d.ctl & CBM_RXD_CTL_C) &&
+-			    napi_schedule_prep(napi)) {
+-				ltq_dma_chan_irq_disable(priv->rx_chan);
+-				__napi_schedule(napi);
++				xrx500_cbm_rxd_read(&rx->ring[recheck_idx], &d);
++				if (!(d.ctl & CBM_RXD_CTL_OWN) &&
++				    (d.ctl & CBM_RXD_CTL_C) &&
++				    napi_schedule_prep(napi)) {
++					ltq_dma_chan_irq_disable(priv->rx_chan);
++					__napi_schedule(napi);
++				}
+ 			}
+ 		}
+ 	}
+@@ -3557,7 +3571,7 @@
+ 	for (i = 0; i < CBM_CPU_PORT_NUM; i++)
+ 		xrx500_cbm_dqm_cpu_port(priv, i);
+ 	for (i = 0; i < CBM_CPU_PORT_NUM; i++)
+-		xrx500_cbm_eqm_cpu_port(priv, i);
++		xrx500_cbm_eqm_cpu_port(priv, i, own_cbm);
+ 
+ 	/*
+ 	 * Every port the conduit serves gets its own dequeue port, egress path
+--- a/drivers/net/ethernet/lantiq/dma/hdma.h
++++ b/drivers/net/ethernet/lantiq/dma/hdma.h
+@@ -220,6 +220,7 @@
+ 	void __iomem *membase;
+ 	u32 chained_irq;
+ 	u32 irq_base;
++	struct irq_domain *irq_domain;
+ 	u32 port_nrs; /* For the current controller */
+ 	u32 chans;
+ 	u32 ver;
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -927,8 +927,10 @@
+ 	struct device_node *node = pctrl->dev->of_node;
+ 	struct irq_domain *domain;
+ 
+-	if (of_irq_to_resource_table(node, &irqres, 1) != 1)
+-		return 0;
++	if (of_irq_to_resource_table(node, &irqres, 1) != 1) {
++		dev_err(pctrl->dev, "Can't get DMA controller IRQ\n");
++		return -EINVAL;
++	}
+ 
+ 	pctrl->irq_base = irq_alloc_descs(-1, 0, pctrl->chans,
+ 					  numa_node_id());
+@@ -943,8 +945,11 @@
+ 	if (!domain) {
+ 		dev_err(pctrl->dev, "Can't create legacy IRQ domain\n");
+ 		irq_free_descs(pctrl->irq_base, pctrl->chans);
++		pctrl->irq_base = 0;
++		pctrl->chained_irq = 0;
+ 		return -ENODEV;
+ 	}
++	pctrl->irq_domain = domain;
+ 
+ 	/*
+ 	 * v6.18: irq_set_chained_handler_and_data folds the AVM
+@@ -1112,6 +1117,21 @@
+ 				dev_err(pctrl->dev,
+ 					"Failed to register irq %d on chan %d %s\n",
+ 					pch->irq, pch->nr, pctrl->name);
++				if (pctrl->chained_irq) {
++					irq_set_chained_handler_and_data(
++						pctrl->chained_irq, NULL, NULL);
++					pctrl->chained_irq = 0;
++				}
++				tasklet_kill(&pctrl->dma_tasklet);
++				if (pctrl->irq_domain) {
++					irq_domain_remove(pctrl->irq_domain);
++					pctrl->irq_domain = NULL;
++				}
++				if (pctrl->irq_base) {
++					irq_free_descs(pctrl->irq_base,
++						       pctrl->chans);
++					pctrl->irq_base = 0;
++				}
+ 				return -ENODEV;
+ 			}
+ 		}
+@@ -1193,7 +1213,8 @@
+ 	pctrl->membase = devm_ioremap_resource(&pdev->dev, memres);
+ 	if (IS_ERR(pctrl->membase)) {
+ 		dev_err(&pdev->dev, "failed to remap dma resource\n");
+-		return PTR_ERR(pctrl->membase);
++		err = PTR_ERR(pctrl->membase);
++		goto err_clear;
+ 	}
+ 
+ 	err = dma_set_mask(pctrl->dev, DMA_BIT_MASK(32));
+@@ -1202,22 +1223,34 @@
+ 		if (err) {
+ 			dev_err(&pdev->dev,
+ 				"No usable DMA configuration, aborting\n");
+-			return err;
++			goto err_clear;
+ 		}
+ 	}
+ 
+ 	id = ltq_dma_r32(pctrl, DMA_ID);
++	if (id == 0 || id == U32_MAX) {
++		dev_err(&pdev->dev, "invalid DMA_ID 0x%08x\n", id);
++		err = -ENODEV;
++		goto err_clear;
++	}
+ 	pctrl->chans = MS(id, DMA_ID_CHNR);
+ 	pctrl->port_nrs = MS(id, DMA_ID_PRTNR);
+ 	pctrl->ver = MS(id, DMA_ID_REV);
++	if (!pctrl->port_nrs || !pctrl->chans ||
++	    pctrl->chans > MAX_DMA_CHAN_PER_PORT) {
++		dev_err(&pdev->dev, "invalid DMA geometry ports=%u chans=%u\n",
++			pctrl->port_nrs, pctrl->chans);
++		err = -ENODEV;
++		goto err_clear;
++	}
+ 
+ 	err = dma_cfg_init(pctrl, cfg);
+ 	if (err)
+-		return err;
++		goto err_clear;
+ 
+ 	err = dma_ctrl_init(pctrl);
+ 	if (err)
+-		return err;
++		goto err_clear;
+ 
+ 	/* Link platform with driver data for retrieving */
+ 	platform_set_drvdata(pdev, pctrl);
+@@ -1228,6 +1261,12 @@
+ 		cidx, pctrl->name, (unsigned long)memres->start, irq);
+ 
+ 	return 0;
++
++err_clear:
++	pctrl->dev = NULL;
++	pctrl->ports = NULL;
++	pctrl->membase = NULL;
++	return err;
+ }
+ 
+ /* 1. */
+@@ -1837,7 +1876,6 @@
+ 	pch->desc_len = 0;
+ 	pch->desc_phys = 0;
+ 	pch->desc_configured = false;
+-	mutex_unlock(&pch->ch_lock);
+ 
+ 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
+@@ -1845,6 +1883,7 @@
+ 	ltq_dma_w32(pctrl, 0, DMA_CDLEN);
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 
++	mutex_unlock(&pch->ch_lock);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(ltq_dma_chan_desc_clear);
+@@ -1881,8 +1920,6 @@
+ 	tch->pkt_size = pkt_size;
+ 	tch->p2pcpy = 1;
+ 	tch->global_buffer_len = pkt_size;
+-	tch->desc_configured = true;
+-	mutex_unlock(&tch->ch_lock);
+ 
+ 	spin_lock_irqsave(&tctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(tctrl, tch->nr, DMA_CS);
+@@ -1892,6 +1929,8 @@
+ 	ltq_dma_w32(tctrl, pkt_size & DMA_CGBL_GBL, DMA_CGBL);
+ 	spin_unlock_irqrestore(&tctrl->ctrl_lock, flags);
+ 
++	tch->desc_configured = true;
++	mutex_unlock(&tch->ch_lock);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(ltq_dma_chan_p2p_cfg);
+@@ -1915,7 +1954,6 @@
+ 	tch->p2pcpy = 0;
+ 	tch->global_buffer_len = 0;
+ 	tch->desc_configured = false;
+-	mutex_unlock(&tch->ch_lock);
+ 
+ 	spin_lock_irqsave(&tctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(tctrl, tch->nr, DMA_CS);
+@@ -1925,6 +1963,7 @@
+ 	ltq_dma_w32(tctrl, 0, DMA_CDLEN);
+ 	spin_unlock_irqrestore(&tctrl->ctrl_lock, flags);
+ 
++	mutex_unlock(&tch->ch_lock);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(ltq_dma_chan_p2p_clear);
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
+@@ -477,30 +477,22 @@
+ 
+ 	/*
+ 	 * (d) The gate. Without it the common clock framework switches the
+-	 * datapath off again as an unused clock during late boot.
++	 * datapath off again as an unused clock during late boot. Use the
++	 * devm-managed enabled variant so devm LIFO teardown unregisters
++	 * cbm_isr_0 BEFORE disabling cbm_clk on probe error or remove.
+ 	 */
+-	cbm_clk = devm_clk_get_optional(dev, "cbm");
++	cbm_clk = devm_clk_get_optional_enabled(dev, "cbm");
+ 	if (IS_ERR(cbm_clk)) {
+ 		ret = PTR_ERR(cbm_clk);
+-		dev_err(dev, "cbm: clk_get failed: %d\n", ret);
++		dev_err(dev, "cbm: clk_get_optional_enabled failed: %d\n", ret);
+ 		cbm_clk = NULL;
+ 		goto err;
+ 	}
+-	if (cbm_clk) {
+-		ret = clk_prepare_enable(cbm_clk);
+-		if (ret) {
+-			dev_err(dev,
+-				"cbm: clk_prepare_enable failed: %d\n",
+-				ret);
+-			cbm_clk = NULL;
+-			goto err;
+-		}
+-	}
+ 
+ 	ret = cbm_buf_init_pools(dev);
+ 	if (ret) {
+ 		dev_err(dev, "cbm: cbm_buf_init_pools failed: %d\n", ret);
+-		goto err_clk;
++		goto err;
+ 	}
+ 
+ 	cbm_pdev_cache = pdev;
+@@ -511,20 +503,19 @@
+ 	ret = cbm_hw_init(pdev);
+ 	if (ret) {
+ 		dev_err(dev, "cbm: cbm_hw_init failed: %d\n", ret);
+-		goto err_clk;
++		goto err;
+ 	}
+ 
+ 	dev_dbg(dev, "cbm: interrupt line %d collected\n", irqs[0]);
+ 
+ 	/*
+-	 * Failure here unwinds through err_clk because the carve allocator's
+-	 * pool storage is devm-managed and releases automatically when the
+-	 * device unbinds.
++	 * Failure here unwinds through err because devm LIFO releases
++	 * cbm_isr_0 before disabling cbm_clk and freeing the carve pool.
+ 	 */
+ 	ret = tmu_init();
+ 	if (ret) {
+ 		dev_err(dev, "cbm: tmu_init failed: %d\n", ret);
+-		goto err_clk;
++		goto err;
+ 	}
+ 
+ 	if (g_cbm_qidt_base) {
+@@ -674,12 +665,10 @@
+ 		ltq_dma_chan_desc_clear((u32)cbm_eqm_rx_chans[eqm_opened].chan);
+ 		ltq_free_dma((u32)cbm_eqm_rx_chans[eqm_opened].chan);
+ 	}
+-err_clk:
+-	if (cbm_clk) {
+-		clk_disable_unprepare(cbm_clk);
+-		cbm_clk = NULL;
+-	}
+ err:
++	for (i = 0; i < (int)ARRAY_SIZE(cbm_ioremap_table); i++)
++		*cbm_ioremap_table[i].store = NULL;
++	cbm_clk = NULL;
+ 	cbm_pdev_cache = NULL;
+ 	atomic_dec(&cbm_probe_count);
+ 	return ret;
+@@ -688,10 +677,9 @@
+ /*
+  * cbm_xrx500_remove - tear down in reverse.
+  *
+- * This function only needs to undo what is NOT devm-tracked: -
+- * clk_disable_unprepare (devm undoes _get, not _enable) - atomic_dec the
++ * This function only needs to undo what is NOT devm-tracked: - atomic_dec the
+  * probe guard - clear the g_cbm_buff buffer pointers so a re-bind sees them
+- * empty
++ * empty (cbm_clk is managed by devm_clk_get_optional_enabled)
+  */
+ static void cbm_xrx500_remove(struct platform_device *pdev)
+ {
+@@ -710,10 +698,9 @@
+ 	g_cbm_buff.std_buf_base = NULL;
+ 	g_cbm_buff.std_buf_addr = NULL;
+ 
+-	if (cbm_clk) {
+-		clk_disable_unprepare(cbm_clk);
+-		cbm_clk = NULL;
+-	}
++	for (i = 0; i < (int)ARRAY_SIZE(cbm_ioremap_table); i++)
++		*cbm_ioremap_table[i].store = NULL;
++	cbm_clk = NULL;
+ 	cbm_pdev_cache = NULL;
+ 	atomic_dec(&cbm_probe_count);
+ }
+--- a/drivers/clk/intel/clk-cgu-pll.c
++++ b/drivers/clk/intel/clk-cgu-pll.c
+@@ -50,14 +50,6 @@
+ 	*frac = intel_get_clk_val(pll->map, pll->reg, 9, 21);
+ }
+ 
+-static int intel_wait_pll_lock(struct intel_clk_pll *pll, int bit_idx)
+-{
+-	unsigned int val;
+-
+-	return regmap_read_poll_timeout(pll->map, pll->reg, val,
+-					val & BIT(bit_idx), 10, 1000);
+-}
+-
+ static unsigned long
+ intel_grx500_pll_recalc_rate(struct clk_hw *hw, unsigned long prate)
+ {
+@@ -73,12 +65,10 @@
+ {
+ 	struct intel_clk_pll *pll = to_intel_clk_pll(hw);
+ 
+-	if (intel_wait_pll_lock(pll, 1)) {
+-		pr_err("%s: pll: %s is not locked!\n",
+-		       __func__, clk_hw_get_name(hw));
+-		return 0;
+-	}
+-
++	/*
++	 * CCF invokes .is_enabled under clk_enable_lock() (IRQs disabled);
++	 * read the PLL lock bit directly instead of sleeping in a poll loop.
++	 */
+ 	return intel_get_clk_val(pll->map, pll->reg, 1, 1);
+ }
+ 
+--- a/drivers/pci/controller/dwc/pcie-intel-gw.c
++++ b/drivers/pci/controller/dwc/pcie-intel-gw.c
+@@ -647,7 +647,6 @@
+ 	struct dw_pcie_rp *pp = &pcie->pci.pp;
+ 
+ 	dw_pcie_host_deinit(pp);
+-	__intel_pcie_remove(pcie);
+ }
+ 
+ static int intel_pcie_suspend_noirq(struct device *dev)
+@@ -680,11 +679,27 @@
+ 	return intel_pcie_host_setup(pcie);
+ }
+ 
++static void intel_pcie_xrx500_msi_exit(void *data);
++
++static void intel_pcie_rc_deinit(struct dw_pcie_rp *pp)
++{
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	struct intel_pcie *pcie = dev_get_drvdata(pci->dev);
++
++	/* Tear down MSI PIC and chained GIC handlers BEFORE gating core_clk
++	 * and asserting core_rst in __intel_pcie_remove().
++	 */
++	if (pcie->msi.pic)
++		devm_release_action(pci->dev, intel_pcie_xrx500_msi_exit, pcie);
++	__intel_pcie_remove(pcie);
++}
++
+ static const struct dw_pcie_ops intel_pcie_ops = {
+ };
+ 
+ static const struct dw_pcie_host_ops intel_pcie_dw_ops = {
+ 	.init = intel_pcie_rc_init,
++	.deinit = intel_pcie_rc_deinit,
+ };
+ 
+ static void intel_pcie_xrx500_msi_ack(struct irq_data *d)
+@@ -828,16 +843,22 @@
+ 	unsigned long flags;
+ 	int i;
+ 
++	if (!pcie->msi.pic)
++		return;
++
+ 	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
+ 	for (i = 0; i < XRX500_MSI_PIC_TABLE_SZ; i++)
+ 		writel(XRX500_MSI_PIC_INT_DISABLE, pcie->msi.pic + i * 4);
+ 	(void)readl(pcie->msi.pic);
++	pcie->msi.pic = NULL;
+ 	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
+ 
+ 	for (i = 0; i < XRX500_MSI_MAX_IRQS; i++) {
+-		if (pcie->msi.slots[i].gic_irq > 0)
++		if (pcie->msi.slots[i].gic_irq > 0) {
+ 			irq_set_chained_handler_and_data(
+ 				pcie->msi.slots[i].gic_irq, NULL, NULL);
++			pcie->msi.slots[i].gic_irq = 0;
++		}
+ 	}
+ 	dw_pcie_free_msi(&pcie->pci.pp);
+ }
+@@ -871,8 +892,10 @@
+ 	pp->msi_irq_chip = &intel_pcie_xrx500_msi_chip;
+ 
+ 	ret = dw_pcie_allocate_domains(pp);
+-	if (ret)
++	if (ret) {
++		pcie->msi.pic = NULL;
+ 		return ret;
++	}
+ 
+ 	for (i = 0; i < XRX500_MSI_MAX_IRQS; i++) {
+ 		char name[8];
+@@ -888,6 +911,7 @@
+ 				irq_set_chained_handler_and_data(
+ 					pcie->msi.slots[j].gic_irq, NULL, NULL);
+ 			dw_pcie_free_msi(pp);
++			pcie->msi.pic = NULL;
+ 			return irq;
+ 		}
+ 		pcie->msi.slots[i].pcie = pcie;
+@@ -904,7 +928,7 @@
+ 
+ 	dev_info(dev, "xRX500 MSI PIC enabled (base %pa, %d vectors, endian=%u)\n",
+ 		 &pcie->msi.phy_base, XRX500_MSI_MAX_IRQS,
+-		 pcie->inbound_swap ? 1 : 0);
++		 (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) && pcie->inbound_swap) ? 1 : 0);
+ 	return 0;
+ }
+ 
+@@ -918,6 +942,7 @@
+ 
+ static const struct dw_pcie_host_ops intel_pcie_xrx500_dw_ops = {
+ 	.init = intel_pcie_xrx500_rc_init,
++	.deinit = intel_pcie_rc_deinit,
+ 	.msi_init = intel_pcie_xrx500_msi_init,
+ };
+ 
+--- a/drivers/leds/blink/leds-lgm-sso.c
++++ b/drivers/leds/blink/leds-lgm-sso.c
+@@ -314,32 +314,35 @@
+ }
+ 
+ static int
+-delay_to_freq_idx(struct sso_led *led, unsigned long *delay_on,
+-		  unsigned long *delay_off)
++delay_to_freq_idx(struct sso_led *led, unsigned long delay_on,
++		  unsigned long delay_off, unsigned long *out_on,
++		  unsigned long *out_off)
+ {
+ 	struct sso_led_priv *priv = led->priv;
+-	unsigned long delay;
++	u64 delay;
+ 	int freq_idx;
+-	u32 freq;
++	u32 freq, rate;
+ 
+-	if (!*delay_on && !*delay_off) {
+-		*delay_on = *delay_off = (1000 / priv->freq[0]) / 2;
++	if (!delay_on && !delay_off) {
++		rate = priv->freq[0];
++		if (!rate)
++			return -EINVAL;
++		*out_on = *out_off = (1000 / rate) / 2 ?: 1;
+ 		return 0;
+ 	}
+ 
+-	delay = *delay_on + *delay_off;
+-	freq = 1000 / delay;
++	delay = (u64)delay_on + (u64)delay_off;
++	freq = (delay > 1000) ? 0 : (u32)(1000 / delay);
+ 
+ 	freq_idx = sso_get_blink_rate_idx(priv, freq);
+ 	if (freq_idx == -1)
+ 		freq_idx = MAX_FREQ_RANK - 1;
+ 
+-	delay = 1000 / priv->freq[freq_idx];
+-	*delay_on = *delay_off = delay / 2;
+-
+-	if (!*delay_on)
+-		*delay_on = *delay_off = 1;
++	rate = priv->freq[freq_idx];
++	if (!rate)
++		return -EINVAL;
+ 
++	*out_on = *out_off = (1000 / rate) / 2 ?: 1;
+ 	return freq_idx;
+ }
+ 
+@@ -349,11 +352,15 @@
+ {
+ 	struct sso_led_priv *priv;
+ 	struct sso_led *led;
++	unsigned long hw_on, hw_off;
+ 	int freq_idx;
+ 
+ 	led = cdev_to_sso_led_data(led_cdev);
+ 	priv = led->priv;
+-	freq_idx = delay_to_freq_idx(led, delay_on, delay_off);
++	freq_idx = delay_to_freq_idx(led, *delay_on, *delay_off,
++				     &hw_on, &hw_off);
++	if (freq_idx < 0)
++		return 1;
+ 
+ 	/*
+ 	 * Only a pin in one of the upper two groups has a rate field of its
+@@ -375,9 +382,11 @@
+ 	if (!sso_led_duty(led, led->desc.brightness))
+ 		return 1;
+ 
++	*delay_on = hw_on;
++	*delay_off = hw_off;
+ 	sso_led_freq_set(priv, led->desc.pin, freq_idx);
+ 	regmap_update_bits(priv->mmap, SSO_CON2, BIT(led->desc.pin),
+-			   1 << led->desc.pin);
++			   BIT(led->desc.pin));
+ 	led->desc.freq_idx = freq_idx;
+ 	led->desc.blink_rate = priv->freq[freq_idx];
+ 	led->desc.blinking = 1;
+--- a/arch/mips/intel-mips/time.c
++++ b/arch/mips/intel-mips/time.c
+@@ -25,6 +25,7 @@
+ 	}
+ 
+ 	clk = of_clk_get(np, 0);
++	of_node_put(np);
+ 	if (IS_ERR(clk)) {
+ 		pr_err("Failed to get CPU clock: %ld\n", PTR_ERR(clk));
+ 		return;
+--- a/arch/mips/intel-mips/irq.c
++++ b/arch/mips/intel-mips/irq.c
+@@ -21,6 +21,7 @@
+ 					    "mti,cpu-interrupt-controller");
+ 	if (!cpu_has_veic && !intc_node)
+ 		mips_cpu_irq_init();
++	of_node_put(intc_node);
+ 
+ 	irqchip_init();
+ }

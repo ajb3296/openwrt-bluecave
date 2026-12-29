@@ -534,7 +534,7 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 		struct wav500_dp_ring *d = &priv->tx_ring;
 		struct wav500_dp_ring *rx = &priv->rx_ring;
 		struct wav500_dp_ring *brx = &priv->bss_rx_ring;
-		struct wav500_vif *pvif = READ_ONCE(priv->primary_vif);
+		int qstop = -1;
 		u32 r_read = READ_ONCE(r->read_idx);
 		u32 d_read = READ_ONCE(d->read_idx);
 		u32 gh = r->get_hds_off ? wav500_r32(priv, r->get_hds_off) : 0;
@@ -554,6 +554,11 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 				d_own_count +=
 					(le32_to_cpu(d->hds[di].w[3]) >> 31) & 1U;
 
+		wiphy_lock(priv->wiphy);
+		if (priv->primary_vif && priv->primary_vif->ndev)
+			qstop = netif_queue_stopped(priv->primary_vif->ndev);
+		wiphy_unlock(priv->wiphy);
+
 		return sysfs_emit(buf,
 			"ready=%d chi_magic=0x%08x irqs=%u irq_stat=0x%x rx_mgmt=%u tx_mgmt=%u rx_data=%u tx_data=%u\n"
 			"bss_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u db=0x%x gh_off=0x%x\n"
@@ -567,8 +572,7 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 			r->doorbell_off, r->get_hds_off,
 			dgh, READ_ONCE(d->write_idx), d_read,
 			bitmap_weight(d->in_use, d->count), d->count, dhead_own,
-			d_own_count,
-			(pvif && pvif->ndev) ? netif_queue_stopped(pvif->ndev) : -1,
+			d_own_count, qstop,
 			priv->tx_done_count, rxgh, brxgh);
 	}
 }
@@ -1047,6 +1051,11 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	wiphy_unlock(priv->wiphy);
 	wav500_cfg_unregister_primary_vif(priv);
 	wiphy_unregister(priv->wiphy);
+	if (priv->napi_dev) {
+		netif_napi_del(&priv->napi);
+		free_netdev(priv->napi_dev);
+		priv->napi_dev = NULL;
+	}
 	wav500_dma_cleanup_rings(priv);
 	if (priv->dp_rings_buf) {
 		dma_free_coherent(&pdev->dev, priv->dp_rings_len,

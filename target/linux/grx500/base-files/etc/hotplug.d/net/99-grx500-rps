@@ -20,20 +20,22 @@ case "$INTERFACE" in
 		;;
 esac
 
-[ "$(uci -q get network.@globals[0].packet_steering)" = "0" ] && exit 0
-
-pdev="$(readlink -f "/sys/class/net/$INTERFACE/device" 2>/dev/null)"
-case "$pdev" in
-	*/0001:01:00.0) mask=2 ;;
-	*/0000:01:00.0) mask=8 ;;
-	*)
-		case "$INTERFACE" in
-			phy1*|wlan1*) mask=2 ;;
-			phy0*|wlan0*) mask=8 ;;
-			*)            mask=8 ;;
-		esac
-		;;
-esac
+if [ "$(uci -q get network.@globals[0].packet_steering)" = "0" ]; then
+	mask=0
+else
+	pdev="$(readlink -f "/sys/class/net/$INTERFACE/device" 2>/dev/null)"
+	case "$pdev" in
+		*/0001:01:00.0) mask=2 ;;
+		*/0000:01:00.0) mask=8 ;;
+		*)
+			case "$INTERFACE" in
+				phy1*|wlan1*) mask=2 ;;
+				phy0*|wlan0*) mask=8 ;;
+				*)            mask=8 ;;
+			esac
+			;;
+	esac
+fi
 
 for q in /sys/class/net/"$INTERFACE"/queues/rx-*; do
 	[ -e "$q/rps_cpus" ] || continue

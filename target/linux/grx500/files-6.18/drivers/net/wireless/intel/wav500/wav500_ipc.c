@@ -244,6 +244,11 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				if (priv->man_slot_inflight[idx] == 0) {
 					__clear_bit(idx, priv->man_slot_busy);
 					priv->man_slot_quarantine_until[idx] = 0;
+				} else if (!priv->man_slot_quarantine_until[idx]) {
+					unsigned long q = jiffies +
+						msecs_to_jiffies(WAV500_MAN_SLOT_QUARANTINE_MS);
+
+					priv->man_slot_quarantine_until[idx] = q ? q : 1UL;
 				}
 			}
 			if (priv->man_pending && idx == priv->man_pending_idx &&
@@ -384,7 +389,11 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					    priv->cac_chandef.width == NL80211_CHAN_WIDTH_40 ? 1 : 0;
 					dfs_ok = !!(priv->cac_chandef.chan->flags &
 						    IEEE80211_CHAN_RADAR);
-				} else if (READ_ONCE(priv->radar_enabled)) {
+				} else if (READ_ONCE(priv->radar_enabled) &&
+					   !READ_ONCE(priv->scanning) &&
+					   (!READ_ONCE(priv->op_freq) ||
+					    READ_ONCE(priv->cur_freq) ==
+					    READ_ONCE(priv->op_freq))) {
 					pri_f = READ_ONCE(priv->cur_freq);
 					cf1 = READ_ONCE(priv->cur_cf1) ?: pri_f;
 					w = READ_ONCE(priv->cur_width);
@@ -473,7 +482,8 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	     (!READ_ONCE(priv->radio_on) || !READ_ONCE(priv->calibrated) ||
 	      !READ_ONCE(priv->cur_freq) || READ_ONCE(priv->scanning))) ||
 	    ((msg_id == WAV500_UMI_MAN_SET_ANTENNAS_REQ ||
-	      msg_id == WAV500_UMI_MAN_SET_TX_PWR_LIM) &&
+	      msg_id == WAV500_UMI_MAN_SET_TX_PWR_LIM ||
+	      msg_id == WAV500_UMI_MAN_POLL_CLIENT_REQ) &&
 	     !READ_ONCE(priv->radio_on)) ||
 	    (msg_id == WAV500_UMI_MAN_SET_TPC_CFG_REQ &&
 	     !READ_ONCE(priv->radio_on) && READ_ONCE(priv->calibrated))) {
@@ -564,6 +574,11 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 			if (priv->man_slot_inflight[slot_idx] == 0) {
 				__clear_bit(slot_idx, priv->man_slot_busy);
 				priv->man_slot_quarantine_until[slot_idx] = 0;
+			} else if (!priv->man_slot_quarantine_until[slot_idx]) {
+				unsigned long q = jiffies +
+					msecs_to_jiffies(WAV500_MAN_SLOT_QUARANTINE_MS);
+
+				priv->man_slot_quarantine_until[slot_idx] = q ? q : 1UL;
 			}
 		}
 		spin_unlock_irqrestore(&priv->ind_lock, flags);
@@ -883,7 +898,7 @@ int wav500_load_psdb(struct wav500_priv *priv)
 		nrows = get_unaligned_le32(d + off + 4);
 		ncols = get_unaligned_le32(d + off + 8);
 		if (ncols != 2 || nrows == 0 ||
-		    8 + (size_t)nrows * 8 > WAV500_MAN_REQ_PAYLOAD_MAX ||
+		    nrows > (WAV500_MAN_REQ_PAYLOAD_MAX - 8) / 8 ||
 		    off + 12 + (size_t)nrows * 8 > fw->size)
 			continue;
 
@@ -1601,7 +1616,7 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 	req[3] = (u8)((pri_ch - low_ch) >> 2);
 	/* Vendor core_cfg_send_set_chan (0x060c4c): req[11] = u8RadarDetection */
 	ch = priv->wiphy ? ieee80211_get_channel(priv->wiphy, freq) : NULL;
-	if (ch && (ch->flags & IEEE80211_CHAN_RADAR))
+	if (!READ_ONCE(priv->scanning) && ch && (ch->flags & IEEE80211_CHAN_RADAR))
 		req[11] = 1;
 	req[14] = 1; /* chan switch type: normal */
 

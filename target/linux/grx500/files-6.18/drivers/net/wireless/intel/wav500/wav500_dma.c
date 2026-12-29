@@ -1426,12 +1426,14 @@ static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 				 * rather than trusting w0[7:0].
 				 */
 				u8 bss_vap = (u8)((w0 >> 8) & 0xf);
-				u16 eapol_sid = (u8)(w0 & 0xff);
+				u16 eapol_sid = 0xff;
 
-				if (len >= ETH_HLEN)
-					wav500_sta_find_sid(priv, bss_vap,
-							    buf + ETH_ALEN,
-							    &eapol_sid);
+				if (len >= ETH_HLEN) {
+					if (wav500_sta_find_sid(priv, bss_vap,
+								buf + ETH_ALEN,
+								&eapol_sid))
+						eapol_sid = 0xff;
+				}
 				wav500_deliver_eth_frame(priv, bss_vap,
 							 (u8)eapol_sid,
 							 buf, len, false);
@@ -1933,13 +1935,28 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	rx_work = wav500_drain_data_rx(priv, budget);
 	total_work = bss_rx_work + bss_tx_work + tx_work + (u32)rx_work;
 
-	if (total_work)
+	bool cleared_stuck = false;
+
+	if (total_work) {
 		priv->napi_empty_polls = 0;
+	} else if (++priv->napi_empty_polls >= 3) {
+		u32 stuck_stat = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
+
+		priv->napi_empty_polls = 0;
+		if (stuck_stat) {
+			/* Clear stuck hardware get_hds counters BEFORE
+			 * napi_complete_done() so NAPI exclusivity prevents
+			 * racing with concurrent wav500_drain_data_rx() or
+			 * napi_disable()/wav500_pci_remove().
+			 */
+			wav500_clear_stuck_dp_irqs(priv, stuck_stat);
+			cleared_stuck = true;
+		}
+	}
 
 	if (rx_work < budget && napi_complete_done(napi, rx_work)) {
 		unsigned long flags;
 		bool rearm_napi = false;
-		u32 stuck_stat = 0;
 
 		spin_lock_irqsave(&priv->irq_mask_lock, flags);
 		if (priv->dp_irq_enabled) {
@@ -1955,17 +1972,12 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 			 * prevents re-enabling DP IRQs after MAC_FATAL/teardown.
 			 */
 			stat = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
-			if (stat) {
-				if (total_work || ++priv->napi_empty_polls < 3) {
-					if (napi_schedule_prep(napi)) {
-						wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
-						rearm_napi = true;
-					}
-				} else {
-					stuck_stat = stat;
-					priv->napi_empty_polls = 0;
+			if (stat && !cleared_stuck) {
+				if (napi_schedule_prep(napi)) {
+					wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
+					rearm_napi = true;
 				}
-			} else {
+			} else if (!stat) {
 				priv->napi_empty_polls = 0;
 			}
 		}
@@ -1973,8 +1985,6 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 
 		if (rearm_napi)
 			__napi_schedule(napi);
-		else if (stuck_stat)
-			wav500_clear_stuck_dp_irqs(priv, stuck_stat);
 	}
 	return rx_work;
 }

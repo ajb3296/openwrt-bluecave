@@ -365,14 +365,15 @@ return view.extend({
 				for(let tp of Object.values(tsource_tpoints)) {
 					tpoints_table.append(
 						E('tr', { 'class': 'tr' }, [
-							E('td', { 'class': 'td left' }, tp.type),
+							E('td', { 'class': 'td left' }, [ tp.type ]),
 							E('td', { 'class': 'td left' }, this.formatTemp(tp.temp) + ' °C' ),
 						])
 					);
 				};
 			};
 
-			this.tabsEl.append(E('div', { 'class': 'cbi-section', 'data-tab': tsource_path, 'data-tab-title': tsource_name }, [
+			let safe_tab_title = String(tsource_name).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+			this.tabsEl.append(E('div', { 'class': 'cbi-section', 'data-tab': tsource_path, 'data-tab-title': safe_tab_title }, [
 				csvg,
 				E('div', { 'class': 'right' }, E('small', { 'data-graph': 'scale' }, '-')),
 				E('br'),

@@ -74,6 +74,11 @@ apply() {
 	pin_irqs
 	tune_cbm_napi
 	steering="$(uci -q get network.@globals[0].packet_steering)"
+	if [ "$steering" = "0" ]; then
+		echo 0 > /proc/sys/net/core/rps_default_mask 2>/dev/null
+	else
+		echo 8 > /proc/sys/net/core/rps_default_mask 2>/dev/null
+	fi
 	for q in /sys/class/net/*/queues/rx-*; do
 		[ -e "$q/rps_cpus" ] || continue
 		dev=${q#/sys/class/net/}
@@ -112,5 +117,5 @@ start() {
 		done
 		sleep 5
 		apply
-	) &
+	) </dev/null >/dev/null 2>&1 &
 }

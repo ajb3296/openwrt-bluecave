@@ -614,7 +614,9 @@ static int xrx500_cbm_setup_tc(struct net_device *dev, enum tc_setup_type type,
 
 		flow_block_cb_incref(block_cb);
 		flow_block_cb_add(block_cb, f);
+		mutex_lock(&xrx500_pae_lock);
 		list_add_tail(&block_cb->driver_list, &xrx500_cbm_ft_block_list);
+		mutex_unlock(&xrx500_pae_lock);
 		return 0;
 	case FLOW_BLOCK_UNBIND:
 		block_cb = flow_block_cb_lookup(f->block, xrx500_cbm_ft_block_cb,
@@ -626,8 +628,8 @@ static int xrx500_cbm_setup_tc(struct net_device *dev, enum tc_setup_type type,
 			bool call_hw;
 
 			flow_block_cb_remove(block_cb, f);
-			list_del(&block_cb->driver_list);
 			mutex_lock(&xrx500_pae_lock);
+			list_del(&block_cb->driver_list);
 			call_hw = xrx500_pae_ops &&
 				  try_module_get(xrx500_pae_ops->owner);
 			xrx500_pae_ft_flush_block_locked(f->block, call_hw);

@@ -6,6 +6,7 @@
 # overwrites the custom GRX350 cross-core RPS layout.
 
 if [ "$1" = "0" ]; then
+	echo 0 > /proc/sys/net/core/rps_default_mask 2>/dev/null
 	for q in /sys/class/net/*/queues/rx-*; do
 		[ -e "$q/rps_cpus" ] || continue
 		dev=${q#/sys/class/net/}
@@ -14,5 +15,6 @@ if [ "$1" = "0" ]; then
 		echo 0 > "$q/rps_cpus" 2>/dev/null
 	done
 else
+	echo 8 > /proc/sys/net/core/rps_default_mask 2>/dev/null
 	/etc/init.d/grx500-rps apply_now
 fi

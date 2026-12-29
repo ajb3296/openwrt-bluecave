@@ -71,7 +71,7 @@ You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUS
    mkdir -p /tmp/owrt && tar -xf /tmp/sysupgrade.bin -C /tmp/owrt
    ```
 3. Verify the extracted image, active bank, and `fw_setenv`/`fw_printenv` **before** deleting any UBI volumes.
-   - The script below assumes `active_bank=A` (flashing OpenWrt to inactive **Bank B**; if `active_bank=B`, swap `kernelB`/`rootfsB` → `kernelA`/`rootfsA`, change the guard to `active_bank=B`, and use `update_chk=3` instead of `1`):
+   - The script below assumes `active_bank=A` (flashing OpenWrt to inactive **Bank B**; if `active_bank=B`, swap `kernelB`/`rootfsB` → `kernelA`/`rootfsA`, change the guards to `active_bank=B` and `CUR_CHK="2"` instead of `"0"`, and use `update_chk=3` instead of `1`):
    ```sh
    set -e
    KFILE=/tmp/owrt/sysupgrade-asus_blue-cave/kernel

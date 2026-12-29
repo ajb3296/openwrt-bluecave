@@ -53,9 +53,9 @@ document.head.append(E('style', {'type': 'text/css'},
 .temp-status-list-item {
 	display: inline-block;
 	flex-grow: 0;
-	-webkit-flex-grow 0;
+	-webkit-flex-grow: 0;
 	flex-shrink: 1;
-	-webkit-flex-shrink 1;
+	-webkit-flex-shrink: 1;
 	width: 29em;
 	word-wrap: break-word;
 	margin: 0px 4px 4px 0 !important;
@@ -280,8 +280,8 @@ return baseclass.extend({
 									E('span', {
 										'style'       : 'cursor:help; border-bottom:1px dotted',
 										'data-tooltip': tpointsString,
-									}, name) :
-									name
+									}, [ name ]) :
+									[ name ]
 								),
 								E('td', {
 										'class'     : 'td left',
@@ -400,8 +400,8 @@ return baseclass.extend({
 								E('span', {
 									'style'       : 'cursor:help; border-bottom:1px dotted',
 									'data-tooltip': tpointsString,
-								}, name) :
-								name
+								}, [ name ]) :
+								[ name ]
 							),
 						])
 					);

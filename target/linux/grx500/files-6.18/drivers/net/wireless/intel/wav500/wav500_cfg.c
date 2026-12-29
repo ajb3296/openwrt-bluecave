@@ -467,6 +467,8 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 
 	bool added_vap = false;
 	bool activated_vap = false;
+	bool installed_beacon = false;
+	bool installed_wmm = false;
 	bool turned_radio_on = false;
 	u32 prev_op_freq = priv->op_freq;
 	u8 prev_op_width = priv->op_width;
@@ -574,11 +576,13 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 					    settings->beacon.tail_len);
 		if (ret)
 			goto err_rollback;
+		installed_beacon = true;
 	}
 
 	ret = wav500_umi_set_wmm_default(priv, vif->vap_id);
 	if (ret)
 		goto err_rollback;
+	installed_wmm = true;
 	ret = wav500_umi_set_bss(priv, vif->vap_id);
 	if (ret)
 		goto err_rollback;
@@ -615,6 +619,7 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		WRITE_ONCE(priv->test_ap_active, false);
 		vif->ap_started = true;
 		netif_carrier_on(dev);
+		netif_wake_queue(dev);
 		spin_unlock_irqrestore(&priv->ind_lock, iflags);
 	}
 	wav500_dma_enable_irqs(priv);
@@ -623,9 +628,10 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 
 err_rollback:
 	{
+		bool teardown_vap = activated_vap || installed_beacon || installed_wmm;
 		int rm_ret = 0, db_ret = 0;
 
-		if (activated_vap) {
+		if (teardown_vap && vif->vap_activated) {
 			if (priv->fw_ready) {
 				if (vif->beacon_set && vif->wmm_set)
 					wav500_umi_stop_vap_traffic(priv, vif->vap_id);
@@ -638,7 +644,8 @@ err_rollback:
 				vif->wmm_set = false;
 			}
 		}
-		if (added_vap && (!activated_vap || !priv->fw_ready || rm_ret == 0)) {
+		if ((added_vap || teardown_vap) && vif->vap_added &&
+		    (!teardown_vap || !priv->fw_ready || rm_ret == 0)) {
 			if (priv->fw_ready)
 				db_ret = wav500_umi_vap_db_op(priv, vif->vap_id, false);
 			if (!priv->fw_ready || db_ret == 0)
@@ -824,6 +831,8 @@ wav500_cfg_add_virtual_intf(struct wiphy *wiphy, const char *name,
 	u8 mac[ETH_ALEN];
 	int vap_id, ret;
 
+	if (READ_ONCE(priv->removing))
+		return ERR_PTR(-ENODEV);
 	if (type != NL80211_IFTYPE_AP && type != NL80211_IFTYPE_STATION)
 		return ERR_PTR(-EOPNOTSUPP);
 
@@ -1793,17 +1802,21 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 	return 0;
 
 err_scan_rollback:
-	if (activated_vap) {
-		if (priv->fw_ready)
-			wav500_umi_remove_vap(priv, svap);
-		if (svif)
-			svif->vap_activated = false;
-	}
-	if (added_vap) {
-		if (priv->fw_ready)
-			wav500_umi_vap_db_op(priv, svap, false);
-		if (svif)
-			svif->vap_added = false;
+	{
+		int rm_ret = 0, db_ret = 0;
+
+		if (activated_vap) {
+			if (priv->fw_ready)
+				rm_ret = wav500_umi_remove_vap(priv, svap);
+			if (svif && (!priv->fw_ready || rm_ret == 0))
+				svif->vap_activated = false;
+		}
+		if (added_vap && (!activated_vap || !priv->fw_ready || rm_ret == 0)) {
+			if (priv->fw_ready)
+				db_ret = wav500_umi_vap_db_op(priv, svap, false);
+			if (svif && (!priv->fw_ready || db_ret == 0))
+				svif->vap_added = false;
+		}
 	}
 	if (turned_radio_on ||
 	    (!wav500_any_ap_started(priv) && !priv->scanning &&
@@ -2100,8 +2113,14 @@ err_csa_rollback:
 				priv->op_cf1 = 0;
 			}
 			if (chan_ok && priv->radar_enabled != prev_radar_enabled &&
-			    priv->fw_ready)
-				wav500_umi_enable_radar(priv, prev_radar_enabled);
+			    priv->fw_ready) {
+				if (wav500_umi_enable_radar(priv, prev_radar_enabled) &&
+				    prev_radar_enabled) {
+					dev_err(&priv->pdev->dev,
+						"csa rollback: ENABLE_RADAR(true) failed; halting active AP traffic\n");
+					chan_ok = false;
+				}
+			}
 		}
 		if (!tpc_ok || !chan_ok) {
 			/*
@@ -2136,11 +2155,40 @@ err_csa_rollback:
 				    !vif->ap_started || !vif->csa_prev_head ||
 				    !vif->csa_prev_head_len)
 					continue;
-				wav500_umi_set_beacon(priv, vif->vap_id,
-						      vif->csa_prev_head,
-						      vif->csa_prev_head_len,
-						      vif->csa_prev_tail,
-						      vif->csa_prev_tail_len);
+				ret = wav500_umi_set_beacon(priv, vif->vap_id,
+							    vif->csa_prev_head,
+							    vif->csa_prev_head_len,
+							    vif->csa_prev_tail,
+							    vif->csa_prev_tail_len);
+				if (ret) {
+					msleep(20);
+					ret = wav500_umi_set_beacon(priv, vif->vap_id,
+								    vif->csa_prev_head,
+								    vif->csa_prev_head_len,
+								    vif->csa_prev_tail,
+								    vif->csa_prev_tail_len);
+				}
+				if (ret) {
+					dev_err(&priv->pdev->dev,
+						"csa rollback: vap=%u SET_BEACON restore failed (%d); tearing down VAP\n",
+						vif->vap_id, ret);
+					wav500_halt_ap_vif(priv, vif);
+				}
+			}
+			if (!wav500_any_ap_started(priv) && !priv->scanning &&
+			    !priv->cac_active && !READ_ONCE(priv->test_ap_active) &&
+			    READ_ONCE(priv->radio_on)) {
+				wav500_coc_stop(priv);
+				WRITE_ONCE(priv->radio_on, false);
+				priv->op_freq = 0;
+				priv->op_width = 0;
+				priv->op_cf1 = 0;
+				priv->cur_txpower_dbm = 0;
+				if (priv->fw_ready) {
+					if (priv->radar_enabled)
+						wav500_umi_enable_radar(priv, false);
+					wav500_umi_set_radio_mode(priv, false);
+				}
 			}
 		}
 	}
@@ -3193,10 +3241,4 @@ void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv)
 	}
 	wiphy_unlock(priv->wiphy);
 	rtnl_unlock();
-
-	if (priv->napi_dev) {
-		netif_napi_del(&priv->napi);
-		free_netdev(priv->napi_dev);
-		priv->napi_dev = NULL;
-	}
 }
