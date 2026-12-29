@@ -316,6 +316,8 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 	if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
 		struct flow_match_ipv4_addrs match;
 
+		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS))
+			return -EOPNOTSUPP;
 		flow_rule_match_ipv4_addrs(rule, &match);
 		if (match.mask->src != htonl(0xFFFFFFFFU) ||
 		    match.mask->dst != htonl(0xFFFFFFFFU))
@@ -327,6 +329,8 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		struct flow_match_ipv6_addrs match;
 		int k;
 
+		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS))
+			return -EOPNOTSUPP;
 		flow_rule_match_ipv6_addrs(rule, &match);
 		for (k = 0; k < 4; k++) {
 			if (match.mask->src.s6_addr32[k] != htonl(0xFFFFFFFFU) ||

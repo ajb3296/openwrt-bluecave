@@ -435,16 +435,16 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	 */
 	if (priv->scanning || priv->csa_active)
 		return -EBUSY;
-	wav500_cac_abort(priv, true);
-	if (READ_ONCE(priv->test_ap_active)) {
-		WRITE_ONCE(priv->test_ap_active, false);
-		wav500_umi_teardown_vap(priv, 0);
-	}
 
 	if (!priv->fw_ready) {
 		ret = wav500_boot_fw(priv);
 		if (ret)
 			return ret;
+	}
+	wav500_cac_abort(priv, true);
+	if (READ_ONCE(priv->test_ap_active)) {
+		WRITE_ONCE(priv->test_ap_active, false);
+		wav500_umi_teardown_vap(priv, 0);
 	}
 
 	if (settings->chandef.chan) {
@@ -1367,7 +1367,7 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 			u8 slot = vif->igtk_active - 4;
 
 			if (vif->igtk_valid[slot]) {
-				if (params->len + 18 > WAV500_BSS_BUF_SIZE) {
+				if (params->len > WAV500_BSS_BUF_SIZE - 18) {
 					spin_unlock_irqrestore(&vif->igtk_lock, flags);
 					return -EMSGSIZE;
 				}
@@ -1392,11 +1392,6 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 			u8 mmie[18] = { };
 			u8 *signed_buf;
 			int i, ret;
-
-			if (params->len + sizeof(mmie) > WAV500_BSS_BUF_SIZE) {
-				memzero_explicit(key, sizeof(key));
-				return -EMSGSIZE;
-			}
 
 			memcpy(aad, &aad_fc, 2);
 			memcpy(aad + 2, params->buf + 4, 3 * ETH_ALEN);
@@ -2212,6 +2207,10 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 {
 	struct wav500_vif *vif = netdev_priv(dev);
 	struct wav500_priv *priv = vif->priv;
+	u8 *prev_head = NULL, *prev_tail = NULL;
+	u8 *after_head = NULL, *after_tail = NULL;
+	size_t prev_head_len = 0, prev_tail_len = 0;
+	size_t after_head_len = 0, after_tail_len = 0;
 	unsigned int delay_ms;
 	bool join_existing = false;
 	int ret;
@@ -2220,8 +2219,8 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 		return -ENODEV;
 	if (!params || !params->chandef.chan)
 		return -EINVAL;
-	if (params->beacon_after.head_len &&
-	    params->beacon_after.head_len + params->beacon_after.tail_len > 1024)
+	if (params->beacon_after.head_len > 1024 ||
+	    params->beacon_after.tail_len > 1024 - params->beacon_after.head_len)
 		return -EINVAL;
 	if (vif->csa_pending)
 		return -EBUSY;
@@ -2230,6 +2229,52 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 						&params->chandef))
 			return -EBUSY;
 		join_existing = true;
+	}
+
+	/* Allocate beacon backups BEFORE aborting any active scan/CAC so
+	 * -ENOMEM cannot needlessly disrupt ongoing scan/CAC.
+	 */
+	if (vif->beacon_buf && vif->beacon_head_len &&
+	    vif->beacon_head_len <= vif->beacon_alloc_len &&
+	    vif->beacon_tail_len <= vif->beacon_alloc_len - vif->beacon_head_len) {
+		prev_head = kmemdup(vif->beacon_buf, vif->beacon_head_len,
+				    GFP_KERNEL);
+		if (!prev_head)
+			return -ENOMEM;
+		prev_head_len = vif->beacon_head_len;
+		if (vif->beacon_tail_len) {
+			prev_tail = kmemdup((u8 *)vif->beacon_buf +
+					    vif->beacon_head_len,
+					    vif->beacon_tail_len, GFP_KERNEL);
+			if (!prev_tail) {
+				kfree(prev_head);
+				return -ENOMEM;
+			}
+			prev_tail_len = vif->beacon_tail_len;
+		}
+	}
+	if (params->beacon_after.head && params->beacon_after.head_len) {
+		after_head = kmemdup(params->beacon_after.head,
+				     params->beacon_after.head_len,
+				     GFP_KERNEL);
+		if (!after_head) {
+			kfree(prev_head);
+			kfree(prev_tail);
+			return -ENOMEM;
+		}
+		after_head_len = params->beacon_after.head_len;
+	}
+	if (params->beacon_after.tail && params->beacon_after.tail_len) {
+		after_tail = kmemdup(params->beacon_after.tail,
+				     params->beacon_after.tail_len,
+				     GFP_KERNEL);
+		if (!after_tail) {
+			kfree(prev_head);
+			kfree(prev_tail);
+			kfree(after_head);
+			return -ENOMEM;
+		}
+		after_tail_len = params->beacon_after.tail_len;
 	}
 
 	if (!join_existing) {
@@ -2241,45 +2286,14 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 	}
 
 	wav500_csa_free_vif_beacon(vif);
-	if (vif->beacon_buf && vif->beacon_head_len &&
-	    vif->beacon_head_len + vif->beacon_tail_len <= vif->beacon_alloc_len) {
-		vif->csa_prev_head = kmemdup(vif->beacon_buf,
-					     vif->beacon_head_len, GFP_KERNEL);
-		if (!vif->csa_prev_head)
-			return -ENOMEM;
-		vif->csa_prev_head_len = vif->beacon_head_len;
-		if (vif->beacon_tail_len) {
-			vif->csa_prev_tail = kmemdup((u8 *)vif->beacon_buf +
-						     vif->beacon_head_len,
-						     vif->beacon_tail_len,
-						     GFP_KERNEL);
-			if (!vif->csa_prev_tail) {
-				wav500_csa_free_vif_beacon(vif);
-				return -ENOMEM;
-			}
-			vif->csa_prev_tail_len = vif->beacon_tail_len;
-		}
-	}
-	if (params->beacon_after.head && params->beacon_after.head_len) {
-		vif->csa_after_head = kmemdup(params->beacon_after.head,
-					      params->beacon_after.head_len,
-					      GFP_KERNEL);
-		if (!vif->csa_after_head) {
-			wav500_csa_free_vif_beacon(vif);
-			return -ENOMEM;
-		}
-		vif->csa_after_head_len = params->beacon_after.head_len;
-	}
-	if (params->beacon_after.tail && params->beacon_after.tail_len) {
-		vif->csa_after_tail = kmemdup(params->beacon_after.tail,
-					      params->beacon_after.tail_len,
-					      GFP_KERNEL);
-		if (!vif->csa_after_tail) {
-			wav500_csa_free_vif_beacon(vif);
-			return -ENOMEM;
-		}
-		vif->csa_after_tail_len = params->beacon_after.tail_len;
-	}
+	vif->csa_prev_head = prev_head;
+	vif->csa_prev_head_len = prev_head_len;
+	vif->csa_prev_tail = prev_tail;
+	vif->csa_prev_tail_len = prev_tail_len;
+	vif->csa_after_head = after_head;
+	vif->csa_after_head_len = after_head_len;
+	vif->csa_after_tail = after_tail;
+	vif->csa_after_tail_len = after_tail_len;
 
 	if (params->beacon_csa.head && params->beacon_csa.head_len) {
 		ret = wav500_umi_set_beacon(priv, vif->vap_id,
@@ -2541,16 +2555,16 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 
 	if (priv->scanning || priv->csa_active)
 		return -EBUSY;
-	wav500_cac_abort(priv, true);
-	if (READ_ONCE(priv->test_ap_active)) {
-		WRITE_ONCE(priv->test_ap_active, false);
-		wav500_umi_teardown_vap(priv, 0);
-	}
 
 	if (!priv->fw_ready) {
 		ret = wav500_boot_fw(priv);
 		if (ret)
 			return ret;
+	}
+	wav500_cac_abort(priv, true);
+	if (READ_ONCE(priv->test_ap_active)) {
+		WRITE_ONCE(priv->test_ap_active, false);
+		wav500_umi_teardown_vap(priv, 0);
 	}
 
 	freq = chandef->chan->center_freq;

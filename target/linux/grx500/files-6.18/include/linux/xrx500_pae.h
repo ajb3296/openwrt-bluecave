@@ -18,7 +18,7 @@ enum xrx500_pae_nat_mode {
 };
 
 struct xrx500_pae_flow {
-	/* Match 5-tuple (host byte order for ports & IPv4; BE u16[8] for IPv6) */
+	/* Match 5-tuple (host byte order for ports, IPv4, and IPv6 u16[8]) */
 	bool is_ipv6;
 	u8 l4proto; /* IPPROTO_TCP or IPPROTO_UDP */
 	union {

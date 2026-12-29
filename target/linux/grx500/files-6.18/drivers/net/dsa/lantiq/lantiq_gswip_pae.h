@@ -599,11 +599,11 @@ static int gswip_pae_hw_update_next(struct gswip_pae *pae, u16 idx)
 	return gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
 }
 
-static bool gswip_pae_node_matches(const struct gswip_pae_node *n,
-				   const struct xrx500_pae_flow *flow,
-				   u8 ext_id)
+static bool gswip_pae_node_matches_key(const struct gswip_pae_node *n,
+				       const struct xrx500_pae_flow *flow,
+				       u8 ext_id)
 {
-	if (!n->valid || n->is_ipv6 != flow->is_ipv6 || n->ext_id != ext_id ||
+	if (n->is_ipv6 != flow->is_ipv6 || n->ext_id != ext_id ||
 	    n->src_port != flow->src_port || n->dst_port != flow->dst_port)
 		return false;
 
@@ -881,8 +881,17 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		for (;;) {
 			struct gswip_pae_node *n = &pae->nodes[cur];
 
-			if (gswip_pae_node_matches(n, flow, ext_id)) {
+			if (n->valid && gswip_pae_node_matches_key(n, flow, ext_id)) {
 				err = -EEXIST;
+				goto err_unlock;
+			}
+			/*
+			 * Reject adding a duplicate 5-tuple behind an on-chain
+			 * quarantined slot whose HW entry may still be live
+			 * (which would shadow the new flow with stale NAT/MAC).
+			 */
+			if (n->quarantined && gswip_pae_node_matches_key(n, flow, ext_id)) {
+				err = -EBUSY;
 				goto err_unlock;
 			}
 			if (!n->valid && !n->quarantined && stub < 0)

@@ -1380,7 +1380,7 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 {
 	struct wav500_dp_ring *ring = &priv->bss_rx_ring;
-	struct wav500_vif *vif = priv->primary_vif;
+	struct wav500_vif *vif = READ_ONCE(priv->primary_vif);
 	u32 pending = wav500_ring_get_hds(priv, ring);
 	u32 consumed = 0;
 	u32 budget = min_t(u32, pending, ring->count);
@@ -1678,8 +1678,11 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			u8 *buf_base = (u8 *)old_va + XRX500_CBM_ZC_RX_OFFSET;
 			u8 *frame = buf_base + off;
 
-			dma_sync_single_range_for_cpu(dev, ring->rx_dmas[idx],
-						      off, len, DMA_FROM_DEVICE);
+			/* CBM ZC segments come from raw reserved-memory pool
+			 * (not dma_map_single); invalidate via MIPS cache op
+			 * matching alloc/re-arm/free lifecycle.
+			 */
+			dma_cache_inv((unsigned long)frame, len);
 
 			if (len > WAV500_RX_COPYBREAK) {
 				u32 new_pa = 0;
@@ -1766,6 +1769,19 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 					ring->rx_dmas[idx], ring->buf_stride,
 					DMA_FROM_DEVICE);
 			}
+		} else if (ring->rx_cbm && idx < ring->buf_count &&
+			   ring->rx_cbm_va[idx]) {
+			u8 *buf_base = (u8 *)ring->rx_cbm_va[idx] +
+				       XRX500_CBM_ZC_RX_OFFSET;
+
+			dma_cache_inv((unsigned long)buf_base,
+				      XRX500_CBM_ZC_SEG_SIZE -
+				      XRX500_CBM_ZC_RX_OFFSET);
+		} else if (!ring->rx_cbm && idx < ring->buf_count &&
+			   ring->rx_pages[idx]) {
+			dma_sync_single_for_device(dev, ring->rx_dmas[idx],
+						   ring->buf_stride,
+						   DMA_FROM_DEVICE);
 		}
 
 		if (!deferred) {

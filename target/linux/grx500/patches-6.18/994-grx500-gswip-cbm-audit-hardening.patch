@@ -1,0 +1,315 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] grx500: harden GSWIP PAE probe order, RMON 64-bit, MDIO write poll, and CBM stats/QIDT
+
+Address verified findings from the 3a4c9c01 full audit:
+- lantiq_gswip_xrx500.c: initialize PAE after gswip_probe_common()
+  succeeds (including gswip_validate_cpu_port()) so probe failure never
+  calls gswip_xrx500_pae_fini() after dsa_unregister_switch().
+- lantiq_gswip_common.c: poll for MDIO write completion in gswip_mdio_wr();
+  read 64-bit RMON counters atomically under bm_ram_lock with hi-lo-hi
+  retry; set PCE port state to LISTEN on BR_STATE_DISABLED; clamp
+  tx_lpi_timer to 0x7f in gswip_phylink_mac_enable_tx_lpi(); drop dead
+  pos++ in gswip_port_vlan_prepare().
+- xrx500-cbm.c: account rx_dropped when dropping frames while !rx_up.
+- cqm/grx500/cbm.c: serialize QIDT RMW programming under cbm_qidt_lock.
+
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
+@@ -945,7 +945,6 @@
+ {
+ 	struct gswip_priv *priv = ds->priv;
+ 	const struct gswip_xrx500_model *model = gswip_xrx500_model(priv);
+-	struct gswip_xrx500 *chip = container_of(priv, struct gswip_xrx500, priv);
+ 	struct dsa_port *cpu_dp, *dp;
+ 	int err;
+ 
+@@ -1086,14 +1085,6 @@
+ 	if (err)
+ 		return err;
+ 
+-	if (model->enable_all_ports) {
+-		err = gswip_xrx500_pae_init(priv, &chip->pae);
+-		if (err)
+-			dev_warn(priv->dev,
+-				 "PAE HW offload unavailable (%d), continuing in SW mode\n",
+-				 err);
+-	}
+-
+ 	return 0;
+ }
+ 
+@@ -1356,12 +1347,24 @@
+ 	if (err)
+ 		goto out_gphy;
+ 
++	/* Initialize PAE only AFTER gswip_probe_common() succeeds (including
++	 * gswip_validate_cpu_port()) so probe-error unwind never calls
++	 * gswip_xrx500_pae_fini() against an already-torndown switch, and
++	 * remove/shutdown mirror probe in exact LIFO order.
++	 */
++	if (gswip_xrx500_model(priv)->enable_all_ports) {
++		err = gswip_xrx500_pae_init(priv, &chip->pae);
++		if (err)
++			dev_warn(priv->dev,
++				 "PAE HW offload unavailable (%d), continuing in SW mode\n",
++				 err);
++	}
++
+ 	platform_set_drvdata(pdev, chip);
+ 
+ 	return 0;
+ 
+ out_gphy:
+-	gswip_xrx500_pae_fini(&chip->pae);
+ 	gswip_xrx500_gphy_release(chip);
+ 
+ 	return err;
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -254,6 +254,12 @@
+ 		     (reg & GSWIP_MDIO_CTRL_REGAD_MASK));
+ 	udelay(priv->mdio_layout->settle_us);
+ 
++	err = gswip_mdio_poll(priv);
++	if (err) {
++		dev_err(&bus->dev, "waiting for MDIO write timed out\n");
++		return err;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1223,7 +1229,6 @@
+ 		for (; pos < ARRAY_SIZE(priv->vlans); pos++) {
+ 			if (!priv->vlans[pos].bridge) {
+ 				idx = pos;
+-				pos++;
+ 				break;
+ 			}
+ 		}
+@@ -1335,6 +1340,9 @@
+ 
+ 	switch (state) {
+ 	case BR_STATE_DISABLED:
++		regmap_write_bits(priv->gswip, GSWIP_PCE_PCTRL_0p(port),
++				  GSWIP_PCE_PCTRL_0_PSTATE_MASK,
++				  GSWIP_PCE_PCTRL_0_PSTATE_LISTEN);
+ 		regmap_clear_bits(priv->gswip, GSWIP_SDMA_PCTRLp(port),
+ 				  GSWIP_SDMA_PCTRL_EN);
+ 		return;
+@@ -1737,19 +1745,18 @@
+ 		ethtool_puts(&data, gswip_rmon_cnt[i].name);
+ }
+ 
+-static u32 gswip_bcm_ram_entry_read(struct gswip_priv *priv, u32 table,
+-				    u32 index)
++static u32 gswip_bcm_ram_entry_read_locked(struct gswip_priv *priv, u32 table,
++					   u32 index)
+ {
+ 	u32 result, val;
+ 	int err;
+ 
+-	mutex_lock(&priv->bm_ram_lock);
+ 	err = gswip_switch_r_timeout(priv, GSWIP_BM_RAM_CTRL,
+ 				     GSWIP_BM_RAM_CTRL_BAS);
+ 	if (err) {
+ 		dev_err(priv->dev, "timeout waiting for BM RAM idle: table %u, index %u\n",
+ 			table, index);
+-		goto out_err;
++		return 0;
+ 	}
+ 
+ 	regmap_write(priv->gswip, GSWIP_BM_RAM_ADDR, index);
+@@ -1763,19 +1770,43 @@
+ 	if (err) {
+ 		dev_err(priv->dev, "timeout while reading table: %u, index: %u\n",
+ 			table, index);
+-		goto out_err;
++		return 0;
+ 	}
+ 
+ 	regmap_read(priv->gswip, GSWIP_BM_RAM_VAL(0), &result);
+ 	regmap_read(priv->gswip, GSWIP_BM_RAM_VAL(1), &val);
+ 	result |= val << 16;
+ 
++	return result;
++}
++
++static u32 gswip_bcm_ram_entry_read(struct gswip_priv *priv, u32 table,
++				    u32 index)
++{
++	u32 result;
++
++	mutex_lock(&priv->bm_ram_lock);
++	result = gswip_bcm_ram_entry_read_locked(priv, table, index);
+ 	mutex_unlock(&priv->bm_ram_lock);
+ 	return result;
++}
++
++static u64 gswip_bcm_ram_entry_read64(struct gswip_priv *priv, u32 table,
++				      u32 index)
++{
++	u32 hi1, lo, hi2;
++	int tries;
+ 
+-out_err:
++	mutex_lock(&priv->bm_ram_lock);
++	for (tries = 0; tries < 4; tries++) {
++		hi1 = gswip_bcm_ram_entry_read_locked(priv, table, index + 1);
++		lo = gswip_bcm_ram_entry_read_locked(priv, table, index);
++		hi2 = gswip_bcm_ram_entry_read_locked(priv, table, index + 1);
++		if (hi1 == hi2)
++			break;
++	}
+ 	mutex_unlock(&priv->bm_ram_lock);
+-	return 0;
++	return ((u64)hi2 << 32) | lo;
+ }
+ 
+ static void gswip_get_ethtool_stats(struct dsa_switch *ds, int port,
+@@ -1785,7 +1816,6 @@
+ 	const struct gswip_rmon_cnt_desc *rmon_cnt;
+ 	s16 table = priv->rmon_table[port];
+ 	int i;
+-	u64 high;
+ 
+ 	if (table < 0)
+ 		return;
+@@ -1793,13 +1823,12 @@
+ 	for (i = 0; i < ARRAY_SIZE(gswip_rmon_cnt); i++) {
+ 		rmon_cnt = &gswip_rmon_cnt[i];
+ 
+-		data[i] = gswip_bcm_ram_entry_read(priv, table,
+-						   rmon_cnt->offset);
+-		if (rmon_cnt->size == 2) {
+-			high = gswip_bcm_ram_entry_read(priv, table,
+-							rmon_cnt->offset + 1);
+-			data[i] |= high << 32;
+-		}
++		if (rmon_cnt->size == 2)
++			data[i] = gswip_bcm_ram_entry_read64(priv, table,
++							     rmon_cnt->offset);
++		else
++			data[i] = gswip_bcm_ram_entry_read(priv, table,
++							   rmon_cnt->offset);
+ 	}
+ }
+ 
+@@ -1817,19 +1846,10 @@
+ 	return gswip_bcm_ram_entry_read(priv, table, counter);
+ }
+ 
+-/*
+- * A 64-bit count occupies two entries and each entry is read by a separate
+- * transaction, so a count that carries between the two reads is reported
+- * wrongly by four gigabytes either way. Read the low half first, which is the
+- * order the driver-defined statistics use, so that the two ways of reading the
+- * same counter cannot disagree about which way they err.
+- */
+ static u64 gswip_rmon_read64(struct gswip_priv *priv, s16 table,
+ 			     enum gswip_rmon_counter counter)
+ {
+-	u64 low = gswip_bcm_ram_entry_read(priv, table, counter);
+-
+-	return low | (u64)gswip_bcm_ram_entry_read(priv, table, counter + 1) << 32;
++	return gswip_bcm_ram_entry_read64(priv, table, counter);
+ }
+ 
+ /*
+@@ -1991,6 +2011,8 @@
+ 	if (reg < 0)
+ 		return -EOPNOTSUPP;
+ 
++	timer = min_t(u32, timer, 0x7f);
++
+ 	return regmap_update_bits(priv->gswip, reg,
+ 				  GSWIP_MAC_CTRL_4_LPIEN |
+ 				  GSWIP_MAC_CTRL_4_GWAIT_MASK |
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -2287,6 +2287,7 @@
+ 				struct xrx500_cbm *lan = READ_ONCE(xrx500_cbm_lan_priv);
+ 
+ 				if (unlikely(!lan || !READ_ONCE(lan->rx_up))) {
++					dev_core_stats_rx_dropped_inc(ndev);
+ 					kfree_skb(skb);
+ 					return true;
+ 				}
+@@ -2294,6 +2295,7 @@
+ 				dst_priv->rx.sppid[sppid]++;
+ 				ndev = dst_priv->ndev;
+ 			} else if (unlikely(!READ_ONCE(priv->rx_up))) {
++				dev_core_stats_rx_dropped_inc(ndev);
+ 				kfree_skb(skb);
+ 				return true;
+ 			}
+@@ -2325,12 +2327,15 @@
+ 		if (sppid >= 2 && sppid <= 5) {
+ 			struct xrx500_cbm *lan = READ_ONCE(xrx500_cbm_lan_priv);
+ 
+-			if (unlikely(!lan || !READ_ONCE(lan->rx_up)))
++			if (unlikely(!lan || !READ_ONCE(lan->rx_up))) {
++				dev_core_stats_rx_dropped_inc(ndev);
+ 				return false;
++			}
+ 			dst_priv = lan;
+ 			dst_priv->rx.sppid[sppid]++;
+ 			ndev = dst_priv->ndev;
+ 		} else if (unlikely(!READ_ONCE(priv->rx_up))) {
++			dev_core_stats_rx_dropped_inc(ndev);
+ 			return false;
+ 		}
+ 	}
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
+@@ -306,15 +306,19 @@
+ extern int hdma_port_enable(int port_id);
+ extern int hdma_ig192_toe_dma3_reset(void); /* TOE/DMA3 reset parity */
+ 
++static DEFINE_SPINLOCK(cbm_qidt_lock);
++
+ void cbm_program_cpu_qidt(u8 qid_val)
+ {
+ 	unsigned int fl, cls, mpe1, mpe2, enc, dec;
++	unsigned long flags;
+ 
+ 	if (!g_cbm_qidt_base) {
+ 		pr_err("cbm: cpu_qidt: g_cbm_qidt_base not mapped\n");
+ 		return;
+ 	}
+ 
++	spin_lock_irqsave(&cbm_qidt_lock, flags);
+ 	for (fl = 0; fl < 2; fl++)     /* flowid_low dont-care sweep 0..1 */
+ 	    for (cls = 0; cls < 16; cls++)
+ 		for (mpe1 = 0; mpe1 < 2; mpe1++)
+@@ -338,6 +342,7 @@
+ 						__raw_writel(v, g_cbm_qidt_base + idx * 4);
+ 					}
+ 	wmb();
++	spin_unlock_irqrestore(&cbm_qidt_lock, flags);
+ 	pr_info("cbm: CPU ingress QIDT ep0->q%u programmed (512 slots, flowidl 0..1)\n",
+ 		qid_val);
+ }
+@@ -345,12 +350,14 @@
+ static void cbm_program_ep_qidt(u8 ep, u8 qid_val)
+ {
+ 	unsigned int fh, fl, cls, mpe1, mpe2, enc, dec;
++	unsigned long flags;
+ 
+ 	if (!g_cbm_qidt_base) {
+ 		pr_err("cbm: ep_qidt: g_cbm_qidt_base not mapped\n");
+ 		return;
+ 	}
+ 
++	spin_lock_irqsave(&cbm_qidt_lock, flags);
+ 	for (fh = 0; fh < 2; fh++)
+ 	 for (fl = 0; fl < 2; fl++)
+ 	  for (cls = 0; cls < 16; cls++)
+@@ -376,6 +383,7 @@
+ 			__raw_writel(v, g_cbm_qidt_base + idx * 4);
+ 	      }
+ 	wmb();
++	spin_unlock_irqrestore(&cbm_qidt_lock, flags);
+ 	pr_info("cbm: QIDT ep%u->q%u programmed (1024 slots, all dims dontcare)\n",
+ 		ep, qid_val);
+ }

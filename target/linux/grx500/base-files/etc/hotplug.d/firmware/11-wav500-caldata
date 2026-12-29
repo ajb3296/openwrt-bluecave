@@ -10,14 +10,19 @@ wav500/cal_wlan0.bin|wav500/cal_wlan1.bin)
 	;;
 esac
 
-[ -s "/lib/firmware/$FIRMWARE" ] && exit 0
+# Match wav500_ipc.c minimum calibration size (>= 128 bytes) so truncated
+# files are re-extracted instead of permanently skipped.
+if [ -f "/lib/firmware/$FIRMWARE" ] &&
+   [ "$(wc -c < "/lib/firmware/$FIRMWARE" 2>/dev/null || echo 0)" -ge 128 ]; then
+	exit 0
+fi
 
 mtd="$(awk -F: '/"calibration"/{print $1; exit}' /proc/mtd 2>/dev/null)"
 [ -n "$mtd" ] && [ -r "/dev/${mtd}ro" ] || exit 1
 
-tmp="/tmp/wav500-cal.$$"
+tmp="$(mktemp -d /tmp/wav500-cal.XXXXXX)" || exit 1
 trap 'rm -rf "$tmp"' EXIT INT TERM HUP
-mkdir -p "$tmp" /lib/firmware/wav500
+mkdir -p /lib/firmware/wav500
 
 if ! tar -xzf - -C "$tmp" < "/dev/${mtd}ro" 2>/dev/null; then
 	logger -t wav500-caldata "tar extract of /dev/${mtd}ro failed (ignoring trailing MTD padding if files present)"

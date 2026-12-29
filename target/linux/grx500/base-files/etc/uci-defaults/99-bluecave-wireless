@@ -1,13 +1,14 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Default Wi-Fi setup for ASUS Blue Cave on first boot:
-#   - 2.4 GHz: SSID "OpenWrt_2.4G", channel auto, enabled
-#   - 5 GHz:   SSID "OpenWrt_5G",   channel auto, enabled
+#   - 2.4 GHz: SSID "OpenWrt_2.4G", channel auto, disabled (upstream security default)
+#   - 5 GHz:   SSID "OpenWrt_5G",   channel auto, disabled (upstream security default)
 # Because wav500 is built-in, S10boot runs "/sbin/wifi config" BEFORE
 # uci_apply_defaults, pre-populating /etc/config/wireless with stock
 # disabled='1' and ssid='OpenWrt'. Only customize radios that are still in
 # that untouched factory-default state so config-preserving sysupgrades
-# never overwrite user Wi-Fi settings.
+# never overwrite user Wi-Fi settings, and keep Wi-Fi disabled until the
+# user configures WPA2/WPA3 encryption and enables it.
 
 # Never re-run on config-preserving sysupgrades once first-boot defaults have
 # already been evaluated and persisted in /etc/config/wireless.
@@ -60,7 +61,6 @@ for r in radio0 radio1; do
 	[ -z "$cur_net" ] || [ "$cur_net" = "lan" ] || continue
 
 	uci set wireless.$r.channel='auto'
-	uci set wireless.$r.disabled='0'
 
 	case "$band" in
 	2g)
@@ -70,7 +70,7 @@ for r in radio0 radio1; do
 		uci set wireless.default_$r.ssid='OpenWrt_5G'
 		;;
 	esac
-	uci set wireless.default_$r.disabled='0'
+	uci set wireless.default_$r.disabled='1'
 	changed=1
 done
 
