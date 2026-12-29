@@ -236,41 +236,54 @@ platform_do_upgrade() {
 			nand_do_upgrade_failed
 		fi
 
-		# Write kernel + rootfs to the INACTIVE bank, recreate a clean
-		# rootfs_data, restore config and sync, and ONLY THEN arm stock
-		# U-Boot to switch banks so any failure cleanly stays on the old bank.
-		local next_chk
+		# Write kernel + rootfs to the INACTIVE bank first, arm stock U-Boot
+		# update_chk BEFORE wiping shared rootfs_data so a fw_setenv failure
+		# never discards the active bank's overlay, then recreate rootfs_data
+		# and restore config. If reset/restore fails, revert update_chk back
+		# to the active bank and recover rootfs_data.
+		local next_chk old_chk
+		old_chk="$(fw_printenv -n update_chk 2>/dev/null)"
 		if [ "$bank" = "B" ]; then
 			CI_KERNPART="kernelA"
 			CI_ROOTPART="rootfsA"
 			next_chk=3
+			[ -n "$old_chk" ] || old_chk=2
 		else
 			CI_KERNPART="kernelB"
 			CI_ROOTPART="rootfsB"
 			next_chk=1
+			[ -n "$old_chk" ] || old_chk=0
 		fi
 
 		local ubidev="$(nand_find_ubi "$CI_UBIPART")"
+		local bank_armed=0 reset_done=0
 		if bluecave_upgrade_tar "$1" "$cmd" &&
-		   bluecave_reset_rootfs_data "$ubidev" &&
-		   nand_do_restore_config &&
-		   sync &&
 		   fw_setenv update_chk "$next_chk"; then
-			sync
-			echo "sysupgrade successful"
-			umount -a
-			reboot -f
+			bank_armed=1
+			if bluecave_reset_rootfs_data "$ubidev"; then
+				reset_done=1
+				if nand_do_restore_config && sync; then
+					echo "sysupgrade successful"
+					umount -a
+					reboot -f
+				fi
+			fi
 		fi
 
-		# Upgrade failed before bank switch: drop any partial inactive
-		# volumes, and if rootfs_data was reclaimed early for space,
-		# recreate it and restore config for the active bank.
+		# Upgrade failed: revert bank switch if already armed, drop any
+		# partial inactive volumes, and ensure rootfs_data exists with
+		# config restored for the active bank.
+		if [ "$bank_armed" = "1" ]; then
+			fw_setenv update_chk "$old_chk"
+		fi
 		if [ -n "$ubidev" ]; then
 			bluecave_rm_vol "$ubidev" "$CI_KERNPART"
 			bluecave_rm_vol "$ubidev" "$CI_ROOTPART"
 			if [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
 				bluecave_create_rootfs_data "$ubidev" && \
 					nand_do_restore_config
+			elif [ "$reset_done" = "1" ]; then
+				nand_do_restore_config
 			fi
 		fi
 		nand_do_upgrade_failed

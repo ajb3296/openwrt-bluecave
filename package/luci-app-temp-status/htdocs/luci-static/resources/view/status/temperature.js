@@ -159,7 +159,7 @@ return view.extend({
 									this.tempSources[path] = {
 										name,
 										path,
-										temp: [ [ new Date().getTime(), temp || 0 ] ],
+										temp: [ [ new Date().getTime(), (temp === undefined || temp === null) ? NaN : temp ] ],
 										temp_hot,
 										temp_overheat,
 										tpoints,
@@ -185,7 +185,7 @@ return view.extend({
 								temp = this.formatTemp(temp);
 							};
 							let temp_array = this.tempSources[path].temp;
-							temp_array.push([ new Date().getTime(), temp || 0 ]);
+							temp_array.push([ new Date().getTime(), (temp === undefined || temp === null) ? NaN : temp ]);
 							if(temp_array.length > this.tempBufferSize) {
 								temp_array.shift();
 							};

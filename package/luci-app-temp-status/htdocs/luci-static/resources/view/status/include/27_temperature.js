@@ -232,7 +232,7 @@ return baseclass.extend({
 						if(tpoints) {
 							for(let i of Object.values(tpoints)) {
 								let t = this.formatTemp(i.temp);
-								tpointsString += `&#10;${i.type}: ${t} °C`;
+								tpointsString += `\n${i.type}: ${t} °C`;
 
 								if(i.type == 'max' || i.type == 'critical' || i.type == 'emergency') {
 									if(!(tempOverheat <= t)) {
@@ -263,7 +263,10 @@ return baseclass.extend({
 										'data-title': _('Sensor')
 									},
 									(tpointsString.length > 0) ?
-									`<span style="cursor:help; border-bottom:1px dotted" data-tooltip="${tpointsString}">${name}</span>` :
+									E('span', {
+										'style'       : 'cursor:help; border-bottom:1px dotted',
+										'data-tooltip': tpointsString,
+									}, name) :
 									name
 								),
 								E('td', {
@@ -339,7 +342,7 @@ return baseclass.extend({
 					if(tpoints) {
 						for(let i of Object.values(tpoints)) {
 							let t = this.formatTemp(i.temp);
-							tpointsString += `&#10;${i.type}: ${t} °C`;
+							tpointsString += `\n${i.type}: ${t} °C`;
 
 							if(i.type == 'max' || i.type == 'critical' || i.type == 'emergency') {
 								if(!(tempOverheat <= t)) {
@@ -373,7 +376,10 @@ return baseclass.extend({
 							E('span', {
 								'class': 'temp-status-sensor-name'
 							}, (tpointsString.length > 0) ?
-								`<span style="cursor:help; border-bottom:1px dotted" data-tooltip="${tpointsString}">${name}</span>` :
+								E('span', {
+									'style'       : 'cursor:help; border-bottom:1px dotted',
+									'data-tooltip': tpointsString,
+								}, name) :
 								name
 							),
 						])
@@ -435,7 +441,7 @@ return baseclass.extend({
 		if(data) {
 			if(!this.sensorsData) {
 				this.sensorsData = data.sensors;
-				this.sensorsPath = data.temp && new Array(...Object.keys(data.temp));
+				this.sensorsPath = data.temp ? Object.keys(data.temp) : [];
 			};
 			this.tempData = data.temp;
 		};

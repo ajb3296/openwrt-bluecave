@@ -1,0 +1,38 @@
+From: Blue Cave OpenWrt Bringup <bringup@bluecave>
+Subject: [PATCH] clk: intel: cgu: use direct regmap_write() for W1S/W1C hardware gate registers
+
+GATE_HW_REG_EN and GATE_HW_REG_DIS are write-1-to-set / write-1-to-clear
+hardware gate registers. Calling intel_set_clk_val() performs a
+regmap_update_bits() read-modify-write, which is unnecessary and risks
+toggling unrelated peripheral clocks (or skipping the write) if any
+silicon revision mirrors status bits on reads of the EN/DIS registers.
+
+Write BIT(gate->shift) directly with regmap_write() for GATE_CLK_HW
+clocks, matching clk-grx500.c, while keeping regmap_update_bits() for
+software RMW gates (GATE_CLK_SW).
+
+--- a/drivers/clk/intel/clk-cgu.c
++++ b/drivers/clk/intel/clk-cgu.c
+@@ -270,7 +270,9 @@ intel_clk_gate_enable(struct clk_hw *hw)
+ 	}
+ 
+ 	if (gate->flags & GATE_CLK_HW) {
+-		reg = GATE_HW_REG_EN(gate->reg);
++		regmap_write(gate->map, GATE_HW_REG_EN(gate->reg),
++			     BIT(gate->shift));
++		return 0;
+ 	} else if (gate->flags & GATE_CLK_SW) {
+ 		reg = gate->reg;
+ 	} else {
+@@ -297,8 +299,9 @@ intel_clk_gate_disable(struct clk_hw *hw)
+ 	}
+ 
+ 	if (gate->flags & GATE_CLK_HW) {
+-		reg = GATE_HW_REG_DIS(gate->reg);
+-		set = 1;
++		regmap_write(gate->map, GATE_HW_REG_DIS(gate->reg),
++			     BIT(gate->shift));
++		return;
+ 	} else if (gate->flags & GATE_CLK_SW) {
+ 		reg = gate->reg;
+ 		set = 0;

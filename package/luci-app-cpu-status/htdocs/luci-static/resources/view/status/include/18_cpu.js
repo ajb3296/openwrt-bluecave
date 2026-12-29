@@ -50,8 +50,11 @@ return baseclass.extend({
 
 	restoreSettingsFromLocalStorage() {
 		let viewModeLocal = localStorage.getItem(`luci-app-${this.viewName}-viewMode`);
-		if(viewModeLocal) {
-			this.viewMode = Number(viewModeLocal);
+		if(viewModeLocal !== null) {
+			let parsed = Number(viewModeLocal);
+			if(Object.prototype.hasOwnProperty.call(this.availableViewModes, parsed)) {
+				this.viewMode = parsed;
+			};
 		};
 	},
 
@@ -323,6 +326,9 @@ return baseclass.extend({
 		let cpuTable = this.makeCPUTable(cpuLoadArray);
 
 		let viewModeSelectFunc = value => {
+			if(!viewModeEntries[value]) {
+				value = 0;
+			};
 			this.saveSettingsToLocalStorage(value);
 			this.viewMode = value;
 			viewModeEntries.forEach(i => {
