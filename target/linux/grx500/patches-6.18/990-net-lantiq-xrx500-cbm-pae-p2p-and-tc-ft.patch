@@ -12,10 +12,13 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 3. Implement ndo_setup_tc(TC_SETUP_FT) with a single shared flow_block_cb
    across cbm0/cbm1, forwarding wired GSWIP DSA flows to the GSWIP-R PAE
    engine while keeping Wi-Fi/non-DSA flows on SW flow offload.
+4. Harden RX and P2P DMA shutdown paths: check ltq_dma_chan_off() timeout
+   with reset fallback, retain live DMA rings on persistent stop failure
+   (rx_stuck / p2p_stuck), and reclaim before allowing reopen.
 
 --- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
 +++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
-@@ -515,6 +515,8 @@ static_assert(sizeof(struct xrx500_cbm_r
+@@ -515,6 +515,8 @@
  #define CBM_RX_RING_MIN			16U
  #define CBM_RX_RING_MAX			1024U
  #define CBM_RX_RING_DEFAULT		512U
@@ -24,12 +27,14 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  #define XRX500_CBM_RX_HEADROOM		NET_SKB_PAD
  
  /* Driver state */
-@@ -684,6 +686,13 @@ struct xrx500_cbm {
+@@ -684,6 +686,15 @@
  	struct xrx500_cbm_stats stats;
  	atomic_t force_empty;
  	bool closing;
 +	bool rx_up;
++	bool rx_stuck;
 +	bool p2p_active;
++	bool p2p_stuck;
 +	struct xrx500_cbm *shared_rx_wan;
 +	struct xrx500_cbm_rxd *p2p_ring;
 +	dma_addr_t p2p_ring_pa;
@@ -38,7 +43,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  
  	struct xrx500_cbm_rx rx;
  	struct list_head node;
-@@ -762,6 +771,14 @@ module_param(own_rx, bool, 0444);
+@@ -762,6 +773,14 @@
  MODULE_PARM_DESC(own_rx, "terminate the switch receive ring on the CPU");
  
  /*
@@ -53,7 +58,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
   * Descriptors in the receive ring. Settable, because the ring is built when
   * the device comes up, so a size can be changed without a reboot.
   */
-@@ -808,6 +825,7 @@ MODULE_PARM_DESC(tx_force_empty,
+@@ -808,6 +827,7 @@
   */
  static DEFINE_MUTEX(xrx500_cbm_lock);
  static LIST_HEAD(xrx500_cbm_conduits);
@@ -61,7 +66,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  
  /* Register access */
  
-@@ -1117,16 +1135,26 @@ static DEFINE_SPINLOCK(xrx500_cbm_qidt_l
+@@ -1117,16 +1137,26 @@
  
  static void xrx500_cbm_qidt_set(struct xrx500_cbm *priv, u32 ep, u8 qid)
  {
@@ -95,7 +100,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	wmb(); /* the table must be live before the first enqueue */
  	spin_unlock_irqrestore(&xrx500_cbm_qidt_lock, flags);
  }
-@@ -2194,6 +2222,7 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2194,6 +2224,7 @@
  	u32 len = FIELD_GET(CBM_RXD_CTL_LEN, d->ctl);
  	u32 boff = FIELD_GET(CBM_RXD_CTL_BOFF, d->ctl);
  	struct net_device *ndev = priv->ndev;
@@ -103,7 +108,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	struct sk_buff *skb;
  	const u8 *frame;
  	u32 sppid;
-@@ -2245,6 +2274,22 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2245,6 +2276,22 @@
  		rx->stats.bytes += len;
  		sppid = frame[2] >> 4;
  		rx->sppid[sppid]++;
@@ -126,7 +131,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  		skb_reserve(skb, XRX500_CBM_RX_HEADROOM + boff);
  		skb_put(skb, len);
  		dev_sw_netstats_rx_add(ndev, len - PMAC_RX_HDR_LEN);
-@@ -2253,6 +2298,8 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2253,6 +2300,8 @@
  			skb->ip_summed = CHECKSUM_UNNECESSARY;
  		skb->protocol = eth_type_trans(skb, ndev);
  		rx->stats.delivered++;
@@ -135,7 +140,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  		napi_gro_receive(&rx->napi, skb);
  		return true;
  	}
-@@ -2266,6 +2313,20 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2266,6 +2315,20 @@
  	sppid = frame[2] >> 4;
  	rx->sppid[sppid]++;
  
@@ -156,7 +161,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	skb = napi_alloc_skb(&rx->napi, len);
  	if (!skb) {
  		rx->stats.drop_noskb++;
-@@ -2281,6 +2342,8 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2281,6 +2344,8 @@
  		skb->ip_summed = CHECKSUM_UNNECESSARY;
  	skb->protocol = eth_type_trans(skb, ndev);
  	rx->stats.delivered++;
@@ -165,10 +170,24 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	napi_gro_receive(&rx->napi, skb);
  	return false;
  }
-@@ -2593,37 +2656,289 @@ static void xrx500_cbm_rx_release(struct
- 	ltq_dma_chan_irq_sync(priv->rx_chan);
+@@ -2586,11 +2651,311 @@
+ 	return ret;
  }
  
+-static void xrx500_cbm_rx_release(struct xrx500_cbm *priv)
++static int xrx500_cbm_rx_release(struct xrx500_cbm *priv)
+ {
++	int err;
++
+ 	ltq_dma_chan_irq_disable(priv->rx_chan);
+-	ltq_dma_chan_off(priv->rx_chan);
++	err = ltq_dma_chan_off(priv->rx_chan);
++	if (err)
++		err = ltq_dma_chan_reset(priv->rx_chan);
+ 	ltq_dma_chan_irq_sync(priv->rx_chan);
++	return err;
++}
++
 +static int xrx500_cbm_shared_rx_get(struct xrx500_cbm *wan)
 +{
 +	int ret = 0;
@@ -178,6 +197,18 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +		xrx500_cbm_shared_rx_refs++;
 +		mutex_unlock(&xrx500_cbm_lock);
 +		return 0;
++	}
++
++	if (wan->rx_stuck) {
++		if (xrx500_cbm_rx_release(wan)) {
++			netdev_err(wan->ndev,
++				   "shared RX DMA still stuck; refusing reopen\n");
++			mutex_unlock(&xrx500_cbm_lock);
++			return -EBUSY;
++		}
++		synchronize_rcu();
++		xrx500_cbm_rx_ring_free(wan);
++		wan->rx_stuck = false;
 +	}
 +
 +	ret = xrx500_cbm_rx_ring_alloc(wan);
@@ -191,11 +222,20 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +
 +	ret = xrx500_cbm_rx_take(wan);
 +	if (ret) {
++		int rel_err;
++
 +		WRITE_ONCE(wan->rx.active, false);
-+		xrx500_cbm_rx_release(wan);
++		rel_err = xrx500_cbm_rx_release(wan);
 +		napi_disable(&wan->rx.napi);
 +		synchronize_rcu();
-+		xrx500_cbm_rx_ring_free(wan);
++		if (rel_err) {
++			netdev_err(wan->ndev,
++				   "shared RX DMA stop failed (%d) on take unwind; retaining ring\n",
++				   rel_err);
++			wan->rx_stuck = true;
++		} else {
++			xrx500_cbm_rx_ring_free(wan);
++		}
 +		mutex_unlock(&xrx500_cbm_lock);
 +		return ret;
 +	}
@@ -221,13 +261,22 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +	}
 +
 +	if (READ_ONCE(wan->rx.active)) {
++		int rel_err;
++
 +		WRITE_ONCE(wan->rx.active, false);
-+		xrx500_cbm_rx_release(wan);
++		rel_err = xrx500_cbm_rx_release(wan);
 +		napi_disable(&wan->rx.napi);
 +		synchronize_rcu();
 +		ltq_dma_chan_irq_disable(wan->rx_chan);
 +		ltq_dma_chan_irq_sync(wan->rx_chan);
-+		xrx500_cbm_rx_ring_free(wan);
++		if (rel_err) {
++			netdev_err(wan->ndev,
++				   "shared RX DMA stop timed out (%d); retaining ring to avoid DMA-after-free\n",
++				   rel_err);
++			wan->rx_stuck = true;
++		} else {
++			xrx500_cbm_rx_ring_free(wan);
++		}
 +	}
 +	mutex_unlock(&xrx500_cbm_lock);
 +}
@@ -244,13 +293,22 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +	wan->shared_rx_wan = NULL;
 +	xrx500_cbm_shared_rx_refs = 0;
 +	if (READ_ONCE(wan->rx.active)) {
++		int rel_err;
++
 +		WRITE_ONCE(wan->rx.active, false);
-+		xrx500_cbm_rx_release(wan);
++		rel_err = xrx500_cbm_rx_release(wan);
 +		napi_disable(&wan->rx.napi);
 +		synchronize_rcu();
 +		ltq_dma_chan_irq_disable(wan->rx_chan);
 +		ltq_dma_chan_irq_sync(wan->rx_chan);
-+		xrx500_cbm_rx_ring_free(wan);
++		if (rel_err) {
++			netdev_err(wan->ndev,
++				   "shared RX DMA force-stop timed out (%d); retaining ring\n",
++				   rel_err);
++			wan->rx_stuck = true;
++		} else {
++			xrx500_cbm_rx_ring_free(wan);
++		}
 +	}
 +	mutex_unlock(&xrx500_cbm_lock);
 +}
@@ -285,6 +343,27 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +{
 +	unsigned int i;
 +	int ret;
++
++	if (priv->p2p_stuck) {
++		int err_rx = ltq_dma_chan_off(priv->rx_chan);
++		int err_relay = ltq_dma_chan_off(priv->rx_relay);
++
++		if (err_rx)
++			err_rx = ltq_dma_chan_reset(priv->rx_chan);
++		if (err_relay)
++			err_relay = ltq_dma_chan_reset(priv->rx_relay);
++		if (err_rx || err_relay) {
++			netdev_err(priv->ndev,
++				   "P2P DMA still stuck (rx=%d relay=%d); refusing reopen\n",
++				   err_rx, err_relay);
++			return -EBUSY;
++		}
++		ltq_dma_chan_p2p_clear(priv->rx_relay);
++		ltq_dma_chan_desc_clear(priv->rx_chan);
++		synchronize_rcu();
++		xrx500_cbm_p2p_ring_free(priv);
++		priv->p2p_stuck = false;
++	}
 +
 +	priv->p2p_ring = dma_alloc_coherent(priv->dev,
 +					    CBM_P2P_RING_LEN * sizeof(*priv->p2p_ring),
@@ -354,6 +433,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +			netdev_err(priv->ndev,
 +				   "P2P relay stop failed (%d) during start unwind; retaining ring\n",
 +				   off_err);
++			priv->p2p_stuck = true;
 +			return ret;
 +		}
 +		goto err_p2p;
@@ -392,6 +472,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +			   "P2P DMA stop timed out (rx=%d relay=%d); retaining ring to avoid DMA-after-free\n",
 +			   err_rx, err_relay);
 +		priv->p2p_active = false;
++		priv->p2p_stuck = true;
 +		return;
 +	}
 +
@@ -400,10 +481,10 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +	synchronize_rcu();
 +	xrx500_cbm_p2p_ring_free(priv);
 +	priv->p2p_active = false;
-+}
-+
- /* Network device */
+ }
  
+ /* Network device */
+@@ -2598,32 +2963,67 @@
  static int xrx500_cbm_open(struct net_device *ndev)
  {
  	struct xrx500_cbm *priv = netdev_priv(ndev);
@@ -414,19 +495,6 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  
  	if (own_rx) {
 -		scoped_guard(mutex, &xrx500_cbm_lock)
--			ret = xrx500_cbm_rx_ring_alloc(priv);
--		if (ret)
--			return ret;
--
--		napi_enable(&priv->rx.napi);
--		WRITE_ONCE(priv->rx.active, true);
--
--		ret = xrx500_cbm_rx_take(priv);
--		if (ret) {
--			WRITE_ONCE(priv->rx.active, false);
--			xrx500_cbm_rx_release(priv);
--			napi_disable(&priv->rx.napi);
--			synchronize_rcu();
 +		if (pae_offload && wan) {
 +			WRITE_ONCE(priv->rx_up, true);
 +			ret = xrx500_cbm_shared_rx_get(wan);
@@ -444,11 +512,23 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +				}
 +			}
 +		} else {
- 			scoped_guard(mutex, &xrx500_cbm_lock)
--				xrx500_cbm_rx_ring_free(priv);
++			mutex_lock(&xrx500_cbm_lock);
++			if (priv->rx_stuck) {
++				if (xrx500_cbm_rx_release(priv)) {
++					mutex_unlock(&xrx500_cbm_lock);
++					return -EBUSY;
++				}
++				synchronize_rcu();
++				xrx500_cbm_rx_ring_free(priv);
++				priv->rx_stuck = false;
++			}
+ 			ret = xrx500_cbm_rx_ring_alloc(priv);
+-		if (ret)
 -			return ret;
--		}
-+				ret = xrx500_cbm_rx_ring_alloc(priv);
+-
+-		napi_enable(&priv->rx.napi);
+-		WRITE_ONCE(priv->rx.active, true);
++			mutex_unlock(&xrx500_cbm_lock);
 +			if (ret)
 +				return ret;
 +
@@ -457,24 +537,40 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +
 +			ret = xrx500_cbm_rx_take(priv);
 +			if (ret) {
++				int rel_err;
++
 +				WRITE_ONCE(priv->rx.active, false);
-+				xrx500_cbm_rx_release(priv);
++				rel_err = xrx500_cbm_rx_release(priv);
 +				napi_disable(&priv->rx.napi);
 +				synchronize_rcu();
-+				scoped_guard(mutex, &xrx500_cbm_lock)
-+					xrx500_cbm_rx_ring_free(priv);
++				scoped_guard(mutex, &xrx500_cbm_lock) {
++					if (rel_err)
++						priv->rx_stuck = true;
++					else
++						xrx500_cbm_rx_ring_free(priv);
++				}
 +				return ret;
 +			}
  
--		/* Anything the engine completed before the poll existed. */
--		napi_schedule(&priv->rx.napi);
+-		ret = xrx500_cbm_rx_take(priv);
+-		if (ret) {
+-			WRITE_ONCE(priv->rx.active, false);
+-			xrx500_cbm_rx_release(priv);
+-			napi_disable(&priv->rx.napi);
+-			synchronize_rcu();
+-			scoped_guard(mutex, &xrx500_cbm_lock)
+-				xrx500_cbm_rx_ring_free(priv);
+-			return ret;
 +			/* Anything the engine completed before the poll existed. */
 +			napi_schedule(&priv->rx.napi);
-+		}
+ 		}
+-
+-		/* Anything the engine completed before the poll existed. */
+-		napi_schedule(&priv->rx.napi);
  	}
  
  	netif_tx_start_all_queues(ndev);
-@@ -2654,7 +2946,17 @@ static int xrx500_cbm_stop(struct net_de
+@@ -2654,7 +3054,19 @@
  	 */
  	timer_delete_sync(&priv->restart);
  
@@ -490,10 +586,37 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +		synchronize_net();
 +		xrx500_cbm_shared_rx_put(priv);
 +	} else if (READ_ONCE(priv->rx.active)) {
++		int rel_err;
++
  		/*
  		 * Order matters: stop new polls being scheduled, then stop
  		 * the engine, then wait for the poll that may be running, and
-@@ -2805,6 +3107,7 @@ static const struct net_device_ops xrx50
+@@ -2663,13 +3075,21 @@
+ 		 * release, so the mask is reasserted once nothing can poll.
+ 		 */
+ 		WRITE_ONCE(priv->rx.active, false);
+-		xrx500_cbm_rx_release(priv);
++		rel_err = xrx500_cbm_rx_release(priv);
+ 		napi_disable(&priv->rx.napi);
+ 		synchronize_rcu();
+ 		ltq_dma_chan_irq_disable(priv->rx_chan);
+ 		ltq_dma_chan_irq_sync(priv->rx_chan);
+-		scoped_guard(mutex, &xrx500_cbm_lock)
+-			xrx500_cbm_rx_ring_free(priv);
++		scoped_guard(mutex, &xrx500_cbm_lock) {
++			if (rel_err) {
++				netdev_err(priv->ndev,
++					   "RX DMA stop timed out (%d); retaining ring to avoid DMA-after-free\n",
++					   rel_err);
++				priv->rx_stuck = true;
++			} else {
++				xrx500_cbm_rx_ring_free(priv);
++			}
++		}
+ 	}
+ 
+ 	return 0;
+@@ -2805,6 +3225,7 @@
  	.ndo_select_queue = xrx500_cbm_select_queue,
  	.ndo_set_mac_address = eth_mac_addr,
  	.ndo_validate_addr = eth_validate_addr,
@@ -501,7 +624,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  };
  
  /* Parameter callbacks */
-@@ -3213,6 +3516,11 @@ static int xrx500_cbm_probe(struct platf
+@@ -3213,6 +3634,11 @@
  		goto err_qidt;
  	}
  
@@ -513,7 +636,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	platform_set_drvdata(pdev, priv);
  	scoped_guard(mutex, &xrx500_cbm_lock)
  		list_add_tail(&priv->node, &xrx500_cbm_conduits);
-@@ -3289,6 +3597,16 @@ static void xrx500_cbm_remove(struct pla
+@@ -3289,6 +3715,16 @@
  
  	unregister_netdev(priv->ndev);
  

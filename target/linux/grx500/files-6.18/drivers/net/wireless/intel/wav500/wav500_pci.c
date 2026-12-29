@@ -221,6 +221,18 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	if (READ_ONCE(priv->removing))
 		return -ENODEV;
 
+	/*
+	 * Validate factory calibration BEFORE touching hardware or setting
+	 * fw_booted_once, so missing/corrupt caldata fails cleanly and can be
+	 * retried in the same boot once calibration is repaired.
+	 */
+	ret = wav500_load_cal(priv);
+	if (ret) {
+		dev_err(dev, "pre-boot calibration check failed (%d); aborting FW boot before CPU start\n",
+			ret);
+		return ret;
+	}
+
 	priv->pre_activated = false;
 	priv->hdk_configured = false;
 	priv->bf_configured = false;
@@ -373,7 +385,9 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 				 priv->man_ind_count,
 				 wav500_r32(priv, WAV500_IRQ_STATUS));
 
-		/* Vendor order: DATA_PATH_INIT -> cal -> HW_DEP_CFG -> ProgModel -> RSSI_CAL -> PSDB */
+		/* Vendor order: DATA_PATH_INIT -> HW_DEP_CFG -> ProgModel -> RSSI_CAL -> PSDB
+		 * (cal_wlan*.bin was already validated and parsed before CPU boot).
+		 */
 		ret = wav500_dma_init_rings(priv);
 		if (ret) {
 			dev_err(dev, "wav500_dma_init_rings failed: %d\n", ret);
@@ -384,11 +398,6 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 			if (priv->irq_requested)
 				synchronize_irq(priv->irq);
 			return ret;
-		}
-		ret = wav500_load_cal(priv);
-		if (ret) {
-			dev_err(dev, "calibration load failed (%d), aborting FW boot\n", ret);
-			goto err_fw_init;
 		}
 		ret = wav500_umi_hw_dep_cfg(priv, priv->xtal_val ? priv->xtal_val : 0x8c);
 		if (ret) {

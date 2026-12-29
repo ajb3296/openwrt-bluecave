@@ -39,12 +39,16 @@ for r in radio0 radio1; do
 	cur_enc="$(uci -q get wireless.default_$r.encryption)"
 	cur_key="$(uci -q get wireless.default_$r.key)"
 	cur_mode="$(uci -q get wireless.default_$r.mode)"
+	cur_net="$(uci -q get wireless.default_$r.network)"
+	iface_cnt="$(uci -q show wireless | grep -c "^wireless\.[^.]*\.device='$r'\$")"
 
 	# Skip radios with ANY user customization (e.g. preserved config from an
 	# older release before the marker existed, custom channel/country/key,
-	# or explicitly disabled radio device): stock mac80211.uc generates
-	# channel=1/36, empty country/key, unset radio.disabled, mode=ap,
-	# ssid=OpenWrt, encryption=none, and default_radio.disabled='1'.
+	# non-lan network, additional wifi-iface on the same radio, or explicitly
+	# disabled radio device): stock mac80211.uc generates a single default
+	# wifi-iface with channel=1/36, empty country/key, unset radio.disabled,
+	# network=lan, mode=ap, ssid=OpenWrt, encryption=none, disabled='1'.
+	[ "$iface_cnt" = "1" ] || continue
 	[ "$cur_chan" = "$stock_chan" ] || continue
 	[ -z "$cur_country" ] || continue
 	[ -z "$cur_rdis" ] || continue
@@ -53,6 +57,7 @@ for r in radio0 radio1; do
 	[ -z "$cur_enc" ] || [ "$cur_enc" = "none" ] || continue
 	[ -z "$cur_key" ] || continue
 	[ -z "$cur_mode" ] || [ "$cur_mode" = "ap" ] || continue
+	[ -z "$cur_net" ] || [ "$cur_net" = "lan" ] || continue
 
 	uci set wireless.$r.channel='auto'
 	uci set wireless.$r.disabled='0'

@@ -278,14 +278,15 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_TCP)) {
 		struct flow_match_tcp match;
+		__be16 allowed_flags =
+			cpu_to_be16(be32_to_cpu(TCP_FLAG_RST | TCP_FLAG_FIN) >> 16);
 
 		flow_rule_match_tcp(rule, &match);
 		/*
 		 * PAE TFLOW rules exclude TCP FIN/RST packets via RT_EXCEP and
 		 * cannot match arbitrary TCP flag combinations.
 		 */
-		if (match.key->flags != 0 ||
-		    (match.mask->flags & ~(TCP_FLAG_FIN | TCP_FLAG_RST)))
+		if (match.key->flags != 0 || (match.mask->flags & ~allowed_flags))
 			return -EOPNOTSUPP;
 	}
 
@@ -476,6 +477,7 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 static int xrx500_pae_ft_destroy_locked(struct flow_cls_offload *f)
 {
 	struct xrx500_pae_ft_entry *entry;
+	int err = 0;
 
 	if (!xrx500_pae_ft_ready)
 		return -ENOENT;
@@ -486,14 +488,17 @@ static int xrx500_pae_ft_destroy_locked(struct flow_cls_offload *f)
 		return -ENOENT;
 
 	if (xrx500_pae_ops && try_module_get(xrx500_pae_ops->owner)) {
-		xrx500_pae_ops->flow_del(xrx500_pae_ctx, entry->hw_idx);
+		err = xrx500_pae_ops->flow_del(xrx500_pae_ctx, entry->hw_idx);
 		module_put(xrx500_pae_ops->owner);
+		if (err && err != -ENOENT)
+			pr_warn_ratelimited("xrx500-cbm: PAE flow_del(handle=%u) failed: %d\n",
+					    entry->hw_idx, err);
 	}
 
 	rhashtable_remove_fast(&xrx500_pae_ft, &entry->node,
 			       xrx500_pae_ht_params);
 	kfree_rcu(entry, rcu);
-	return 0;
+	return (err == -ENOENT) ? 0 : err;
 }
 
 static int xrx500_pae_ft_stats_locked(struct flow_cls_offload *f)

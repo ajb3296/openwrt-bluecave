@@ -26,7 +26,7 @@ nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\"" && exit 0
 # actual background worker PID rather than the short-lived parent hotplug PID.
 sh -c '
 	INTERFACE="$1"
-	if_lock="/var/run/fw4-flowtable-${INTERFACE}.lock"
+	if_lock="/var/run/fw4-flowtable-if-${INTERFACE}.lock"
 	rl_lock="/var/run/fw4-flowtable-reload.lock"
 	rl_held=0
 	reap_held=""

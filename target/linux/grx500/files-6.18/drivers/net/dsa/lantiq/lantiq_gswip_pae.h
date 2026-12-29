@@ -797,7 +797,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 	int src_mac_idx = -1, dst_mac_idx = -1, mtu_idx = -1;
 	int slot = -1, stub = -1, tail = -1;
 	s16 handle = -1;
-	bool appended = false, took_free = false;
+	bool appended = false, took_free = false, keep_sub = false;
 	u16 hval, cur;
 	u8 ext_id;
 	int steps = 0, err;
@@ -993,6 +993,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 				pae->nodes[slot].quarantined = true;
 				pae->stat_quarantined++;
 				took_free = false;
+				keep_sub = true;
 			}
 			goto err_slot;
 		}
@@ -1045,18 +1046,20 @@ err_slot:
 		gswip_pae_free_push_tail(pae, slot);
 	}
 err_sub:
-	if (dst_mac_idx > 0)
-		gswip_pae_mac_put(pae, dst_mac_idx);
-	if (src_mac_idx > 0)
-		gswip_pae_mac_put(pae, src_mac_idx);
-	if (mtu_idx >= 0)
-		gswip_pae_mtu_put(pae, mtu_idx);
-	if (nat_ip_idx != GSWIP_PAE_IP_NONE && nat_ip_idx >= 0)
-		gswip_pae_ip_put(pae, nat_ip_idx);
-	if (src_ip_idx >= 0)
-		gswip_pae_ip_put(pae, src_ip_idx);
-	if (dst_ip_idx >= 0)
-		gswip_pae_ip_put(pae, dst_ip_idx);
+	if (!keep_sub) {
+		if (dst_mac_idx > 0)
+			gswip_pae_mac_put(pae, dst_mac_idx);
+		if (src_mac_idx > 0)
+			gswip_pae_mac_put(pae, src_mac_idx);
+		if (mtu_idx >= 0)
+			gswip_pae_mtu_put(pae, mtu_idx);
+		if (nat_ip_idx != GSWIP_PAE_IP_NONE && nat_ip_idx >= 0)
+			gswip_pae_ip_put(pae, nat_ip_idx);
+		if (src_ip_idx >= 0)
+			gswip_pae_ip_put(pae, src_ip_idx);
+		if (dst_ip_idx >= 0)
+			gswip_pae_ip_put(pae, dst_ip_idx);
+	}
 	if (handle >= 0)
 		gswip_pae_handle_free(pae, handle);
 	pae->stat_add_errs++;
@@ -1119,8 +1122,7 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 	}
 
 	n->valid = false;
-	n->handle = -1;
-	gswip_pae_handle_free(pae, handle);
+	pae->handle_to_slot[handle] = -1;
 	if (pae->bucket_valid_cnt[hval] > 0)
 		pae->bucket_valid_cnt[hval]--;
 	if (pae->active_cnt > 0)
@@ -1137,19 +1139,22 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 	if (err) {
 		/*
 		 * HW may still hold a live session in this slot referencing its
-		 * IP/MAC/MTU sub-table entries and next pointer. Quarantine the
-		 * slot (leaving it off the free list and keeping its sub-table
-		 * refs pinned) so neither HW nor subsequent allocations corrupt
-		 * each other.
+		 * IP/MAC/MTU sub-table entries and next pointer. Quarantine BOTH
+		 * the slot and its handle ID (leaving sub-table refs pinned and
+		 * handle out of the free pool until PAE reset/fini) so neither
+		 * HW nor subsequent allocations corrupt or alias each other.
 		 */
 		dev_warn_ratelimited(pae->priv->dev,
-				     "PAE invalidate slot %u failed: %d (quarantining slot)\n",
-				     idx, err);
+				     "PAE invalidate slot %u (handle %u) failed: %d (quarantining)\n",
+				     idx, handle, err);
 		n->quarantined = true;
 		pae->stat_quarantined++;
 		mutex_unlock(&pae->lock);
 		return err;
 	}
+
+	n->handle = -1;
+	gswip_pae_handle_free(pae, handle);
 
 	/* Step 2: Release sub-table references (safe now that HW slot is invalid) */
 	gswip_pae_ip_put(pae, n->dst_ip_idx);

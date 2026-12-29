@@ -86,6 +86,8 @@ return view.extend({
 
 	rescanInterval: 10,
 
+	lastSensorCount: 0,
+
 	svgTemplate   : null,
 
 	mapEl         : null,
@@ -116,10 +118,12 @@ return view.extend({
 	getSensorsData() {
 		return L.resolveDefault(this.callSensors(), null).then(data => {
 			if(data) {
+				let now  = new Date().getTime();
+				let seen = new Set();
+
 				this.sensorsData = data.sensors;
-				this.sensorsPath = data.temp ? new Array(...Object.keys(data.temp)) : [];
-				let tempData     = data.temp;
-				if(this.sensorsData && tempData) {
+				let tempData     = data.temp || {};
+				if(this.sensorsData) {
 					for(let e of Object.values(this.sensorsData)) {
 						e.sort(this.sortFunc);
 
@@ -134,6 +138,7 @@ return view.extend({
 
 							for(let j of i.sources) {
 								let path = j.path;
+								seen.add(path);
 								let temp = tempData[path];
 								let name = (j.label !== undefined) ? sensor + " / " + j.label :
 									(j.item !== undefined) ? sensor + " / " + j.item.replace(/_input$/, "") : sensor
@@ -147,14 +152,14 @@ return view.extend({
 								let tpoints       = j.tpoints;
 
 								if(tpoints) {
-									for(let i of Object.values(tpoints)) {
-										let t = this.formatTemp(i.temp);
-										if(i.type === 'max' || i.type === 'critical' || i.type === 'emergency') {
+									for(let tp of Object.values(tpoints)) {
+										let t = this.formatTemp(tp.temp);
+										if(tp.type === 'max' || tp.type === 'critical' || tp.type === 'emergency') {
 											if(!(temp_overheat <= t)) {
 												temp_overheat = t;
 											};
 										}
-										else if(i.type === 'hot') {
+										else if(tp.type === 'hot') {
 											if(!(temp_hot <= t)) {
 												temp_hot = t;
 											};
@@ -171,7 +176,7 @@ return view.extend({
 									this.tempSources[path] = {
 										name,
 										path,
-										temp: [ [ new Date().getTime(), (temp === undefined || temp === null) ? NaN : temp ] ],
+										temp: [ [ now, (temp === undefined || temp === null) ? NaN : temp ] ],
 										temp_hot,
 										temp_overheat,
 										tpoints,
@@ -182,7 +187,7 @@ return view.extend({
 									this.tempSources[path].temp_overheat = temp_overheat;
 									this.tempSources[path].tpoints       = tpoints;
 									let temp_array = this.tempSources[path].temp;
-									temp_array.push([ new Date().getTime(), (temp === undefined || temp === null) ? NaN : temp ]);
+									temp_array.push([ now, (temp === undefined || temp === null) ? NaN : temp ]);
 									if(temp_array.length > this.tempBufferSize) {
 										temp_array.shift();
 									};
@@ -191,6 +196,23 @@ return view.extend({
 						};
 					};
 				};
+
+				/* Mark any previously known sensor absent from this rescan as missing (NaN) immediately */
+				for(let path of Object.keys(this.tempSources)) {
+					if(!seen.has(path)) {
+						let temp_array = this.tempSources[path].temp;
+						temp_array.push([ now, NaN ]);
+						if(temp_array.length > this.tempBufferSize) {
+							temp_array.shift();
+						};
+					};
+				};
+
+				this.lastSensorCount = seen.size;
+				this.sensorsPath = Array.from(new Set([
+					...Object.keys(tempData),
+					...Object.keys(this.tempSources),
+				]));
 			};
 			return this.tempSources;
 		});
@@ -418,6 +440,14 @@ return view.extend({
 					dom.content(tab.querySelector('[data-graph="temp_min"]'), !isNaN(info.line_min[0]) ? (info.line_min[0] + ' °C') : '-');
 					dom.content(tab.querySelector('[data-graph="temp_avg"]'), !isNaN(info.line_average[0]) ? (info.line_average[0] + ' °C') : '-');
 					dom.content(tab.querySelector('[data-graph="temp_peak"]'), !isNaN(info.line_peak[0]) ? (info.line_peak[0] + ' °C') : '-');
+					let hotEl = tab.querySelector('[data-graph="temp_hot"]');
+					if(hotEl) {
+						dom.content(hotEl, !isNaN(info.temp_hot) ? (info.temp_hot + ' °C') : '-');
+					};
+					let ohEl = tab.querySelector('[data-graph="temp_overheat"]');
+					if(ohEl) {
+						dom.content(ohEl, !isNaN(info.temp_overheat) ? (info.temp_overheat + ' °C') : '-');
+					};
 				}
 			);
 		};
@@ -438,7 +468,8 @@ return view.extend({
 	pollData() {
 		poll.add(L.bind(function() {
 			this.pollCount++;
-			let req = (this.sensorsPath.length === 0 || (this.pollCount % this.rescanInterval) === 0) ?
+			let req = (this.lastSensorCount === 0 || this.sensorsPath.length === 0 ||
+				   (this.pollCount % this.rescanInterval) === 0) ?
 				this.getSensorsData() : this.getTempData();
 			return req.then(L.bind(function(datasets) {
 				this.buildSensorTabs(datasets);
@@ -630,6 +661,8 @@ return view.extend({
 						info.overheat_line.setAttribute('y2', oy);
 					};
 
+					info.temp_hot      = temp_hot;
+					info.temp_overheat = temp_overheat;
 					info.label_25 = 0.25 * info.peak;
 					info.label_50 = 0.50 * info.peak;
 					info.label_75 = 0.75 * info.peak;

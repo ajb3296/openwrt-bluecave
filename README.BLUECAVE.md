@@ -77,17 +77,23 @@ You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUS
    KFILE=/tmp/owrt/sysupgrade-asus_blue-cave/kernel
    RFILE=/tmp/owrt/sysupgrade-asus_blue-cave/root
 
-   # Pre-flight checks (abort BEFORE modifying any UBI volume)
-   [ -s "$KFILE" ] && [ -s "$RFILE" ]
+   # Pre-flight checks (abort BEFORE modifying any UBI volume).
+   # Keep each check standalone (not on the LHS of &&) so set -e aborts immediately.
+   [ -s "$KFILE" ] || { echo "Missing or empty kernel image: $KFILE"; exit 1; }
+   [ -s "$RFILE" ] || { echo "Missing or empty rootfs image: $RFILE"; exit 1; }
    ACTIVE_BANK=$(awk '{for(i=1;i<=NF;i++) if($i~/^active_bank=[AB]$/){sub(/^active_bank=/,"",$i); print $i; exit}}' /proc/cmdline)
    [ "$ACTIVE_BANK" = "A" ] || { echo "Expected active_bank=A, got '$ACTIVE_BANK'"; exit 1; }
-   command -v fw_setenv >/dev/null 2>&1 && command -v fw_printenv >/dev/null 2>&1
-   fw_printenv update_chk >/dev/null
+   command -v fw_setenv >/dev/null 2>&1 || { echo "fw_setenv not found"; exit 1; }
+   command -v fw_printenv >/dev/null 2>&1 || { echo "fw_printenv not found"; exit 1; }
+   CUR_CHK=$(fw_printenv -n update_chk)
+   [ "$CUR_CHK" = "0" ] || { echo "Expected committed Bank A (update_chk=0), got '$CUR_CHK'"; exit 1; }
 
    # Resolve the UBI device attached to MTD "system_sw"
    SYS_MTD=$(awk -F: '/"system_sw"/{sub(/^mtd/,"",$1); print $1; exit}' /proc/mtd)
+   [ -n "$SYS_MTD" ] || { echo "system_sw MTD partition not found"; exit 1; }
    UBIDEV=$(grep -l "^${SYS_MTD}$" /sys/class/ubi/ubi[0-9]*/mtd_num 2>/dev/null | head -n 1 | sed 's|.*/\(ubi[0-9]*\)/mtd_num|\1|')
-   [ -n "$UBIDEV" ] && [ -e "/dev/$UBIDEV" ] || { echo "system_sw UBI device not attached"; exit 1; }
+   [ -n "$UBIDEV" ] || { echo "system_sw UBI device not attached"; exit 1; }
+   [ -e "/dev/$UBIDEV" ] || { echo "/dev/$UBIDEV device node missing"; exit 1; }
 
    # Verify sufficient UBI space (free + reclaimable inactive Bank B volumes) BEFORE deleting anything
    KSIZE=$(wc -c < "$KFILE")
@@ -110,11 +116,13 @@ You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUS
 
    ubimkvol "/dev/$UBIDEV" -N kernelB -s "$KSIZE"
    KDEV=$(grep -l '^kernelB$' /sys/class/ubi/${UBIDEV}_*/name | sed "s|.*/\(${UBIDEV}_[0-9]*\)/name|\1|")
-   [ -n "$KDEV" ] && ubiupdatevol "/dev/$KDEV" "$KFILE"
+   [ -n "$KDEV" ] || { echo "Failed to locate kernelB UBI volume"; exit 1; }
+   ubiupdatevol "/dev/$KDEV" "$KFILE"
 
    ubimkvol "/dev/$UBIDEV" -N rootfsB -s "$RSIZE"
    RDEV=$(grep -l '^rootfsB$' /sys/class/ubi/${UBIDEV}_*/name | sed "s|.*/\(${UBIDEV}_[0-9]*\)/name|\1|")
-   [ -n "$RDEV" ] && ubiupdatevol "/dev/$RDEV" "$RFILE"
+   [ -n "$RDEV" ] || { echo "Failed to locate rootfsB UBI volume"; exit 1; }
+   ubiupdatevol "/dev/$RDEV" "$RFILE"
 
    # Reserve ~20 MiB (160 LEBs) free so future A/B bank upgrades never need to
    # delete rootfs_data; otherwise use -m to allocate all remaining LEBs.

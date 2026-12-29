@@ -107,14 +107,14 @@ return view.extend({
 	calcCPULoad(cpu_stat_array) {
 		let ret_array = [];
 		cpu_stat_array.forEach((c, i) => {
-			let loadUser = 0,
-			    loadNice = 0,
-			    loadSys  = 0,
-			    loadIdle = 0,
-			    loadIo   = 0,
-			    loadIrq  = 0,
-			    loadSirq = 0,
-			    loadAvg  = 0;
+			let loadUser = NaN,
+			    loadNice = NaN,
+			    loadSys  = NaN,
+			    loadIdle = NaN,
+			    loadIo   = NaN,
+			    loadIrq  = NaN,
+			    loadSirq = NaN,
+			    loadAvg  = NaN;
 			if(this.lastStatArray !== null && this.lastStatArray[i] && this.lastStatArray[i][0] === c[0]) {
 				let user = c[1] - this.lastStatArray[i][1],
 				    nice = c[2] - this.lastStatArray[i][2],
@@ -173,10 +173,10 @@ return view.extend({
 					let load_array = this.CPUDevices[num].load;
 					load_array.push([
 						new Date().getTime(),
-						total || 0,
-						user  || 0,
-						sys   || 0,
-						sirq  || 0,
+						(total !== undefined && total !== null) ? total : NaN,
+						(user  !== undefined && user  !== null) ? user  : NaN,
+						(sys   !== undefined && sys   !== null) ? sys   : NaN,
+						(sirq  !== undefined && sirq  !== null) ? sirq  : NaN,
 					]);
 					if(load_array.length > this.dataBufferSize) {
 						load_array.shift();

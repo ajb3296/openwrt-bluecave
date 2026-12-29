@@ -34,13 +34,32 @@ bluecave_get_active_bank() {
 	echo "A"
 }
 
+bluecave_board_dir() {
+	local b="$1" out=""
+
+	# Pure POSIX parameter expansion (no external 'tr', which is absent in stage2 ramfs)
+	while :; do
+		case "$b" in
+		*,*)
+			out="${out}${b%%,*}_"
+			b="${b#*,}"
+			;;
+		*)
+			out="${out}${b}"
+			break
+			;;
+		esac
+	done
+	echo "sysupgrade-${out}"
+}
+
 platform_check_image() {
 	local board=$(board_name)
 
 	case "$board" in
 	asus,blue-cave)
 		local cmd="$(identify_if_gzip "$1")cat"
-		local board_dir="sysupgrade-$(echo "$board" | tr ',' '_')"
+		local board_dir="$(bluecave_board_dir "$board")"
 		local control_length kernel_length rootfs_length rootfs_type
 
 		control_length="$( ($cmd < "$1" | tar xOf - "$board_dir/CONTROL" | wc -c) 2>/dev/null )"
@@ -128,7 +147,7 @@ bluecave_prepare_ubi() {
 	local ubidev="$1"
 	local rootfs_length="$2"
 	local kernel_length="$3"
-	local leb_size avail_lebs need_lebs min_data_lebs
+	local leb_size avail_lebs img_lebs need_lebs min_data_lebs
 	local reclaim_lebs data_lebs legacy_rootfsa=0 legacy_rootfs=0
 	local rootfsa_vol rootfsa_bytes
 
@@ -136,8 +155,9 @@ bluecave_prepare_ubi() {
 	avail_lebs="$(cat "/sys/class/ubi/$ubidev/avail_eraseblocks" 2>/dev/null)"
 	[ -n "$leb_size" ] && [ "$leb_size" -gt 0 ] && [ -n "$avail_lebs" ] || return 1
 
-	need_lebs=$(( (kernel_length + leb_size - 1) / leb_size + \
-		      (rootfs_length + leb_size - 1) / leb_size + 2 ))
+	img_lebs=$(( (kernel_length + leb_size - 1) / leb_size + \
+		     (rootfs_length + leb_size - 1) / leb_size ))
+	need_lebs=$(( img_lebs + 2 ))
 	# Reserve at least 16 LEBs (~2 MiB) so a usable UBIFS rootfs_data
 	# volume can always be created after flashing.
 	min_data_lebs=16
@@ -176,6 +196,15 @@ bluecave_prepare_ubi() {
 		return 1
 	fi
 
+	# Never destroy existing rootfs_data before fw_setenv when keeping user
+	# settings/overlay: abort BEFORE touching inactive volumes if the image
+	# itself cannot fit alongside rootfs_data.
+	if [ "$((avail_lebs + reclaim_lebs))" -lt "$img_lebs" ] &&
+	   [ "${SAVE_CONFIG:-1}" != "0" ]; then
+		echo "Not enough free UBI space without deleting rootfs_data first (${avail_lebs}+${reclaim_lebs} < ${img_lebs} LEBs); aborting to preserve user overlay"
+		return 1
+	fi
+
 	# Now safe to replace the inactive bank volumes.
 	vols_touched=1
 	bluecave_rm_vol "$ubidev" "$CI_KERNPART" || return 1
@@ -189,17 +218,16 @@ bluecave_prepare_ubi() {
 	avail_lebs="$(cat "/sys/class/ubi/$ubidev/avail_eraseblocks" 2>/dev/null)"
 	[ -n "$avail_lebs" ] || return 1
 
-	# Only reclaim rootfs_data BEFORE fw_setenv if the new kernel+rootfs
-	# cannot physically fit alongside the existing rootfs_data (e.g. legacy
-	# -m rootfs_data layout). When avail_lebs >= need_lebs, keep rootfs_data
-	# intact until after fw_setenv succeeds; bluecave_reset_rootfs_data()
-	# will recreate it from avail_lebs + data_lebs - need_lebs >= min_data_lebs.
-	if [ "$avail_lebs" -lt "$need_lebs" ]; then
-		if [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
-			echo "Not enough free UBI space (${avail_lebs} < ${need_lebs} LEBs)"
+	# Compare actual image size (img_lebs) against avail_lebs so 0-1 LEB
+	# headroom never triggers premature rootfs_data deletion. Only allow
+	# pre-switch reclamation under sysupgrade -n (SAVE_CONFIG=0).
+	if [ "$avail_lebs" -lt "$img_lebs" ]; then
+		if [ "${SAVE_CONFIG:-1}" != "0" ] ||
+		   [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
+			echo "Not enough free UBI space (${avail_lebs} < ${img_lebs} LEBs)"
 			return 1
 		fi
-		echo "Reclaiming oversized rootfs_data before flashing (${avail_lebs} < ${need_lebs} LEBs)"
+		echo "Reclaiming oversized rootfs_data before flashing (${avail_lebs} < ${img_lebs} LEBs)"
 		ubirmvol "/dev/$ubidev" -N rootfs_data || return 1
 	fi
 
@@ -223,7 +251,7 @@ bluecave_reset_rootfs_data() {
 bluecave_upgrade_tar() {
 	local tar_file="$1"
 	local cmd="${2:-cat}"
-	local expected_dir="sysupgrade-$(echo "$(board_name)" | tr ',' '_')"
+	local expected_dir="$(bluecave_board_dir "$(board_name)")"
 	local board_dir kernel_length rootfs_length rootfs_type
 	local ubidev kern_ubivol root_ubivol
 

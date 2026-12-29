@@ -94,7 +94,8 @@ return baseclass.extend({
 			    loadIo   = 0,
 			    loadIrq  = 0,
 			    loadSirq = 0,
-			    loadAvg  = 0;
+			    loadAvg  = 0,
+			    valid    = false;
 			if(this.lastStatArray !== null && this.lastStatArray[i] && this.lastStatArray[i][0] === c[0]) {
 				let user = c[1] - this.lastStatArray[i][1],
 				    nice = c[2] - this.lastStatArray[i][2],
@@ -114,10 +115,11 @@ return baseclass.extend({
 					loadIrq  = Number((100 * irq / sum).toFixed(1));
 					loadSirq = Number((100 * sirq / sum).toFixed(1));
 					loadAvg  = Math.round(100 * (user + nice + sys + io + irq + sirq) / sum);
+					valid    = true;
 				}
 			};
 			retArray.push(
-				{cpuNum: c[0], loadUser, loadNice, loadSys, loadIdle, loadIo, loadIrq, loadSirq, loadAvg});
+				{cpuNum: c[0], loadUser, loadNice, loadSys, loadIdle, loadIo, loadIrq, loadSirq, loadAvg, valid});
 		});
 		return retArray;
 	},
@@ -135,11 +137,11 @@ return baseclass.extend({
 						E('td', { 'class': 'td' },
 							E('div', {
 									'class': 'cbi-progressbar',
-									'title': (cpuLoadFlag) ?
+									'title': (cpuLoadFlag && cpuLoadObj.valid) ?
 										cpuLoadObj.loadAvg + '%' :
 										_('Calculating') + '...',
 								},
-								E('div', { 'style': 'width:' + cpuLoadObj.loadAvg + '%' })
+								E('div', { 'style': 'width:' + (cpuLoadObj.valid ? cpuLoadObj.loadAvg : 0) + '%' })
 							)
 						),
 					])

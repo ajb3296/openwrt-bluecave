@@ -155,6 +155,7 @@ struct wav500_vif {
 	bool wmm_set;
 	bool ap_started;
 	void *beacon_buf;
+	u8 *beacon_backup;
 	dma_addr_t beacon_dma;
 	size_t beacon_alloc_len;
 	size_t beacon_head_len;
@@ -245,6 +246,7 @@ struct wav500_priv {
 	bool radio_tuned;
 	bool txop_configured;
 	bool calibrated;
+	bool tpc_dirty;
 	u8 cal_done_mask;
 	void *cal_buf;
 	dma_addr_t cal_dma;

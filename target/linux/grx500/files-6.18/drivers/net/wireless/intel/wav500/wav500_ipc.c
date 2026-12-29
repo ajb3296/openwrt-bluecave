@@ -1968,7 +1968,6 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 	struct device *dev = &priv->pdev->dev;
 	struct wav500_vif *vif;
 	size_t prev_total = 0;
-	u8 *prev_buf = NULL;
 	u8 req[16] = { };
 	u8 rsp[16] = { };
 	int ret;
@@ -1987,20 +1986,25 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 						     &vif->beacon_dma, GFP_KERNEL);
 		if (!vif->beacon_buf)
 			return -ENOMEM;
-	} else if (vif->beacon_set) {
+	}
+	if (!vif->beacon_backup) {
+		vif->beacon_backup = kzalloc(vif->beacon_alloc_len, GFP_KERNEL);
+		if (!vif->beacon_backup)
+			return -ENOMEM;
+	}
+
+	if (vif->beacon_set) {
 		/*
-		 * Snapshot the last FW-accepted beacon before staging the new
-		 * bytes in the shared DMA buffer so a rejected SET_BEACON never
-		 * corrupts subsequent partial (head-only/tail-only) updates.
+		 * Snapshot the last FW-accepted beacon into the pre-allocated
+		 * backup buffer before staging new bytes in DMA memory so
+		 * post-CSA/change_beacon calls cannot fail with -ENOMEM and
+		 * rejected updates never corrupt partial change_beacon reads.
 		 */
 		prev_total = vif->beacon_head_len + vif->beacon_tail_len;
-		if (prev_total && prev_total <= vif->beacon_alloc_len) {
-			prev_buf = kmemdup(vif->beacon_buf, prev_total, GFP_KERNEL);
-			if (!prev_buf)
-				return -ENOMEM;
-		} else {
+		if (prev_total && prev_total <= vif->beacon_alloc_len)
+			memcpy(vif->beacon_backup, vif->beacon_buf, prev_total);
+		else
 			prev_total = 0;
-		}
 	}
 
 	memcpy(vif->beacon_buf, head, head_len);
@@ -2050,15 +2054,13 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 		else
 			dev_err(dev, "UMI SET_BEACON(vap=%u) rejected by FW: status=%u\n",
 				vap_id, rsp[13]);
-		if (prev_buf) {
-			memcpy(vif->beacon_buf, prev_buf, prev_total);
+		if (prev_total) {
+			memcpy(vif->beacon_buf, vif->beacon_backup, prev_total);
 			wmb();
-			kfree(prev_buf);
 		}
 		return ret ? ret : -EIO;
 	}
 
-	kfree(prev_buf);
 	dev_dbg(dev, "UMI SET_BEACON(vap=%u dma=%pad len=%zu+%zu) cfm: status=%u\n",
 		vap_id, &vif->beacon_dma, head_len, tail_len, rsp[13]);
 	vif->beacon_head_len = head_len;

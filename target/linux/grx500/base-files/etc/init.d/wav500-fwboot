@@ -3,11 +3,19 @@
 
 START=19
 
+cal_valid() {
+	local f="$1" sz
+	[ -s "$f" ] || return 1
+	sz="$(wc -c < "$f" 2>/dev/null)"
+	# Valid Gen5b CIS calibration blobs are > 128 bytes (header is 0x29 bytes)
+	[ -n "$sz" ] && [ "$sz" -ge 128 ]
+}
+
 extract_caldata() {
 	local mtd tmp inner src f
 
-	[ -s /lib/firmware/wav500/cal_wlan0.bin ] && \
-	[ -s /lib/firmware/wav500/cal_wlan1.bin ] && return 0
+	cal_valid /lib/firmware/wav500/cal_wlan0.bin && \
+	cal_valid /lib/firmware/wav500/cal_wlan1.bin && return 0
 
 	mtd="$(awk -F: '/"calibration"/{print $1; exit}' /proc/mtd 2>/dev/null)"
 	if [ -z "$mtd" ] || [ ! -r "/dev/${mtd}ro" ]; then
@@ -30,7 +38,7 @@ extract_caldata() {
 	fi
 
 	for f in cal_wlan0.bin cal_wlan1.bin; do
-		[ -s "/lib/firmware/wav500/$f" ] && continue
+		cal_valid "/lib/firmware/wav500/$f" && continue
 		src="$(find "$tmp" -type f -name "$f" 2>/dev/null | head -n 1)"
 		if [ -n "$src" ] && [ -s "$src" ]; then
 			if ! (cp "$src" "/lib/firmware/wav500/${f}.tmp.$$" && \

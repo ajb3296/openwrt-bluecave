@@ -354,6 +354,8 @@ static int wav500_cfg_change_virtual_intf(struct wiphy *wiphy,
 
 static void wav500_vif_free_beacon(struct wav500_vif *vif)
 {
+	kfree(vif->beacon_backup);
+	vif->beacon_backup = NULL;
 	if (vif->beacon_buf) {
 		dma_free_coherent(&vif->priv->pdev->dev, vif->beacon_alloc_len,
 				  vif->beacon_buf, vif->beacon_dma);
@@ -385,9 +387,13 @@ static int wav500_apply_chan_tpc(struct wav500_priv *priv, u32 freq,
 	if (ret)
 		return ret;
 	ret = wav500_umi_set_tpc_gen5(priv, ch);
-	if (ret)
+	if (ret) {
 		priv->cur_txpower_dbm = 0;
-	return ret;
+		priv->tpc_dirty = true;
+		return ret;
+	}
+	priv->tpc_dirty = false;
+	return 0;
 }
 
 static int wav500_restore_chan_tpc(struct wav500_priv *priv, u32 prev_freq)
@@ -405,6 +411,7 @@ static int wav500_restore_chan_tpc(struct wav500_priv *priv, u32 prev_freq)
 			"failed to restore TPC for %uMHz (%ddBm): %d; invalidating cur_txpower_dbm\n",
 			prev_freq, pwr_dbm, ret);
 		priv->cur_txpower_dbm = 0;
+		priv->tpc_dirty = true;
 	}
 	return ret;
 }
@@ -485,6 +492,7 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	}
 
 	need_chan_set = !priv->radio_on ||
+			priv->tpc_dirty ||
 			priv->op_freq != freq ||
 			priv->op_width != width ||
 			priv->op_cf1 != center_freq;
@@ -1992,10 +2000,23 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 						    vif->csa_after_head_len,
 						    vif->csa_after_tail,
 						    vif->csa_after_tail_len);
-			if (ret)
+			if (ret) {
+				msleep(20);
+				ret = wav500_umi_set_beacon(priv, vif->vap_id,
+							    vif->csa_after_head,
+							    vif->csa_after_head_len,
+							    vif->csa_after_tail,
+							    vif->csa_after_tail_len);
+			}
+			if (ret) {
 				dev_err(&priv->pdev->dev,
-					"csa: vap=%u post-switch SET_BEACON failed: %d\n",
+					"csa: vap=%u post-switch SET_BEACON failed (%d); stopping VAP traffic to avoid stale CSA beacon\n",
 					vif->vap_id, ret);
+				if (priv->fw_ready)
+					wav500_umi_stop_vap_traffic(priv, vif->vap_id);
+				vif->ap_started = false;
+				netif_carrier_off(vif->ndev);
+			}
 		}
 		{
 			struct net_device *ndev = vif->ndev;
@@ -2010,13 +2031,16 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 err_csa_rollback:
 	{
 		bool chan_ok = !changed_chan;
+		bool tpc_ok = true;
 
 		if (changed_tpc && prev_op_freq && priv->fw_ready &&
 		    READ_ONCE(priv->radio_on) &&
-		    wav500_restore_chan_tpc(priv, prev_op_freq))
-			dev_warn(&priv->pdev->dev,
-				 "csa rollback: TPC restore for %uMHz failed\n",
-				 prev_op_freq);
+		    wav500_restore_chan_tpc(priv, prev_op_freq)) {
+			tpc_ok = false;
+			dev_err(&priv->pdev->dev,
+				"csa rollback: TPC restore for %uMHz failed; halting active AP traffic\n",
+				prev_op_freq);
+		}
 		if (changed_chan && prev_op_freq && priv->fw_ready &&
 		    READ_ONCE(priv->radio_on)) {
 			if (wav500_umi_set_chan(priv, prev_op_freq,
@@ -2035,7 +2059,33 @@ err_csa_rollback:
 			    priv->fw_ready)
 				wav500_umi_enable_radar(priv, prev_radar_enabled);
 		}
-		if (chan_ok && priv->fw_ready && READ_ONCE(priv->radio_on)) {
+		if (!tpc_ok || !chan_ok) {
+			/*
+			 * Do not leave APs transmitting with unverified TX
+			 * power or on an unknown channel after failed rollback.
+			 */
+			for (v = 0; v < WAV500_MAX_VAPS; v++) {
+				struct wav500_vif *vif = priv->vifs[v];
+
+				if (!vif || !vif->ap_started)
+					continue;
+				if (priv->fw_ready && vif->beacon_set && vif->wmm_set)
+					wav500_umi_stop_vap_traffic(priv, vif->vap_id);
+				vif->ap_started = false;
+				if (vif->ndev)
+					netif_carrier_off(vif->ndev);
+			}
+			WRITE_ONCE(priv->radio_on, false);
+			priv->op_freq = 0;
+			priv->op_width = 0;
+			priv->op_cf1 = 0;
+			priv->cur_txpower_dbm = 0;
+			if (priv->fw_ready) {
+				if (priv->radar_enabled)
+					wav500_umi_enable_radar(priv, false);
+				wav500_umi_set_radio_mode(priv, false);
+			}
+		} else if (priv->fw_ready && READ_ONCE(priv->radio_on)) {
 			for (v = 0; v < WAV500_MAX_VAPS; v++) {
 				struct wav500_vif *vif = priv->vifs[v];
 

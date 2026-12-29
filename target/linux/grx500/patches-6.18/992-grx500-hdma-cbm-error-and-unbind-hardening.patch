@@ -172,7 +172,7 @@ xRX500 datapath drivers:
  module_platform_driver(cbm_xrx500_driver);
 --- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
 +++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
-@@ -1310,6 +1310,7 @@
+@@ -1312,6 +1312,7 @@
  
  	if (atomic_add_unless(&priv->force_empty, -1, 0)) {
  		atomic64_inc(&priv->stats.pool_empty);
