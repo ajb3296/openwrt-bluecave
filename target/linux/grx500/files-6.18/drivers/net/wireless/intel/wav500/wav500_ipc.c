@@ -741,17 +741,30 @@ int wav500_load_cal(struct wav500_priv *priv)
 				 * Use rtnl_trylock() so we never invert fw_boot_lock/wiphy_lock
 				 * against rtnl_lock.
 				 */
-				if (ndev && netif_running(ndev)) {
-					memcpy(priv->mac_addr, ndev->dev_addr, ETH_ALEN);
+				if (ndev) {
+					if (rtnl_trylock()) {
+						if (!netif_running(ndev)) {
+							memcpy(priv->mac_addr, cal_mac, ETH_ALEN);
+							memcpy(priv->wiphy->perm_addr,
+							       priv->mac_addr, ETH_ALEN);
+							eth_hw_addr_set(ndev, priv->mac_addr);
+						} else {
+							memcpy(priv->mac_addr, ndev->dev_addr,
+							       ETH_ALEN);
+						}
+						rtnl_unlock();
+					} else {
+						dev_warn(&priv->pdev->dev,
+							 "caldata MAC %pM skipped (rtnl busy); keeping %pM\n",
+							 cal_mac, ndev->dev_addr);
+						memcpy(priv->mac_addr, ndev->dev_addr, ETH_ALEN);
+						memcpy(priv->wiphy->perm_addr, ndev->dev_addr,
+						       ETH_ALEN);
+					}
 				} else {
 					memcpy(priv->mac_addr, cal_mac, ETH_ALEN);
 					memcpy(priv->wiphy->perm_addr,
 					       priv->mac_addr, ETH_ALEN);
-					if (ndev && rtnl_trylock()) {
-						if (!netif_running(ndev))
-							eth_hw_addr_set(ndev, priv->mac_addr);
-						rtnl_unlock();
-					}
 				}
 			}
 		} else if (tag == 0x84 && len >= 2) {

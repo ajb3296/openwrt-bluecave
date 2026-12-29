@@ -120,6 +120,7 @@ struct gswip_pae_node {
 	u16 dst_port;
 	u16 dst_port_map;
 	u32 last_bytes;
+	u32 pending_bytes;
 	u64 total_bytes;
 };
 
@@ -492,7 +493,7 @@ static int gswip_pae_mtu_hw_write(struct gswip_pae *pae, u8 idx, u16 mtu,
 
 	/* Hardware compares frame_len < MTU entry, so program mtu + 1 */
 	if (!clear)
-		op.val[0] = (mtu + 1) & 0x3FFF;
+		op.val[0] = min_t(u16, mtu, 0x3FFE) + 1;
 
 	return gswip_pae_rtbl_write(pae->priv, &op, 0, 1);
 }
@@ -728,6 +729,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 	new_n->dst_port = old_n->dst_port;
 	new_n->dst_port_map = old_n->dst_port_map;
 	new_n->last_bytes = old_n->last_bytes;
+	new_n->pending_bytes = old_n->pending_bytes;
 	new_n->total_bytes = old_n->total_bytes;
 
 	pae->nodes[prev].chain_next = new_slot;
@@ -735,13 +737,16 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 		pae->nodes[next].chain_prev = new_slot;
 	pae->handle_to_slot[new_n->handle] = new_slot;
 
-	/* 5. Fold any bytes counted at old_slot during step 1..3 and clear it */
+	/*
+	 * 5. Carry any bytes counted at old_slot during step 1..3 in
+	 * pending_bytes so the next flow_stats() (or flow_del()) reports them
+	 * accurately to both nf_flow_table and debugfs stats.
+	 */
 	if (gswip_pae_rtbl_read(pae->priv, &rop) == 0) {
 		u32 post_bytes = (u32)rop.val[10] | ((u32)rop.val[11] << 16);
 		u32 extra = post_bytes - pre_bytes;
 
-		new_n->total_bytes += extra;
-		pae->stat_bytes += extra;
+		new_n->pending_bytes += extra;
 	}
 
 	inv.table = GSWIP_PAE_TBL_SESSION;
@@ -757,6 +762,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 
 	old_n->valid = false;
 	old_n->handle = -1;
+	old_n->pending_bytes = 0;
 	old_n->hval = old_slot;
 	old_n->hw_next = old_slot;
 	old_n->chain_prev = -1;
@@ -992,6 +998,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		n->dst_port = flow->dst_port;
 		n->dst_port_map = flow->dst_port_map;
 		n->last_bytes = 0;
+		n->pending_bytes = 0;
 		n->total_bytes = 0;
 	}
 
@@ -1073,10 +1080,16 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 			u32 cur_bytes = (u32)rop.val[10] |
 					((u32)rop.val[11] << 16);
 
-			pae->stat_bytes += cur_bytes - n->last_bytes;
+			pae->stat_bytes += (cur_bytes - n->last_bytes) +
+					   n->pending_bytes;
+			n->pending_bytes = 0;
 			if (rop.val[12] & BIT(15))
 				pae->stat_hits++;
 		}
+	}
+	if (n->pending_bytes) {
+		pae->stat_bytes += n->pending_bytes;
+		n->pending_bytes = 0;
 	}
 
 	n->valid = false;
@@ -1199,8 +1212,9 @@ static int gswip_pae_flow_stats(void *ctx, u16 handle,
 
 	hit = !!(op.val[12] & BIT(15));
 	cur_bytes = (u32)op.val[10] | ((u32)op.val[11] << 16);
-	delta = cur_bytes - n->last_bytes;
+	delta = (cur_bytes - n->last_bytes) + n->pending_bytes;
 	n->last_bytes = cur_bytes;
+	n->pending_bytes = 0;
 	n->total_bytes += delta;
 
 	if (hit) {
@@ -1626,6 +1640,76 @@ static int gswip_xrx500_pae_init(struct gswip_priv *priv,
 	return 0;
 }
 
+static void gswip_pae_pce_flag_clear(struct gswip_priv *priv, u16 idx)
+{
+	int i;
+	u32 ctrl;
+
+	mutex_lock(&priv->pce_table_lock);
+	if (regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+				     !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+				     20, 50000) == 0) {
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, idx);
+		for (i = 0; i < 4; i++)
+			regmap_write(priv->gswip, GSWIP_PCE_TBL_KEY(i), 0);
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+			     GSWIP_PCE_TBL_CTRL_BAS |
+			     GSWIP_PCE_TBL_CTRL_KEYFORM |
+			     GSWIP_PCE_TBL_CTRL_OPMOD_ADWR |
+			     GSWIP_PAE_PCE_TBL_PARSER_FLAGS);
+		regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+					 !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+					 20, 50000);
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
+	}
+	mutex_unlock(&priv->pce_table_lock);
+}
+
+static void gswip_pae_pce_tflow_clear(struct gswip_priv *priv, u16 slot)
+{
+	unsigned int i;
+	u32 ctrl;
+
+	mutex_lock(&priv->pce_table_lock);
+	if (regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+				     !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+				     20, 50000) == 0) {
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, slot);
+		for (i = 0; i < GSWIP_XRX500_PCE_FLOW_KEYS; i++)
+			regmap_write(priv->gswip, GSWIP_PCE_TBL_KEY(i), 0);
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
+		for (i = 0; i < GSWIP_XRX500_PCE_FLOW_VALS; i++)
+			regmap_write(priv->gswip, gswip_pae_val_reg(i), 0);
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+			     GSWIP_PCE_TBL_CTRL_BAS |
+			     GSWIP_PCE_TBL_CTRL_OPMOD_ADWR |
+			     GSWIP_XRX500_PCE_TBL_FLOW);
+		regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+					 !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+					 20, 50000);
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
+	}
+	mutex_unlock(&priv->pce_table_lock);
+}
+
+static void gswip_pae_disable_pce_rules(struct gswip_priv *priv)
+{
+	unsigned int i;
+
+	/* Invalidate PAE TFLOW rules 0..3 */
+	for (i = 0; i < 4; i++)
+		gswip_pae_pce_tflow_clear(priv, i);
+
+	/* Clear PAE parser-flag nibble LUT slots 0..5 */
+	for (i = 0; i < 6; i++)
+		gswip_pae_pce_flag_clear(priv, i);
+
+	/* Disable 32-bit PAE routing session byte counter mode */
+	regmap_clear_bits(priv->gswip, GSWIP_PCE_GCTRL_1,
+			  GSWIP_PAE_PCE_GCTRL_1_RSCNTMD);
+}
+
 static void gswip_xrx500_pae_fini(struct gswip_pae **pae_ptr)
 {
 	struct gswip_pae *pae = *pae_ptr;
@@ -1637,6 +1721,7 @@ static void gswip_xrx500_pae_fini(struct gswip_pae **pae_ptr)
 
 	mutex_lock(&pae->lock);
 	pae->ready = false;
+	gswip_pae_disable_pce_rules(pae->priv);
 	mutex_unlock(&pae->lock);
 
 	debugfs_remove_recursive(pae->dbg_dir);

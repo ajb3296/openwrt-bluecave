@@ -243,8 +243,11 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	memset(priv->man_slot_quarantine_until, 0,
 	       sizeof(priv->man_slot_quarantine_until));
 	priv->napi_empty_polls = 0;
+	wav500_sta_clear_all_atomic(priv);
 	for (i = 0; i < WAV500_MAX_VAPS; i++) {
 		if (priv->vifs[i]) {
+			unsigned long kflags;
+
 			priv->vifs[i]->vap_added = false;
 			priv->vifs[i]->vap_activated = false;
 			priv->vifs[i]->beacon_set = false;
@@ -252,6 +255,15 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 			priv->vifs[i]->ap_started = false;
 			memset(priv->vifs[i]->key_valid, 0,
 			       sizeof(priv->vifs[i]->key_valid));
+			spin_lock_irqsave(&priv->vifs[i]->igtk_lock, kflags);
+			memset(priv->vifs[i]->igtk, 0,
+			       sizeof(priv->vifs[i]->igtk));
+			memset(priv->vifs[i]->igtk_ipn, 0,
+			       sizeof(priv->vifs[i]->igtk_ipn));
+			memset(priv->vifs[i]->igtk_valid, 0,
+			       sizeof(priv->vifs[i]->igtk_valid));
+			priv->vifs[i]->igtk_active = 0;
+			spin_unlock_irqrestore(&priv->vifs[i]->igtk_lock, kflags);
 		}
 	}
 	{

@@ -18,20 +18,28 @@ extract_caldata() {
 	tmp="/tmp/wav500-cal.$$"
 	mkdir -p "$tmp" /lib/firmware/wav500
 
-	tar -xzf - -C "$tmp" < "/dev/${mtd}ro" 2>/dev/null || true
+	if ! tar -xzf - -C "$tmp" < "/dev/${mtd}ro" 2>/dev/null; then
+		logger -t wav500-fwboot "tar extract of /dev/${mtd}ro reported error (checking extracted files)"
+	fi
 	inner="$(find "$tmp" -type f -name 'wlanconfig.gz' 2>/dev/null | head -n 1)"
 	if [ -n "$inner" ] && [ -s "$inner" ]; then
-		zcat "$inner" 2>/dev/null | tar -xf - -C "$tmp" 2>/dev/null || true
+		if ! zcat "$inner" 2>/dev/null | tar -xf - -C "$tmp" 2>/dev/null; then
+			logger -t wav500-fwboot "failed to extract nested wlanconfig.gz"
+		fi
 	fi
 
 	for f in cal_wlan0.bin cal_wlan1.bin; do
 		[ -s "/lib/firmware/wav500/$f" ] && continue
 		src="$(find "$tmp" -type f -name "$f" 2>/dev/null | head -n 1)"
 		if [ -n "$src" ] && [ -s "$src" ]; then
-			cp "$src" "/lib/firmware/wav500/${f}.tmp.$$" && \
-			chmod 0644 "/lib/firmware/wav500/${f}.tmp.$$" && \
-			mv "/lib/firmware/wav500/${f}.tmp.$$" "/lib/firmware/wav500/$f"
+			if ! (cp "$src" "/lib/firmware/wav500/${f}.tmp.$$" && \
+			      chmod 0644 "/lib/firmware/wav500/${f}.tmp.$$" && \
+			      mv "/lib/firmware/wav500/${f}.tmp.$$" "/lib/firmware/wav500/$f"); then
+				logger -t wav500-fwboot "failed to install /lib/firmware/wav500/$f"
+			fi
 			rm -f "/lib/firmware/wav500/${f}.tmp.$$"
+		else
+			logger -t wav500-fwboot "caldata $f not found in /dev/${mtd}ro"
 		fi
 	done
 

@@ -26,6 +26,8 @@ struct xrx500_pae_ft_entry {
 	unsigned long cookie;
 	struct flow_block *block;
 	struct rhash_head node;
+	struct list_head flush_list;
+	struct rcu_head rcu;
 	u16 hw_idx;
 };
 
@@ -49,14 +51,21 @@ static int xrx500_cbm_ft_cb_ident;
 static struct xrx500_cbm *xrx500_cbm_lan_priv;
 static struct xrx500_cbm *xrx500_cbm_wan_priv;
 
-static void xrx500_pae_ft_flush_block_locked(struct flow_block *block)
+static void xrx500_pae_ft_flush_block_locked(struct flow_block *block,
+					     bool call_hw)
 {
-	struct xrx500_pae_ft_entry *entry;
+	struct xrx500_pae_ft_entry *entry, *tmp;
 	struct rhashtable_iter iter;
+	LIST_HEAD(doomed);
 
 	if (!xrx500_pae_ft_ready)
 		return;
 
+	/*
+	 * rhashtable_walk_start() holds rcu_read_lock(), so collect matching
+	 * entries onto a local list first and invoke sleepable flow_del()
+	 * only after leaving the RCU read-side critical section.
+	 */
 	rhashtable_walk_enter(&xrx500_pae_ft, &iter);
 	rhashtable_walk_start(&iter);
 	while ((entry = rhashtable_walk_next(&iter)) != NULL) {
@@ -67,19 +76,24 @@ static void xrx500_pae_ft_flush_block_locked(struct flow_block *block)
 		}
 		if (block && entry->block != block)
 			continue;
-		if (xrx500_pae_ops && xrx500_pae_ops->flow_del)
-			xrx500_pae_ops->flow_del(xrx500_pae_ctx, entry->hw_idx);
-		rhashtable_remove_fast(&xrx500_pae_ft, &entry->node,
-				       xrx500_pae_ht_params);
-		kfree(entry);
+		if (rhashtable_remove_fast(&xrx500_pae_ft, &entry->node,
+					   xrx500_pae_ht_params) == 0)
+			list_add_tail(&entry->flush_list, &doomed);
 	}
 	rhashtable_walk_stop(&iter);
 	rhashtable_walk_exit(&iter);
+
+	list_for_each_entry_safe(entry, tmp, &doomed, flush_list) {
+		list_del(&entry->flush_list);
+		if (call_hw && xrx500_pae_ops && xrx500_pae_ops->flow_del)
+			xrx500_pae_ops->flow_del(xrx500_pae_ctx, entry->hw_idx);
+		kfree_rcu(entry, rcu);
+	}
 }
 
 static void xrx500_pae_ft_flush_locked(void)
 {
-	xrx500_pae_ft_flush_block_locked(NULL);
+	xrx500_pae_ft_flush_block_locked(NULL, true);
 }
 
 int xrx500_cbm_register_pae_ops(const struct xrx500_pae_ops *ops, void *ctx)
@@ -467,7 +481,7 @@ static int xrx500_pae_ft_destroy_locked(struct flow_cls_offload *f)
 
 	rhashtable_remove_fast(&xrx500_pae_ft, &entry->node,
 			       xrx500_pae_ht_params);
-	kfree(entry);
+	kfree_rcu(entry, rcu);
 	return 0;
 }
 
@@ -544,8 +558,6 @@ static int xrx500_cbm_setup_tc(struct net_device *dev, enum tc_setup_type type,
 
 	if (type != TC_SETUP_FT)
 		return -EOPNOTSUPP;
-	if (!pae_offload)
-		return -EOPNOTSUPP;
 	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
 		return -EOPNOTSUPP;
 
@@ -553,6 +565,8 @@ static int xrx500_cbm_setup_tc(struct net_device *dev, enum tc_setup_type type,
 
 	switch (f->command) {
 	case FLOW_BLOCK_BIND:
+		if (!pae_offload)
+			return -EOPNOTSUPP;
 		block_cb = flow_block_cb_lookup(f->block, xrx500_cbm_ft_block_cb,
 						&xrx500_cbm_ft_cb_ident);
 		if (block_cb) {
@@ -585,15 +599,16 @@ static int xrx500_cbm_setup_tc(struct net_device *dev, enum tc_setup_type type,
 			return -ENOENT;
 
 		if (!flow_block_cb_decref(block_cb)) {
+			bool call_hw;
+
 			flow_block_cb_remove(block_cb, f);
 			list_del(&block_cb->driver_list);
 			mutex_lock(&xrx500_pae_lock);
-			if (xrx500_pae_ops && try_module_get(xrx500_pae_ops->owner)) {
-				xrx500_pae_ft_flush_block_locked(f->block);
+			call_hw = xrx500_pae_ops &&
+				  try_module_get(xrx500_pae_ops->owner);
+			xrx500_pae_ft_flush_block_locked(f->block, call_hw);
+			if (call_hw)
 				module_put(xrx500_pae_ops->owner);
-			} else if (!xrx500_pae_ops) {
-				xrx500_pae_ft_flush_block_locked(f->block);
-			}
 			mutex_unlock(&xrx500_pae_lock);
 		}
 		return 0;

@@ -18,10 +18,14 @@ mtd="$(awk -F: '/"calibration"/{print $1; exit}' /proc/mtd 2>/dev/null)"
 tmp="/tmp/wav500-cal.$$"
 mkdir -p "$tmp" /lib/firmware/wav500
 
-tar -xzf - -C "$tmp" < "/dev/${mtd}ro" 2>/dev/null || true
+if ! tar -xzf - -C "$tmp" < "/dev/${mtd}ro" 2>/dev/null; then
+	logger -t wav500-caldata "tar extract of /dev/${mtd}ro failed (ignoring trailing MTD padding if files present)"
+fi
 inner="$(find "$tmp" -type f -name 'wlanconfig.gz' 2>/dev/null | head -n 1)"
 if [ -n "$inner" ] && [ -s "$inner" ]; then
-	zcat "$inner" 2>/dev/null | tar -xf - -C "$tmp" 2>/dev/null || true
+	if ! zcat "$inner" 2>/dev/null | tar -xf - -C "$tmp" 2>/dev/null; then
+		logger -t wav500-caldata "failed to extract nested wlanconfig.gz"
+	fi
 fi
 
 src="$(find "$tmp" -type f -name "$cal_file" 2>/dev/null | head -n 1)"
@@ -31,7 +35,9 @@ if [ -n "$src" ] && [ -s "$src" ]; then
 	mv "/lib/firmware/${FIRMWARE}.tmp.$$" "/lib/firmware/$FIRMWARE"
 	rc=$?
 	rm -f "/lib/firmware/${FIRMWARE}.tmp.$$"
+	[ "$rc" -eq 0 ] || logger -t wav500-caldata "failed to install $FIRMWARE (rc=$rc)"
 else
+	logger -t wav500-caldata "missing $cal_file in calibration partition /dev/${mtd}ro"
 	rc=1
 fi
 

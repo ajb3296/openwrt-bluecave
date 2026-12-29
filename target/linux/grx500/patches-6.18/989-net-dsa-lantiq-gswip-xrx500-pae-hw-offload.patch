@@ -228,7 +228,15 @@ be offloaded directly in hardware:
  }
  
  /* Every one of these PHYs faces a switch port, so it should carry the
-@@ -1285,6 +1373,7 @@ static void gswip_xrx500_remove(struct p
+@@ -1273,6 +1361,7 @@ static int gswip_xrx500_probe(struct pla
+ 	return 0;
+ 
+ out_gphy:
++	gswip_xrx500_pae_fini(&chip->pae);
+ 	gswip_xrx500_gphy_release(chip);
+ 
+ 	return err;
+@@ -1285,6 +1374,7 @@ static void gswip_xrx500_remove(struct p
  	if (!chip)
  		return;
  
@@ -236,7 +244,7 @@ be offloaded directly in hardware:
  	dsa_unregister_switch(chip->priv.ds);
  	gswip_xrx500_gphy_release(chip);
  }
-@@ -1296,6 +1385,7 @@ static void gswip_xrx500_shutdown(struct
+@@ -1296,6 +1386,7 @@ static void gswip_xrx500_shutdown(struct
  	if (!chip)
  		return;
  

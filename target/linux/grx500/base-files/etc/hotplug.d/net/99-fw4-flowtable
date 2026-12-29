@@ -24,10 +24,31 @@ nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\"" && exit 0
 	rl_lock="/var/run/fw4-flowtable-reload.lock"
 	rl_held=0
 
-	mkdir "$if_lock" 2>/dev/null || exit 0
+	acquire_lock() {
+		local dir="$1" pid
+		if mkdir "$dir" 2>/dev/null; then
+			echo "$$" > "$dir/pid" 2>/dev/null
+			return 0
+		fi
+		pid="$(cat "$dir/pid" 2>/dev/null)"
+		if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+			rm -rf "$dir" 2>/dev/null
+			if mkdir "$dir" 2>/dev/null; then
+				echo "$$" > "$dir/pid" 2>/dev/null
+				return 0
+			fi
+		fi
+		return 1
+	}
+
+	release_lock() {
+		rm -rf "$1" 2>/dev/null
+	}
+
+	acquire_lock "$if_lock" || exit 0
 	cleanup() {
-		[ "$rl_held" = 1 ] && rmdir "$rl_lock" 2>/dev/null
-		rmdir "$if_lock" 2>/dev/null
+		[ "$rl_held" = 1 ] && release_lock "$rl_lock"
+		release_lock "$if_lock"
 	}
 	trap cleanup EXIT
 	trap 'exit 1' INT TERM HUP
@@ -42,7 +63,7 @@ nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\"" && exit 0
 	[ -e "/sys/class/net/$INTERFACE/master" ] || exit 0
 
 	j=0
-	while ! mkdir "$rl_lock" 2>/dev/null; do
+	while ! acquire_lock "$rl_lock"; do
 		[ "$j" -ge 30 ] && exit 0
 		sleep 1
 		j=$((j + 1))
@@ -51,6 +72,6 @@ nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\"" && exit 0
 	if ! nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\""; then
 		/etc/init.d/firewall reload
 	fi
-	rmdir "$rl_lock" 2>/dev/null
+	release_lock "$rl_lock"
 	rl_held=0
 ) >/dev/null 2>&1 &
