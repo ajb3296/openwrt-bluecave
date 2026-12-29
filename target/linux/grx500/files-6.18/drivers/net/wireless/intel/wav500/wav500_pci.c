@@ -259,8 +259,8 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 			memset(priv->vifs[i]->key_valid, 0,
 			       sizeof(priv->vifs[i]->key_valid));
 			spin_lock_irqsave(&priv->vifs[i]->igtk_lock, kflags);
-			memset(priv->vifs[i]->igtk, 0,
-			       sizeof(priv->vifs[i]->igtk));
+			memzero_explicit(priv->vifs[i]->igtk,
+					 sizeof(priv->vifs[i]->igtk));
 			memset(priv->vifs[i]->igtk_ipn, 0,
 			       sizeof(priv->vifs[i]->igtk_ipn));
 			memset(priv->vifs[i]->igtk_valid, 0,

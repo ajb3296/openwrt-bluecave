@@ -29,9 +29,10 @@ sh -c '
 	if_lock="/var/run/fw4-flowtable-${INTERFACE}.lock"
 	rl_lock="/var/run/fw4-flowtable-reload.lock"
 	rl_held=0
+	reap_held=""
 
 	acquire_lock() {
-		local dir="$1" reap="${1}.reap" pid
+		local dir="$1" reap="${1}.reap" pid rpid
 		if mkdir "$dir" 2>/dev/null; then
 			echo "$$" > "$dir/pid" 2>/dev/null
 			return 0
@@ -43,18 +44,30 @@ sh -c '
 			pid="$(cat "$dir/pid" 2>/dev/null)"
 		fi
 		if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
-			if mkdir "$reap" 2>/dev/null; then
-				pid="$(cat "$dir/pid" 2>/dev/null)"
-				if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
-					rm -rf "$dir" 2>/dev/null
-					if mkdir "$dir" 2>/dev/null; then
-						echo "$$" > "$dir/pid" 2>/dev/null
-						rmdir "$reap" 2>/dev/null
-						return 0
-					fi
+			if ! mkdir "$reap" 2>/dev/null; then
+				rpid="$(cat "$reap/pid" 2>/dev/null)"
+				[ -z "$rpid" ] && { sleep 1; rpid="$(cat "$reap/pid" 2>/dev/null)"; }
+				if [ -z "$rpid" ] || ! kill -0 "$rpid" 2>/dev/null; then
+					rm -rf "$reap" 2>/dev/null
+					mkdir "$reap" 2>/dev/null || return 1
+				else
+					return 1
 				fi
-				rmdir "$reap" 2>/dev/null
 			fi
+			reap_held="$reap"
+			echo "$$" > "$reap/pid" 2>/dev/null
+			pid="$(cat "$dir/pid" 2>/dev/null)"
+			if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+				rm -rf "$dir" 2>/dev/null
+				if mkdir "$dir" 2>/dev/null; then
+					echo "$$" > "$dir/pid" 2>/dev/null
+					rm -rf "$reap" 2>/dev/null
+					reap_held=""
+					return 0
+				fi
+			fi
+			rm -rf "$reap" 2>/dev/null
+			reap_held=""
 		fi
 		return 1
 	}
@@ -66,6 +79,7 @@ sh -c '
 
 	acquire_lock "$if_lock" || exit 0
 	cleanup() {
+		[ -n "$reap_held" ] && rm -rf "$reap_held" 2>/dev/null
 		[ "$rl_held" = 1 ] && release_lock "$rl_lock"
 		release_lock "$if_lock"
 	}

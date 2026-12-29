@@ -76,15 +76,15 @@ xRX500 datapath drivers:
  	/* Re-arm CDBA / CDLEN with the cached descriptor ring base. */
  	if (pch->desc_phys && pch->desc_len) {
  		spin_lock_irqsave(&pctrl->ctrl_lock, flags);
-@@ -1805,6 +1811,7 @@
+@@ -1804,13 +1810,13 @@
+ 	pch->desc_len = desc_num;
  	pch->desc_phys = desc_base;
- 	mutex_unlock(&pch->ch_lock);
+-	mutex_unlock(&pch->ch_lock);
  
-+	mutex_lock(&pch->ch_lock);
  	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
  	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
  	ltq_dma_w32(pctrl, desc_base, DMA_CDBA);
-@@ -1812,6 +1819,7 @@
+ 	ltq_dma_w32(pctrl, desc_num, DMA_CDLEN);
  	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
  
  	pch->desc_configured = true;
