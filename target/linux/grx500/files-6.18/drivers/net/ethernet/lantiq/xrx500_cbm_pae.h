@@ -186,8 +186,13 @@ static int xrx500_pae_mangle_eth(const struct flow_action_entry *act,
 	return -EOPNOTSUPP;
 }
 
+struct xrx500_pae_block_ctx {
+	struct flow_block *block;
+	struct net *net;
+};
+
 static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
-					struct flow_block *block)
+					struct xrx500_pae_block_ctx *bctx)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
 	struct flow_dissector *dissector = rule->match.dissector;
@@ -228,9 +233,12 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		return -EOPNOTSUPP;
 	{
 		struct flow_match_meta match;
+		struct net *net = (bctx && bctx->net) ? bctx->net : &init_net;
 
 		flow_rule_match_meta(rule, &match);
-		idev = dev_get_by_index(&init_net, match.key->ingress_ifindex);
+		if (match.mask->ingress_ifindex != 0xFFFFFFFFU)
+			return -EOPNOTSUPP;
+		idev = dev_get_by_index(net, match.key->ingress_ifindex);
 		if (!idev)
 			return -EOPNOTSUPP;
 		err = xrx500_pae_resolve_wired_port(idev, &in_is_wan, &in_port);
@@ -258,6 +266,8 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		struct flow_match_basic match;
 
 		flow_rule_match_basic(rule, &match);
+		if (match.mask->ip_proto != 0xFF)
+			return -EOPNOTSUPP;
 		if (match.key->ip_proto != IPPROTO_TCP &&
 		    match.key->ip_proto != IPPROTO_UDP)
 			return -EOPNOTSUPP;
@@ -268,6 +278,9 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		struct flow_match_ports match;
 
 		flow_rule_match_ports(rule, &match);
+		if (match.mask->src != htons(0xFFFF) ||
+		    match.mask->dst != htons(0xFFFF))
+			return -EOPNOTSUPP;
 		pf.src_port = ntohs(match.key->src);
 		pf.dst_port = ntohs(match.key->dst);
 	}
@@ -276,6 +289,9 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		struct flow_match_ipv4_addrs match;
 
 		flow_rule_match_ipv4_addrs(rule, &match);
+		if (match.mask->src != htonl(0xFFFFFFFFU) ||
+		    match.mask->dst != htonl(0xFFFFFFFFU))
+			return -EOPNOTSUPP;
 		pf.is_ipv6 = false;
 		pf.src_ip.ip4 = ntohl(match.key->src);
 		pf.dst_ip.ip4 = ntohl(match.key->dst);
@@ -284,6 +300,11 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		int k;
 
 		flow_rule_match_ipv6_addrs(rule, &match);
+		for (k = 0; k < 4; k++) {
+			if (match.mask->src.s6_addr32[k] != htonl(0xFFFFFFFFU) ||
+			    match.mask->dst.s6_addr32[k] != htonl(0xFFFFFFFFU))
+				return -EOPNOTSUPP;
+		}
 		pf.is_ipv6 = true;
 		for (k = 0; k < 8; k++) {
 			pf.src_ip.ip6[k] = ntohs(match.key->src.s6_addr16[k]);
@@ -304,7 +325,7 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 					return err;
 				break;
 			case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
-				if (pf.is_ipv6)
+				if (pf.is_ipv6 || act->mangle.mask != 0)
 					return -EOPNOTSUPP;
 				if (act->mangle.offset == offsetof(struct iphdr, saddr)) {
 					__be32 v;
@@ -411,7 +432,7 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 	}
 
 	entry->cookie = f->cookie;
-	entry->block = block;
+	entry->block = bctx ? bctx->block : NULL;
 	entry->hw_idx = hw_idx;
 
 	err = rhashtable_insert_fast(&xrx500_pae_ft, &entry->node,
@@ -480,11 +501,16 @@ static int xrx500_pae_ft_stats_locked(struct flow_cls_offload *f)
 	return 0;
 }
 
+static void xrx500_cbm_ft_block_release(void *cb_priv)
+{
+	kfree(cb_priv);
+}
+
 static int xrx500_cbm_ft_block_cb(enum tc_setup_type type, void *type_data,
 				  void *cb_priv)
 {
 	struct flow_cls_offload *cls = type_data;
-	struct flow_block *block = cb_priv;
+	struct xrx500_pae_block_ctx *bctx = cb_priv;
 	int err;
 
 	if (type != TC_SETUP_CLSFLOWER)
@@ -493,7 +519,7 @@ static int xrx500_cbm_ft_block_cb(enum tc_setup_type type, void *type_data,
 	mutex_lock(&xrx500_pae_lock);
 	switch (cls->command) {
 	case FLOW_CLS_REPLACE:
-		err = xrx500_pae_ft_replace_locked(cls, block);
+		err = xrx500_pae_ft_replace_locked(cls, bctx);
 		break;
 	case FLOW_CLS_DESTROY:
 		err = xrx500_pae_ft_destroy_locked(cls);
@@ -514,6 +540,7 @@ static int xrx500_cbm_setup_tc(struct net_device *dev, enum tc_setup_type type,
 {
 	struct flow_block_offload *f = type_data;
 	struct flow_block_cb *block_cb;
+	struct xrx500_pae_block_ctx *bctx;
 
 	if (type != TC_SETUP_FT)
 		return -EOPNOTSUPP;
@@ -532,11 +559,20 @@ static int xrx500_cbm_setup_tc(struct net_device *dev, enum tc_setup_type type,
 			flow_block_cb_incref(block_cb);
 			return 0;
 		}
+		bctx = kzalloc(sizeof(*bctx), GFP_KERNEL);
+		if (!bctx)
+			return -ENOMEM;
+		bctx->block = f->block;
+		bctx->net = f->net;
+
 		block_cb = flow_block_cb_alloc(xrx500_cbm_ft_block_cb,
 					       &xrx500_cbm_ft_cb_ident,
-					       f->block, NULL);
-		if (IS_ERR(block_cb))
+					       bctx,
+					       xrx500_cbm_ft_block_release);
+		if (IS_ERR(block_cb)) {
+			kfree(bctx);
 			return PTR_ERR(block_cb);
+		}
 
 		flow_block_cb_incref(block_cb);
 		flow_block_cb_add(block_cb, f);

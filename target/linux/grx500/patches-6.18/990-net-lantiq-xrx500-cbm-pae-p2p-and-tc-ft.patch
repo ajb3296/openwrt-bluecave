@@ -24,12 +24,13 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  #define XRX500_CBM_RX_HEADROOM		NET_SKB_PAD
  
  /* Driver state */
-@@ -684,6 +686,12 @@ struct xrx500_cbm {
+@@ -684,6 +686,13 @@ struct xrx500_cbm {
  	struct xrx500_cbm_stats stats;
  	atomic_t force_empty;
  	bool closing;
 +	bool rx_up;
 +	bool p2p_active;
++	struct xrx500_cbm *shared_rx_wan;
 +	struct xrx500_cbm_rxd *p2p_ring;
 +	dma_addr_t p2p_ring_pa;
 +	void **p2p_bufs;
@@ -37,7 +38,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  
  	struct xrx500_cbm_rx rx;
  	struct list_head node;
-@@ -762,6 +770,14 @@ module_param(own_rx, bool, 0444);
+@@ -762,6 +771,14 @@ module_param(own_rx, bool, 0444);
  MODULE_PARM_DESC(own_rx, "terminate the switch receive ring on the CPU");
  
  /*
@@ -52,7 +53,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
   * Descriptors in the receive ring. Settable, because the ring is built when
   * the device comes up, so a size can be changed without a reboot.
   */
-@@ -808,6 +824,7 @@ MODULE_PARM_DESC(tx_force_empty,
+@@ -808,6 +825,7 @@ MODULE_PARM_DESC(tx_force_empty,
   */
  static DEFINE_MUTEX(xrx500_cbm_lock);
  static LIST_HEAD(xrx500_cbm_conduits);
@@ -60,7 +61,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  
  /* Register access */
  
-@@ -1117,16 +1134,26 @@ static DEFINE_SPINLOCK(xrx500_cbm_qidt_l
+@@ -1117,16 +1135,26 @@ static DEFINE_SPINLOCK(xrx500_cbm_qidt_l
  
  static void xrx500_cbm_qidt_set(struct xrx500_cbm *priv, u32 ep, u8 qid)
  {
@@ -94,7 +95,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	wmb(); /* the table must be live before the first enqueue */
  	spin_unlock_irqrestore(&xrx500_cbm_qidt_lock, flags);
  }
-@@ -2194,6 +2221,7 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2194,6 +2222,7 @@ static bool xrx500_cbm_rx_one(struct xrx
  	u32 len = FIELD_GET(CBM_RXD_CTL_LEN, d->ctl);
  	u32 boff = FIELD_GET(CBM_RXD_CTL_BOFF, d->ctl);
  	struct net_device *ndev = priv->ndev;
@@ -102,7 +103,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	struct sk_buff *skb;
  	const u8 *frame;
  	u32 sppid;
-@@ -2245,6 +2273,22 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2245,6 +2274,22 @@ static bool xrx500_cbm_rx_one(struct xrx
  		rx->stats.bytes += len;
  		sppid = frame[2] >> 4;
  		rx->sppid[sppid]++;
@@ -125,7 +126,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  		skb_reserve(skb, XRX500_CBM_RX_HEADROOM + boff);
  		skb_put(skb, len);
  		dev_sw_netstats_rx_add(ndev, len - PMAC_RX_HDR_LEN);
-@@ -2253,6 +2297,8 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2253,6 +2298,8 @@ static bool xrx500_cbm_rx_one(struct xrx
  			skb->ip_summed = CHECKSUM_UNNECESSARY;
  		skb->protocol = eth_type_trans(skb, ndev);
  		rx->stats.delivered++;
@@ -134,7 +135,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  		napi_gro_receive(&rx->napi, skb);
  		return true;
  	}
-@@ -2266,6 +2312,20 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2266,6 +2313,20 @@ static bool xrx500_cbm_rx_one(struct xrx
  	sppid = frame[2] >> 4;
  	rx->sppid[sppid]++;
  
@@ -155,7 +156,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	skb = napi_alloc_skb(&rx->napi, len);
  	if (!skb) {
  		rx->stats.drop_noskb++;
-@@ -2281,6 +2341,8 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2281,6 +2342,8 @@ static bool xrx500_cbm_rx_one(struct xrx
  		skb->ip_summed = CHECKSUM_UNNECESSARY;
  	skb->protocol = eth_type_trans(skb, ndev);
  	rx->stats.delivered++;
@@ -164,7 +165,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	napi_gro_receive(&rx->napi, skb);
  	return false;
  }
-@@ -2593,37 +2655,234 @@ static void xrx500_cbm_rx_release(struct
+@@ -2593,37 +2656,266 @@ static void xrx500_cbm_rx_release(struct
  	ltq_dma_chan_irq_sync(priv->rx_chan);
  }
  
@@ -206,14 +207,42 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +	return 0;
 +}
 +
-+static void xrx500_cbm_shared_rx_put(struct xrx500_cbm *wan)
++static void xrx500_cbm_shared_rx_put(struct xrx500_cbm *priv)
 +{
++	struct xrx500_cbm *wan;
++
 +	mutex_lock(&xrx500_cbm_lock);
-+	if (!xrx500_cbm_shared_rx_refs || --xrx500_cbm_shared_rx_refs > 0) {
++	wan = priv->shared_rx_wan;
++	priv->shared_rx_wan = NULL;
++	if (!wan || !xrx500_cbm_shared_rx_refs ||
++	    --xrx500_cbm_shared_rx_refs > 0) {
 +		mutex_unlock(&xrx500_cbm_lock);
 +		return;
 +	}
 +
++	if (READ_ONCE(wan->rx.active)) {
++		WRITE_ONCE(wan->rx.active, false);
++		xrx500_cbm_rx_release(wan);
++		napi_disable(&wan->rx.napi);
++		synchronize_rcu();
++		ltq_dma_chan_irq_disable(wan->rx_chan);
++		ltq_dma_chan_irq_sync(wan->rx_chan);
++		xrx500_cbm_rx_ring_free(wan);
++	}
++	mutex_unlock(&xrx500_cbm_lock);
++}
++
++static void xrx500_cbm_shared_rx_force_stop(struct xrx500_cbm *wan)
++{
++	struct xrx500_cbm *c;
++
++	mutex_lock(&xrx500_cbm_lock);
++	list_for_each_entry(c, &xrx500_cbm_conduits, node) {
++		if (c->shared_rx_wan == wan)
++			c->shared_rx_wan = NULL;
++	}
++	wan->shared_rx_wan = NULL;
++	xrx500_cbm_shared_rx_refs = 0;
 +	if (READ_ONCE(wan->rx.active)) {
 +		WRITE_ONCE(wan->rx.active, false);
 +		xrx500_cbm_rx_release(wan);
@@ -307,7 +336,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +	ret = ltq_dma_chan_p2p_cfg(priv->rx_chan, priv->rx_relay,
 +				   CBM_P2P_BUF_SIZE);
 +	if (ret)
-+		goto err_free;
++		goto err_desc;
 +
 +	ltq_dma_chan_irq_disable(priv->rx_chan);
 +	ltq_dma_chan_irq_disable(priv->rx_relay);
@@ -329,6 +358,8 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +
 +err_p2p:
 +	ltq_dma_chan_p2p_clear(priv->rx_relay);
++err_desc:
++	ltq_dma_chan_desc_clear(priv->rx_chan);
 +err_free:
 +	xrx500_cbm_p2p_ring_free(priv);
 +	return ret;
@@ -342,6 +373,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +	ltq_dma_chan_off(priv->rx_chan);
 +	ltq_dma_chan_off(priv->rx_relay);
 +	ltq_dma_chan_p2p_clear(priv->rx_relay);
++	ltq_dma_chan_desc_clear(priv->rx_chan);
 +	synchronize_rcu();
 +	xrx500_cbm_p2p_ring_free(priv);
 +	priv->p2p_active = false;
@@ -379,11 +411,12 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +				WRITE_ONCE(priv->rx_up, false);
 +				return ret;
 +			}
++			priv->shared_rx_wan = wan;
 +			if (priv->rx_relay != CBM_RX_RELAY_NONE) {
 +				ret = xrx500_cbm_p2p_start(priv);
 +				if (ret) {
 +					WRITE_ONCE(priv->rx_up, false);
-+					xrx500_cbm_shared_rx_put(wan);
++					xrx500_cbm_shared_rx_put(priv);
 +					return ret;
 +				}
 +			}
@@ -418,30 +451,26 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	}
  
  	netif_tx_start_all_queues(ndev);
-@@ -2638,6 +2897,7 @@ static int xrx500_cbm_open(struct net_de
- static int xrx500_cbm_stop(struct net_device *ndev)
- {
- 	struct xrx500_cbm *priv = netdev_priv(ndev);
-+	struct xrx500_cbm *wan = READ_ONCE(xrx500_cbm_wan_priv);
- 
- 	netif_carrier_off(ndev);
- 	WRITE_ONCE(priv->closing, true);
-@@ -2654,7 +2914,13 @@ static int xrx500_cbm_stop(struct net_de
+@@ -2654,7 +2946,17 @@ static int xrx500_cbm_stop(struct net_de
  	 */
  	timer_delete_sync(&priv->restart);
  
 -	if (READ_ONCE(priv->rx.active)) {
-+	if (own_rx && pae_offload && wan) {
++	if (priv->p2p_active) {
 +		WRITE_ONCE(priv->rx_up, false);
 +		synchronize_net();
-+		if (priv->p2p_active)
-+			xrx500_cbm_p2p_stop(priv);
-+		xrx500_cbm_shared_rx_put(wan);
++		xrx500_cbm_p2p_stop(priv);
++	}
++
++	if (priv->shared_rx_wan) {
++		WRITE_ONCE(priv->rx_up, false);
++		synchronize_net();
++		xrx500_cbm_shared_rx_put(priv);
 +	} else if (READ_ONCE(priv->rx.active)) {
  		/*
  		 * Order matters: stop new polls being scheduled, then stop
  		 * the engine, then wait for the poll that may be running, and
-@@ -2805,6 +3071,7 @@ static const struct net_device_ops xrx50
+@@ -2805,6 +3107,7 @@ static const struct net_device_ops xrx50
  	.ndo_select_queue = xrx500_cbm_select_queue,
  	.ndo_set_mac_address = eth_mac_addr,
  	.ndo_validate_addr = eth_validate_addr,
@@ -449,7 +478,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  };
  
  /* Parameter callbacks */
-@@ -3213,6 +3480,11 @@ static int xrx500_cbm_probe(struct platf
+@@ -3213,6 +3516,11 @@ static int xrx500_cbm_probe(struct platf
  		goto err_qidt;
  	}
  
@@ -461,15 +490,20 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	platform_set_drvdata(pdev, priv);
  	scoped_guard(mutex, &xrx500_cbm_lock)
  		list_add_tail(&priv->node, &xrx500_cbm_conduits);
-@@ -3275,6 +3547,11 @@ static void xrx500_cbm_remove(struct pla
- 	list_del(&priv->node);
- 	mutex_unlock(&xrx500_cbm_lock);
+@@ -3289,6 +3597,16 @@ static void xrx500_cbm_remove(struct pla
+ 
+ 	unregister_netdev(priv->ndev);
  
 +	if (READ_ONCE(xrx500_cbm_lan_priv) == priv)
 +		WRITE_ONCE(xrx500_cbm_lan_priv, NULL);
-+	if (READ_ONCE(xrx500_cbm_wan_priv) == priv)
++	if (READ_ONCE(xrx500_cbm_wan_priv) == priv) {
 +		WRITE_ONCE(xrx500_cbm_wan_priv, NULL);
++		synchronize_net();
++		xrx500_cbm_shared_rx_force_stop(priv);
++	} else {
++		synchronize_net();
++	}
 +
- 	if (READ_ONCE(xrx500_cbm_zc_priv) == priv) {
- 		/* Keep [va_lo, va_hi) intact so any late-freed in-flight ZC
- 		 * skb is absorbed by xrx500_cbm_zc_try_free_head() instead of
+ 	/*
+ 	 * The completion callback is held by the receive controller's driver,
+ 	 * which outlives this one, so its data pointer has to stop referring

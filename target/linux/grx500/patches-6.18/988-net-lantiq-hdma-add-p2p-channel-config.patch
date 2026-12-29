@@ -8,10 +8,11 @@ GSWIP-L -> GSWIP-R PAE datapath bridge without CPU intervention.
 
 --- a/drivers/net/ethernet/lantiq/dma/lantiq_dmax.h
 +++ b/drivers/net/ethernet/lantiq/dma/lantiq_dmax.h
-@@ -298,6 +298,8 @@ int ltq_dma_chan_pseudo_irq_handler_call
+@@ -298,6 +298,9 @@ int ltq_dma_chan_pseudo_irq_handler_call
  						 intr_handler_t handler,
  						 void *priv);
  int ltq_dma_chan_desc_cfg(u32 chan, dma_addr_t desc_base, int desc_num);
++int ltq_dma_chan_desc_clear(u32 chan);
 +int ltq_dma_chan_p2p_cfg(u32 rx_chan, u32 tx_chan, u32 pkt_size);
 +int ltq_dma_chan_p2p_clear(u32 tx_chan);
  dma_addr_t ltq_dma_chan_get_curr_desc_addr(u32 chan);
@@ -19,10 +20,38 @@ GSWIP-L -> GSWIP-R PAE datapath bridge without CPU intervention.
  /*
 --- a/drivers/net/ethernet/lantiq/dma/hdma.c
 +++ b/drivers/net/ethernet/lantiq/dma/hdma.c
-@@ -1815,6 +1815,79 @@ int ltq_dma_chan_desc_cfg(u32 chan, dma_
+@@ -1815,6 +1815,114 @@ int ltq_dma_chan_desc_cfg(u32 chan, dma_
  	return 0;
  }
  
++int ltq_dma_chan_desc_clear(u32 chan)
++{
++	struct dmax_chan *pch = dma_chan_l2p(chan);
++	struct dma_ctrl *pctrl;
++	unsigned long flags;
++
++	if (WARN_ON(!pch))
++		return -EINVAL;
++
++	pctrl = dma_chan_get_controller(pch);
++
++	mutex_lock(&pch->ch_lock);
++	pch->flags &= ~DMA_HW_DESC;
++	pch->desc_len = 0;
++	pch->desc_phys = 0;
++	pch->desc_configured = false;
++	mutex_unlock(&pch->ch_lock);
++
++	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
++	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
++	ltq_dma_w32(pctrl, 0, DMA_CDBA);
++	ltq_dma_w32(pctrl, 0, DMA_CDLEN);
++	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ltq_dma_chan_desc_clear);
++
 +int ltq_dma_chan_p2p_cfg(u32 rx_chan, u32 tx_chan, u32 pkt_size)
 +{
 +	struct dmax_chan *rch = dma_chan_l2p(rx_chan);
@@ -82,14 +111,21 @@ GSWIP-L -> GSWIP-R PAE datapath bridge without CPU intervention.
 +	tctrl = dma_chan_get_controller(tch);
 +
 +	mutex_lock(&tch->ch_lock);
++	tch->flags &= ~DMA_HW_DESC;
++	tch->desc_len = 0;
++	tch->desc_phys = 0;
++	tch->desc_base = 0;
 +	tch->p2pcpy = 0;
 +	tch->global_buffer_len = 0;
++	tch->desc_configured = false;
 +	mutex_unlock(&tch->ch_lock);
 +
 +	spin_lock_irqsave(&tctrl->ctrl_lock, flags);
 +	ltq_dma_w32(tctrl, tch->nr, DMA_CS);
 +	ltq_dma_w32_mask(tctrl, DMA_CCTRL_P2PCPY, 0, DMA_CCTRL);
 +	ltq_dma_w32(tctrl, 0, DMA_CGBL);
++	ltq_dma_w32(tctrl, 0, DMA_CDBA);
++	ltq_dma_w32(tctrl, 0, DMA_CDLEN);
 +	spin_unlock_irqrestore(&tctrl->ctrl_lock, flags);
 +
 +	return 0;

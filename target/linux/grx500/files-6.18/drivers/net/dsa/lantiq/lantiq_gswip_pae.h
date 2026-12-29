@@ -92,11 +92,11 @@ struct gswip_pae_mtu_entry {
 struct gswip_pae_node {
 	bool valid;
 	bool in_free;
+	s16 handle;
 	u16 hval;
 	u16 hw_next;
 	s16 chain_prev;
 	s16 chain_next;
-	u16 bucket_valid_cnt;
 	s16 free_prev;
 	s16 free_next;
 
@@ -129,6 +129,10 @@ struct gswip_pae {
 	bool ready;
 
 	struct gswip_pae_node *nodes;
+	u16 *bucket_valid_cnt;
+	s16 *handle_to_slot;
+	s16 *handle_free_next;
+	s16 handle_free_head;
 	struct gswip_pae_ip_entry *ip_tbl;
 	struct gswip_pae_mac_entry *mac_tbl;
 	struct gswip_pae_mtu_entry mtu_tbl[GSWIP_PAE_MTU_SIZE];
@@ -142,6 +146,7 @@ struct gswip_pae {
 	u64 stat_adds;
 	u64 stat_dels;
 	u64 stat_add_errs;
+	u64 stat_relocs;
 	u64 stat_hits;
 	u64 stat_bytes;
 
@@ -605,6 +610,162 @@ static bool gswip_pae_node_matches(const struct gswip_pae_node *n,
 	       memcmp(n->dst_ip.ip6, flow->dst_ip.ip6, sizeof(n->dst_ip.ip6)) == 0;
 }
 
+static s16 gswip_pae_handle_alloc(struct gswip_pae *pae)
+{
+	s16 h = pae->handle_free_head;
+
+	if (h < 0)
+		return -1;
+	pae->handle_free_head = pae->handle_free_next[h];
+	pae->handle_free_next[h] = -1;
+	return h;
+}
+
+static void gswip_pae_handle_free(struct gswip_pae *pae, s16 h)
+{
+	if (h < 0 || h >= GSWIP_PAE_SESS_SIZE)
+		return;
+	pae->handle_to_slot[h] = -1;
+	pae->handle_free_next[h] = pae->handle_free_head;
+	pae->handle_free_head = h;
+}
+
+/*
+ * Relocate a foreign non-head overflow node currently occupying slot @old_slot
+ * to a free slot so @old_slot becomes free to serve as its own bucket head.
+ * Caller holds pae->lock. On success, @old_slot is back on the free list and
+ * the foreign bucket's HW/SW chain transparently traverses the new slot.
+ */
+static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
+{
+	struct gswip_pae_node *old_n = &pae->nodes[old_slot];
+	struct gswip_pae_node *new_n;
+	struct gswip_pae_rtbl_op op = {
+		.table = GSWIP_PAE_TBL_SESSION,
+		.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADRD,
+		.index = old_slot,
+	};
+	struct gswip_pae_rtbl_op rop = {
+		.table = GSWIP_PAE_TBL_SESSION,
+		.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADRD,
+		.index = old_slot,
+	};
+	struct gswip_pae_rtbl_op inv = {};
+	s16 prev = old_n->chain_prev;
+	s16 next = old_n->chain_next;
+	u16 new_slot, new_hw_next;
+	u32 pre_bytes;
+	int err;
+
+	if (WARN_ON_ONCE(!old_n->valid || old_n->in_free ||
+			 old_n->hval == old_slot || prev < 0 ||
+			 old_n->handle < 0))
+		return -EINVAL;
+
+	if (pae->free_head < 0)
+		return -ENOSPC;
+
+	new_slot = pae->free_head;
+	gswip_pae_free_remove(pae, new_slot);
+	new_n = &pae->nodes[new_slot];
+
+	/* 1. Snapshot the live HW session entry at old_slot */
+	err = gswip_pae_rtbl_read(pae->priv, &op);
+	if (err) {
+		gswip_pae_free_push_tail(pae, new_slot);
+		return err;
+	}
+	pre_bytes = (u32)op.val[10] | ((u32)op.val[11] << 16);
+
+	/* 2. Install identical entry at new_slot pointing to next (or self) */
+	new_hw_next = (next >= 0) ? (u16)next : new_slot;
+	op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
+	op.index = new_slot;
+	op.valid = true;
+	op.key[4] |= BIT(15);
+	op.key[5] = new_hw_next;
+
+	err = gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+	if (err) {
+		gswip_pae_free_push_tail(pae, new_slot);
+		return err;
+	}
+
+	/* 3. Repoint predecessor in HW from old_slot -> new_slot */
+	pae->nodes[prev].hw_next = new_slot;
+	err = gswip_pae_hw_update_next(pae, prev);
+	if (err) {
+		pae->nodes[prev].hw_next = old_slot;
+		inv.table = GSWIP_PAE_TBL_SESSION;
+		inv.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
+		inv.index = new_slot;
+		inv.valid = false;
+		inv.key[5] = new_slot;
+		gswip_pae_rtbl_write(pae->priv, &inv, 6, 13);
+		gswip_pae_free_push_tail(pae, new_slot);
+		return err;
+	}
+
+	/* 4. Copy SW metadata to new_slot and update chain + handle mapping */
+	new_n->valid = true;
+	new_n->handle = old_n->handle;
+	new_n->hval = old_n->hval;
+	new_n->hw_next = new_hw_next;
+	new_n->chain_prev = prev;
+	new_n->chain_next = next;
+	new_n->dst_ip_idx = old_n->dst_ip_idx;
+	new_n->src_ip_idx = old_n->src_ip_idx;
+	new_n->nat_ip_idx = old_n->nat_ip_idx;
+	new_n->src_mac_idx = old_n->src_mac_idx;
+	new_n->dst_mac_idx = old_n->dst_mac_idx;
+	new_n->mtu_idx = old_n->mtu_idx;
+	new_n->ext_id = old_n->ext_id;
+	new_n->is_ipv6 = old_n->is_ipv6;
+	new_n->l4proto = old_n->l4proto;
+	new_n->src_ip = old_n->src_ip;
+	new_n->dst_ip = old_n->dst_ip;
+	new_n->src_port = old_n->src_port;
+	new_n->dst_port = old_n->dst_port;
+	new_n->dst_port_map = old_n->dst_port_map;
+	new_n->last_bytes = old_n->last_bytes;
+	new_n->total_bytes = old_n->total_bytes;
+
+	pae->nodes[prev].chain_next = new_slot;
+	if (next >= 0)
+		pae->nodes[next].chain_prev = new_slot;
+	pae->handle_to_slot[new_n->handle] = new_slot;
+
+	/* 5. Fold any bytes counted at old_slot during step 1..3 and clear it */
+	if (gswip_pae_rtbl_read(pae->priv, &rop) == 0) {
+		u32 post_bytes = (u32)rop.val[10] | ((u32)rop.val[11] << 16);
+		u32 extra = post_bytes - pre_bytes;
+
+		new_n->total_bytes += extra;
+		pae->stat_bytes += extra;
+	}
+
+	inv.table = GSWIP_PAE_TBL_SESSION;
+	inv.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
+	inv.index = old_slot;
+	inv.valid = false;
+	inv.key[5] = old_slot;
+	err = gswip_pae_rtbl_write(pae->priv, &inv, 6, 13);
+	if (err)
+		dev_warn_ratelimited(pae->priv->dev,
+				     "PAE relocate clear slot %u failed: %d\n",
+				     old_slot, err);
+
+	old_n->valid = false;
+	old_n->handle = -1;
+	old_n->hval = old_slot;
+	old_n->hw_next = old_slot;
+	old_n->chain_prev = -1;
+	old_n->chain_next = -1;
+	gswip_pae_free_push_tail(pae, old_slot);
+	pae->stat_relocs++;
+	return 0;
+}
+
 static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 			      u16 *out_idx)
 {
@@ -613,7 +774,8 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 	int dst_ip_idx = -1, src_ip_idx = -1, nat_ip_idx = GSWIP_PAE_IP_NONE;
 	int src_mac_idx = -1, dst_mac_idx = -1, mtu_idx = -1;
 	int slot = -1, stub = -1, tail = -1;
-	bool appended = false;
+	s16 handle = -1;
+	bool appended = false, took_free = false;
 	u16 hval, cur;
 	u8 ext_id;
 	int steps = 0, err;
@@ -634,6 +796,19 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 	if (!pae->ready) {
 		err = -ENODEV;
 		goto err_unlock;
+	}
+
+	/*
+	 * If slot @hval is currently occupied by an overflow node belonging to
+	 * another bucket, relocate that foreign node first so bucket @hval
+	 * owns its true head slot and never grafts onto another bucket's chain.
+	 */
+	if (!pae->nodes[hval].in_free && pae->nodes[hval].hval != hval) {
+		err = gswip_pae_relocate_slot(pae, hval);
+		if (err) {
+			pae->stat_add_errs++;
+			goto err_unlock;
+		}
 	}
 
 	/* Walk existing collision chain for duplicates, reusable stub, and tail */
@@ -664,6 +839,12 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 			err = -ENOSPC;
 			goto err_unlock;
 		}
+	}
+
+	handle = gswip_pae_handle_alloc(pae);
+	if (handle < 0) {
+		err = -ENOSPC;
+		goto err_unlock;
 	}
 
 	/* Allocate refcounted sub-table entries */
@@ -722,6 +903,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		pae->nodes[slot].hw_next = slot;
 		pae->nodes[slot].chain_prev = -1;
 		pae->nodes[slot].chain_next = -1;
+		took_free = true;
 	} else if (stub >= 0) {
 		slot = stub;
 		/* Keep existing chain_prev/chain_next/hw_next intact */
@@ -733,6 +915,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		pae->nodes[slot].chain_prev = tail;
 		pae->nodes[slot].chain_next = -1;
 		appended = true;
+		took_free = true;
 	}
 
 	/* Build HW session table entry */
@@ -788,6 +971,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		struct gswip_pae_node *n = &pae->nodes[slot];
 
 		n->valid = true;
+		n->handle = handle;
 		n->dst_ip_idx = dst_ip_idx;
 		n->src_ip_idx = src_ip_idx;
 		n->nat_ip_idx = nat_ip_idx;
@@ -811,16 +995,17 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		n->total_bytes = 0;
 	}
 
-	pae->nodes[hval].bucket_valid_cnt++;
+	pae->handle_to_slot[handle] = slot;
+	pae->bucket_valid_cnt[hval]++;
 	pae->active_cnt++;
 	pae->stat_adds++;
-	*out_idx = slot;
+	*out_idx = (u16)handle;
 
 	mutex_unlock(&pae->lock);
 	return 0;
 
 err_slot:
-	if (appended || slot == hval) {
+	if (took_free) {
 		pae->nodes[slot].hw_next = slot;
 		pae->nodes[slot].chain_prev = -1;
 		pae->nodes[slot].chain_next = -1;
@@ -839,23 +1024,34 @@ err_sub:
 		gswip_pae_ip_put(pae, src_ip_idx);
 	if (dst_ip_idx >= 0)
 		gswip_pae_ip_put(pae, dst_ip_idx);
+	if (handle >= 0)
+		gswip_pae_handle_free(pae, handle);
 	pae->stat_add_errs++;
 err_unlock:
 	mutex_unlock(&pae->lock);
 	return err;
 }
 
-static int gswip_pae_flow_del(void *ctx, u16 idx)
+static int gswip_pae_flow_del(void *ctx, u16 handle)
 {
 	struct gswip_pae *pae = ctx;
 	struct gswip_pae_rtbl_op op = {};
 	struct gswip_pae_node *n;
-	u16 hval;
+	s16 idx_s;
+	u16 idx, hval;
+	int err;
 
-	if (!pae || idx >= GSWIP_PAE_SESS_SIZE)
+	if (!pae || handle >= GSWIP_PAE_SESS_SIZE)
 		return -EINVAL;
 
 	mutex_lock(&pae->lock);
+
+	idx_s = pae->handle_to_slot[handle];
+	if (idx_s < 0 || idx_s >= GSWIP_PAE_SESS_SIZE) {
+		mutex_unlock(&pae->lock);
+		return -ENOENT;
+	}
+	idx = (u16)idx_s;
 
 	n = &pae->nodes[idx];
 	if (!n->valid) {
@@ -884,8 +1080,10 @@ static int gswip_pae_flow_del(void *ctx, u16 idx)
 	}
 
 	n->valid = false;
-	if (pae->nodes[hval].bucket_valid_cnt > 0)
-		pae->nodes[hval].bucket_valid_cnt--;
+	n->handle = -1;
+	gswip_pae_handle_free(pae, handle);
+	if (pae->bucket_valid_cnt[hval] > 0)
+		pae->bucket_valid_cnt[hval]--;
 	if (pae->active_cnt > 0)
 		pae->active_cnt--;
 	pae->stat_dels++;
@@ -896,7 +1094,11 @@ static int gswip_pae_flow_del(void *ctx, u16 idx)
 	op.index = idx;
 	op.valid = false;
 	op.key[5] = n->hw_next;
-	gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+	err = gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+	if (err)
+		dev_warn_ratelimited(pae->priv->dev,
+				     "PAE invalidate slot %u failed: %d\n",
+				     idx, err);
 
 	/* Step 2: Release sub-table references */
 	gswip_pae_ip_put(pae, n->dst_ip_idx);
@@ -915,7 +1117,11 @@ static int gswip_pae_flow_del(void *ctx, u16 idx)
 		if (prev >= 0) {
 			pae->nodes[prev].chain_next = next;
 			pae->nodes[prev].hw_next = (next >= 0) ? (u16)next : (u16)prev;
-			gswip_pae_hw_update_next(pae, prev);
+			err = gswip_pae_hw_update_next(pae, prev);
+			if (err)
+				dev_warn_ratelimited(pae->priv->dev,
+						     "PAE unlink prev %d failed: %d\n",
+						     prev, err);
 		}
 		if (next >= 0)
 			pae->nodes[next].chain_prev = prev;
@@ -923,18 +1129,27 @@ static int gswip_pae_flow_del(void *ctx, u16 idx)
 		n->chain_prev = -1;
 		n->chain_next = -1;
 		n->hw_next = idx;
-		gswip_pae_hw_update_next(pae, idx);
+		err = gswip_pae_hw_update_next(pae, idx);
+		if (err)
+			dev_warn_ratelimited(pae->priv->dev,
+					     "PAE reset next slot %u failed: %d\n",
+					     idx, err);
 		gswip_pae_free_push_tail(pae, idx);
 	}
 
 	/* Step 4: If entire bucket is now empty, reclaim head stub as well */
-	if (pae->nodes[hval].bucket_valid_cnt == 0 && !pae->nodes[hval].in_free) {
+	if (pae->bucket_valid_cnt[hval] == 0 && !pae->nodes[hval].in_free &&
+	    pae->nodes[hval].hval == hval) {
 		struct gswip_pae_node *hn = &pae->nodes[hval];
 
 		hn->chain_prev = -1;
 		hn->chain_next = -1;
 		hn->hw_next = hval;
-		gswip_pae_hw_update_next(pae, hval);
+		err = gswip_pae_hw_update_next(pae, hval);
+		if (err)
+			dev_warn_ratelimited(pae->priv->dev,
+					     "PAE reset head %u failed: %d\n",
+					     hval, err);
 		gswip_pae_free_push_tail(pae, hval);
 	}
 
@@ -942,24 +1157,33 @@ static int gswip_pae_flow_del(void *ctx, u16 idx)
 	return 0;
 }
 
-static int gswip_pae_flow_stats(void *ctx, u16 idx,
+static int gswip_pae_flow_stats(void *ctx, u16 handle,
 				struct xrx500_pae_stats *stats)
 {
 	struct gswip_pae *pae = ctx;
 	struct gswip_pae_rtbl_op op = {
 		.table = GSWIP_PAE_TBL_SESSION,
 		.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADRD,
-		.index = idx,
 	};
 	struct gswip_pae_node *n;
+	s16 idx_s;
+	u16 idx;
 	u32 cur_bytes, delta;
 	bool hit;
 	int err;
 
-	if (!pae || idx >= GSWIP_PAE_SESS_SIZE)
+	if (!pae || handle >= GSWIP_PAE_SESS_SIZE)
 		return -EINVAL;
 
 	mutex_lock(&pae->lock);
+
+	idx_s = pae->handle_to_slot[handle];
+	if (idx_s < 0 || idx_s >= GSWIP_PAE_SESS_SIZE) {
+		mutex_unlock(&pae->lock);
+		return -ENOENT;
+	}
+	idx = (u16)idx_s;
+	op.index = idx;
 
 	n = &pae->nodes[idx];
 	if (!pae->ready || !n->valid) {
@@ -983,7 +1207,11 @@ static int gswip_pae_flow_stats(void *ctx, u16 idx,
 		pae->stat_hits++;
 		op.val[12] &= ~BIT(15);
 		op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_HIT;
-		gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+		err = gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+		if (err)
+			dev_warn_ratelimited(pae->priv->dev,
+					     "PAE clear hit slot %u failed: %d\n",
+					     idx, err);
 	}
 	pae->stat_bytes += delta;
 
@@ -1199,6 +1427,7 @@ static int gswip_pae_dbg_stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "adds:        %llu\n", pae->stat_adds);
 	seq_printf(s, "dels:        %llu\n", pae->stat_dels);
 	seq_printf(s, "add_errs:    %llu\n", pae->stat_add_errs);
+	seq_printf(s, "relocs:      %llu\n", pae->stat_relocs);
 	seq_printf(s, "hw_hits:     %llu\n", pae->stat_hits);
 	seq_printf(s, "hw_bytes:    %llu\n", pae->stat_bytes);
 	mutex_unlock(&pae->lock);
@@ -1316,11 +1545,21 @@ static int gswip_xrx500_pae_init(struct gswip_priv *priv,
 
 	pae->nodes = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
 				  sizeof(*pae->nodes), GFP_KERNEL);
+	pae->bucket_valid_cnt = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
+					     sizeof(*pae->bucket_valid_cnt),
+					     GFP_KERNEL);
+	pae->handle_to_slot = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
+					   sizeof(*pae->handle_to_slot),
+					   GFP_KERNEL);
+	pae->handle_free_next = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
+					     sizeof(*pae->handle_free_next),
+					     GFP_KERNEL);
 	pae->ip_tbl = devm_kcalloc(priv->dev, GSWIP_PAE_IP_SIZE,
 				   sizeof(*pae->ip_tbl), GFP_KERNEL);
 	pae->mac_tbl = devm_kcalloc(priv->dev, GSWIP_PAE_MAC_SIZE,
 				    sizeof(*pae->mac_tbl), GFP_KERNEL);
-	if (!pae->nodes || !pae->ip_tbl || !pae->mac_tbl)
+	if (!pae->nodes || !pae->bucket_valid_cnt || !pae->handle_to_slot ||
+	    !pae->handle_free_next || !pae->ip_tbl || !pae->mac_tbl)
 		return -ENOMEM;
 
 	pae->priv = priv;
@@ -1329,15 +1568,21 @@ static int gswip_xrx500_pae_init(struct gswip_priv *priv,
 	pae->free_head = 0;
 	pae->free_tail = GSWIP_PAE_SESS_SIZE - 1;
 	pae->free_cnt = GSWIP_PAE_SESS_SIZE;
+	pae->handle_free_head = 0;
 	for (i = 0; i < GSWIP_PAE_SESS_SIZE; i++) {
 		struct gswip_pae_node *n = &pae->nodes[i];
 
 		n->in_free = true;
+		n->handle = -1;
+		n->hval = i;
 		n->hw_next = i;
 		n->chain_prev = -1;
 		n->chain_next = -1;
 		n->free_prev = (i == 0) ? -1 : (s16)(i - 1);
 		n->free_next = (i == GSWIP_PAE_SESS_SIZE - 1) ? -1 : (s16)(i + 1);
+		pae->handle_to_slot[i] = -1;
+		pae->handle_free_next[i] =
+			(i == GSWIP_PAE_SESS_SIZE - 1) ? -1 : (s16)(i + 1);
 	}
 
 	/* Enable 32-bit byte counter mode for PAE routing sessions */
