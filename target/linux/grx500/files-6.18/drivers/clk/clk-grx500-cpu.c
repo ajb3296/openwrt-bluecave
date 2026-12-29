@@ -45,15 +45,12 @@ struct grx500_cpu_clk {
 	spinlock_t lock;
 };
 
-static u32 grx500_pll0a_read(struct grx500_cpu_clk *c)
+static int grx500_pll0a_read(struct grx500_cpu_clk *c, u32 *val)
 {
-	u32 val = 0;
-
-	if (c->cgu_map) {
-		regmap_read(c->cgu_map, GRX500_PLL0A_CFG1, &val);
-		return val;
-	}
-	return readl(c->reg);
+	if (c->cgu_map)
+		return regmap_read(c->cgu_map, GRX500_PLL0A_CFG1, val);
+	*val = readl(c->reg);
+	return 0;
 }
 
 static inline struct grx500_cpu_clk *to_grx500_cpu_clk(struct clk_hw *hw)
@@ -65,9 +62,18 @@ static unsigned long grx500_cpu_clk_recalc_rate(struct clk_hw *hw,
 						unsigned long parent_rate)
 {
 	struct grx500_cpu_clk *c = to_grx500_cpu_clk(hw);
-	u32 val = grx500_pll0a_read(c);
-	u8 div = FIELD_GET(GRX500_CPU0_DIV_MASK, val);
-	int i;
+	u32 val = 0;
+	u8 div;
+	int i, ret;
+
+	ret = grx500_pll0a_read(c, &val);
+	if (ret) {
+		pr_warn_once("grx500-cpu-clk: failed to read PLL0A_CFG1 (%d); reporting 800 MHz fallback\n",
+			     ret);
+		return 800000000UL;
+	}
+
+	div = FIELD_GET(GRX500_CPU0_DIV_MASK, val);
 
 	if (val & GRX500_CPU_MUX_BIT) {
 		pr_warn_once("grx500-cpu-clk: CPU mux is on PLL0B; reporting 800 MHz fallback\n");
@@ -143,7 +149,7 @@ static int grx500_cpu_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 		ret = regmap_update_bits(c->cgu_map, GRX500_PLL0A_CFG1, mask, bits);
 		if (ret)
 			return ret;
-		(void)grx500_pll0a_read(c);
+		(void)grx500_pll0a_read(c, &val);
 		return 0;
 	}
 
@@ -214,10 +220,14 @@ static void __init grx500_cpu_clk_init(struct device_node *np)
 		return;
 	}
 
-	val = grx500_pll0a_read(c);
-	pr_info("grx500-cpu-clk: ready (PLL0A_CFG1=0x%08x mux=%lu div=%lu rate=%lu MHz)\n",
-		val, (unsigned long)FIELD_GET(GRX500_CPU_MUX_BIT, val),
-		(unsigned long)FIELD_GET(GRX500_CPU0_DIV_MASK, val),
-		grx500_cpu_clk_recalc_rate(&c->hw, 0) / 1000000UL);
+	ret = grx500_pll0a_read(c, &val);
+	if (ret)
+		pr_warn("grx500-cpu-clk: ready (initial PLL0A_CFG1 read failed: %d)\n",
+			ret);
+	else
+		pr_info("grx500-cpu-clk: ready (PLL0A_CFG1=0x%08x mux=%lu div=%lu rate=%lu MHz)\n",
+			val, (unsigned long)FIELD_GET(GRX500_CPU_MUX_BIT, val),
+			(unsigned long)FIELD_GET(GRX500_CPU0_DIV_MASK, val),
+			grx500_cpu_clk_recalc_rate(&c->hw, 0) / 1000000UL);
 }
 CLK_OF_DECLARE(grx500_cpu_clk, "lantiq,grx500-cpu-clk", grx500_cpu_clk_init);

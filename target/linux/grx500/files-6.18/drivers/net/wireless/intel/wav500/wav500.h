@@ -52,6 +52,7 @@ static inline bool wav500_skb_is_eapol(struct sk_buff *skb)
 #define WAV500_MAX_STAS		32
 #define WAV500_MAX_SID		128
 #define WAV500_MAX_VAPS		4
+#define WAV500_CAL_BUF_MAX	(1U << 20)
 
 struct wav500_hd {
 	__le32 w[5];
@@ -243,6 +244,7 @@ struct wav500_priv {
 	bool ipc_ready;
 	bool fw_ready;
 	bool fw_booted_once;
+	bool sysfs_created;
 	bool test_ap_active;
 	int irq;
 	bool irq_requested;

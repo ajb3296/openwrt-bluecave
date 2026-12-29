@@ -139,8 +139,17 @@ int wav500_chi_parse(struct wav500_priv *priv)
 		switch (ext_id) {
 		case WAV500_CHI_EXT_CAL:
 			if (ext_len == 8) {
-				chi->cal_off = wav500_r32(priv, off);
-				chi->cal_size = wav500_r32(priv, off + 4);
+				u32 cal_off = wav500_r32(priv, off);
+				u32 cal_size = wav500_r32(priv, off + 4);
+
+				if (cal_size > WAV500_CAL_BUF_MAX) {
+					dev_err(dev,
+						"CHI ext CAL size 0x%x exceeds max 0x%x\n",
+						cal_size, WAV500_CAL_BUF_MAX);
+					return -EIO;
+				}
+				chi->cal_off = cal_off;
+				chi->cal_size = cal_size;
 			}
 			break;
 		case WAV500_CHI_EXT_MIPS_CTRL:
@@ -774,6 +783,8 @@ int wav500_load_cal(struct wav500_priv *priv)
 						} else {
 							memcpy(priv->mac_addr, ndev->dev_addr,
 							       ETH_ALEN);
+							memcpy(priv->wiphy->perm_addr,
+							       ndev->dev_addr, ETH_ALEN);
 						}
 						rtnl_unlock();
 					} else {
@@ -1118,6 +1129,11 @@ int wav500_umi_hdk_config(struct wav500_priv *priv, u8 ch_mode,
 	int ret;
 
 	if (!priv->cal_buf) {
+		if (cal_sz > WAV500_CAL_BUF_MAX) {
+			dev_err(dev, "CHI cal_size %zu exceeds max %u\n",
+				cal_sz, WAV500_CAL_BUF_MAX);
+			return -EINVAL;
+		}
 		priv->cal_alloc_len = ALIGN(cal_sz, PAGE_SIZE);
 		priv->cal_buf = dma_alloc_coherent(dev, priv->cal_alloc_len,
 						   &priv->cal_dma, GFP_KERNEL);
@@ -2697,7 +2713,7 @@ int wav500_umi_poll_client(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_POLL_CLIENT_REQ,
 				      vap_id, req, sizeof(req), rsp, sizeof(rsp),
 				      2000);
-	if (alive_out)
+	if (!ret && alive_out)
 		*alive_out = rsp[1];
 	return ret;
 }

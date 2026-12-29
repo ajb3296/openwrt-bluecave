@@ -214,12 +214,20 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	u32 magic = 0, i;
 	int ret;
 
-	WRITE_ONCE(priv->fw_ready, false);
-	WRITE_ONCE(priv->ipc_ready, false);
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->ind_lock, iflags);
+		if (priv->removing) {
+			spin_unlock_irqrestore(&priv->ind_lock, iflags);
+			return -ENODEV;
+		}
+		WRITE_ONCE(priv->fw_ready, false);
+		WRITE_ONCE(priv->ipc_ready, false);
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
+	}
 	WRITE_ONCE(priv->radio_on, false);
 	WRITE_ONCE(priv->test_ap_active, false);
-	if (READ_ONCE(priv->removing))
-		return -ENODEV;
 
 	/*
 	 * Validate factory calibration BEFORE touching hardware or setting
@@ -253,10 +261,6 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		WRITE_ONCE(priv->cur_cf1, 0);
 		spin_unlock_irqrestore(&priv->ind_lock, iflags);
 	}
-	bitmap_zero(priv->man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
-	memset(priv->man_slot_inflight, 0, sizeof(priv->man_slot_inflight));
-	memset(priv->man_slot_quarantine_until, 0,
-	       sizeof(priv->man_slot_quarantine_until));
 	priv->napi_empty_polls = 0;
 	wav500_sta_clear_all_atomic(priv);
 	for (i = 0; i < WAV500_MAX_VAPS; i++) {
@@ -296,6 +300,19 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	wav500_put_cpus_to_reset(priv);
 	if (priv->irq_requested)
 		synchronize_irq(priv->irq);
+
+	/* Reset MAN_REQ slot tracking only after hardirq poll_rx is quiescent */
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->ind_lock, iflags);
+		bitmap_zero(priv->man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
+		memset(priv->man_slot_inflight, 0,
+		       sizeof(priv->man_slot_inflight));
+		memset(priv->man_slot_quarantine_until, 0,
+		       sizeof(priv->man_slot_quarantine_until));
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
+	}
 
 	/* Free any previous DMA ring/buffer pools before re-initializing */
 	wav500_dma_cleanup_rings(priv);
@@ -646,6 +663,19 @@ static ssize_t temp_raw_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(temp_raw);
 
+static struct attribute *wav500_attrs[] = {
+	&dev_attr_fw_boot.attr,
+	&dev_attr_test_ap.attr,
+	&dev_attr_coc_enable.attr,
+	&dev_attr_coc_state.attr,
+	&dev_attr_temp_raw.attr,
+	NULL,
+};
+
+static const struct attribute_group wav500_attr_group = {
+	.attrs = wav500_attrs,
+};
+
 static umode_t wav500_hwmon_is_visible(const void *drvdata,
 				       enum hwmon_sensor_types type,
 				       u32 attr, int channel)
@@ -936,11 +966,11 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 		else
 			priv->irq_requested = true;
 	}
-	device_create_file(&pdev->dev, &dev_attr_fw_boot);
-	device_create_file(&pdev->dev, &dev_attr_test_ap);
-	device_create_file(&pdev->dev, &dev_attr_coc_enable);
-	device_create_file(&pdev->dev, &dev_attr_coc_state);
-	device_create_file(&pdev->dev, &dev_attr_temp_raw);
+	ret = sysfs_create_group(&pdev->dev.kobj, &wav500_attr_group);
+	if (ret)
+		dev_warn(&pdev->dev, "sysfs group creation failed: %d\n", ret);
+	else
+		priv->sysfs_created = true;
 	if (IS_REACHABLE(CONFIG_HWMON)) {
 		struct device *hwmon_dev;
 
@@ -1002,11 +1032,10 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 		thermal_cooling_device_unregister(priv->cdev);
 		priv->cdev = NULL;
 	}
-	device_remove_file(&pdev->dev, &dev_attr_temp_raw);
-	device_remove_file(&pdev->dev, &dev_attr_coc_state);
-	device_remove_file(&pdev->dev, &dev_attr_coc_enable);
-	device_remove_file(&pdev->dev, &dev_attr_test_ap);
-	device_remove_file(&pdev->dev, &dev_attr_fw_boot);
+	if (priv->sysfs_created) {
+		sysfs_remove_group(&pdev->dev.kobj, &wav500_attr_group);
+		priv->sysfs_created = false;
+	}
 	WRITE_ONCE(priv->radio_on, false);
 	WRITE_ONCE(priv->test_ap_active, false);
 	{

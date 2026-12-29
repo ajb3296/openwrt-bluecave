@@ -116,14 +116,22 @@ static int grx500_gptc_probe(struct platform_device *pdev)
 	}
 
 	writel(GPTC_RUN_STOP, base + GPTC_RUN(GPTC_TIMER3_B));
-	readl_poll_timeout_atomic(base + GPTC_CON(GPTC_TIMER3_B), val,
-				  !(val & GPTC_CON_STAT), 1, 1000);
+	ret = readl_poll_timeout_atomic(base + GPTC_CON(GPTC_TIMER3_B), val,
+					!(val & GPTC_CON_STAT), 1, 1000);
+	if (ret) {
+		dev_err(dev, "timed out stopping GPTC timer 3B (0x%08x)\n", val);
+		return ret;
+	}
 	writel(0, base + GPTC_CON(GPTC_TIMER3_B));
 	writel(0, base + GPTC_RLD(GPTC_TIMER3_B));
 
 	writel(GPTC_RUN_STOP, base + GPTC_RUN(GPTC_TIMER3_A));
-	readl_poll_timeout_atomic(base + GPTC_CON(GPTC_TIMER3_A), val,
-				  !(val & GPTC_CON_STAT), 1, 1000);
+	ret = readl_poll_timeout_atomic(base + GPTC_CON(GPTC_TIMER3_A), val,
+					!(val & GPTC_CON_STAT), 1, 1000);
+	if (ret) {
+		dev_err(dev, "timed out stopping GPTC timer 3A (0x%08x)\n", val);
+		return ret;
+	}
 	writel(GPTC_CON_DIR | GPTC_CON_EXT, base + GPTC_CON(GPTC_TIMER3_A));
 	writel(0, base + GPTC_RLD(GPTC_TIMER3_A));
 	writel(GPTC_RUN_SEN | GPTC_RUN_RL, base + GPTC_RUN(GPTC_TIMER3_A));

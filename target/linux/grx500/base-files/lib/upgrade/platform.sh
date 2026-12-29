@@ -231,7 +231,7 @@ bluecave_prepare_ubi() {
 			echo "Not enough free UBI space (${avail_lebs} < ${img_lebs} LEBs)"
 			return 1
 		fi
-		echo "Reclaiming oversized rootfs_data before flashing (${avail_lebs} < ${img_lebs} LEBs)"
+		echo "WARNING: sysupgrade -n reclaiming oversized rootfs_data before flashing (${avail_lebs} < ${img_lebs} LEBs); active overlay will be wiped even if flashing fails"
 		ubirmvol "/dev/$ubidev" -N rootfs_data || return 1
 	fi
 
@@ -353,25 +353,26 @@ platform_do_upgrade() {
 		fi
 
 		local ubidev="$(nand_find_ubi "$CI_UBIPART")"
-		local bank_armed=0 reset_done=0 vols_touched=0 revert_ok=1
+		local bank_armed=0 vols_touched=0 revert_ok=1
 		if bluecave_upgrade_tar "$1" "$cmd" &&
-		   fw_setenv update_chk "$next_chk"; then
+		   fw_setenv update_chk "$next_chk" &&
+		   [ "$(fw_printenv -n update_chk 2>/dev/null)" = "$next_chk" ]; then
 			bank_armed=1
-			if bluecave_reset_rootfs_data "$ubidev"; then
-				reset_done=1
-				if nand_do_restore_config && sync; then
-					echo "sysupgrade successful"
-					umount -a
-					reboot -f
-				fi
+			if bluecave_reset_rootfs_data "$ubidev" &&
+			   nand_do_restore_config && sync; then
+				echo "sysupgrade successful"
+				umount -a
+				reboot -f
 			fi
 		fi
 
-		# Upgrade failed: revert bank switch if already armed, and ONLY
-		# remove the newly written inactive volumes if we modified them
-		# AND verified that U-Boot update_chk points back to the active
-		# bank (never delete volumes of a selectable boot target).
-		if [ "$bank_armed" = "1" ]; then
+		# Upgrade failed: revert bank switch if already armed (or if
+		# update_chk no longer matches the active bank), and ONLY remove
+		# the newly written inactive volumes if we modified them AND
+		# verified that U-Boot update_chk points back to the active bank
+		# (never delete volumes of a selectable boot target).
+		cur_chk="$(fw_printenv -n update_chk 2>/dev/null)"
+		if [ "$bank_armed" = "1" ] || [ "$cur_chk" != "$expected_chk" ]; then
 			revert_ok=0
 			if fw_setenv update_chk "$expected_chk"; then
 				cur_chk="$(fw_printenv -n update_chk 2>/dev/null)"
@@ -389,8 +390,6 @@ platform_do_upgrade() {
 			if [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
 				bluecave_create_rootfs_data "$ubidev" && \
 					nand_do_restore_config
-			elif [ "$reset_done" = "1" ]; then
-				nand_do_restore_config
 			fi
 		fi
 		nand_do_upgrade_failed
