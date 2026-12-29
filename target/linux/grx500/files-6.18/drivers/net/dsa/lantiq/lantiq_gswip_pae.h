@@ -1,0 +1,1402 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * GSWIP-R Packet Acceleration Engine (PAE) hardware flow offload engine
+ * for the Intel/Lantiq xRX500 (GRX350/GRX500) SoC family.
+ *
+ * Included by lantiq_gswip_xrx500.c so the PAE engine stays in the same
+ * lantiq_gswip_xrx500.ko module without changing kernel module layout.
+ */
+#ifndef __LANTIQ_GSWIP_PAE_H
+#define __LANTIQ_GSWIP_PAE_H
+
+#include <linux/debugfs.h>
+#include <linux/etherdevice.h>
+#include <linux/in.h>
+#include <linux/mutex.h>
+#include <linux/seq_file.h>
+#include <linux/xrx500_pae.h>
+
+/* PAE routing table control register (PCE_RTBL_CTRL) */
+#define GSWIP_PAE_RTBL_CTRL			0x46D
+#define  GSWIP_PAE_RTBL_CTRL_BAS		BIT(15)
+#define  GSWIP_PAE_RTBL_CTRL_VLD		BIT(12)
+#define  GSWIP_PAE_RTBL_CTRL_OPMOD_MASK		GENMASK(6, 5)
+#define  GSWIP_PAE_RTBL_CTRL_OPMOD_ADRD		(0U << 5)
+#define  GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR		(1U << 5)
+#define  GSWIP_PAE_RTBL_CTRL_OPMOD_NEXT		(2U << 5)
+#define  GSWIP_PAE_RTBL_CTRL_OPMOD_HIT		(3U << 5)
+#define  GSWIP_PAE_RTBL_CTRL_ADDR_MASK		GENMASK(4, 0)
+
+/* Routing table addresses */
+#define GSWIP_PAE_TBL_SESSION			0x00
+#define GSWIP_PAE_TBL_IP			0x01
+#define GSWIP_PAE_TBL_MAC			0x02
+#define GSWIP_PAE_TBL_MTU			0x06
+
+/* PCE parser flags sub-table address */
+#define GSWIP_PAE_PCE_TBL_PARSER_FLAGS		0x18
+
+/* Global counter mode bit in PCE_GCTRL_1 (1 = byte counter, 0 = pkt counter) */
+#define GSWIP_PAE_PCE_GCTRL_1_RSCNTMD		BIT(11)
+
+/* Table sizes */
+#define GSWIP_PAE_SESS_SIZE			4096
+#define GSWIP_PAE_IP_SIZE			2048
+#define GSWIP_PAE_MAC_SIZE			512
+#define GSWIP_PAE_SRC_MAC_MAX			256 /* val[4][15:8] is 8-bit */
+#define GSWIP_PAE_MTU_SIZE			8
+#define GSWIP_PAE_MAX_CHAIN			16
+
+/* Routing extension IDs bound in PCE TFLOW rules */
+#define GSWIP_PAE_EXTID_TCP			0
+#define GSWIP_PAE_EXTID_UDP			100
+
+/* GSWIP-3.0 PCE Parser Flag MSB / LSB bit definitions */
+#define GSWIP_PFLAG_MSB_IP_FRAG			BIT(10)
+#define GSWIP_PFLAG_MSB_OUTR_IPV6_EXT		BIT(8)
+#define GSWIP_PFLAG_MSB_IPV4_OPT		BIT(7)
+#define GSWIP_PFLAG_MSB_UDP_1ST			BIT(5)
+#define GSWIP_PFLAG_MSB_TCP			BIT(4)
+#define GSWIP_PFLAG_MSB_RT_EXCEP		BIT(3)
+#define GSWIP_PFLAG_MSB_INNR_IPV6		BIT(2)
+#define GSWIP_PFLAG_MSB_INNR_IPV4		BIT(1)
+#define GSWIP_PFLAG_MSB_OUTR_IPV6		BIT(0)
+
+#define GSWIP_PFLAG_LSB_OUTR_IPV4		BIT(15)
+#define GSWIP_PFLAG_LSB_GRE			BIT(3)
+#define GSWIP_PFLAG_LSB_CAPWAP			BIT(2)
+#define GSWIP_PFLAG_LSB_END			BIT(1)
+#define GSWIP_PFLAG_LSB_WOL			BIT(0)
+
+#define GSWIP_PAE_IP_NONE			0x7FF
+
+struct gswip_pae_ip_entry {
+	bool is_ipv6;
+	u16 refcnt;
+	union {
+		u32 ip4;
+		u16 ip6[8];
+	};
+};
+
+struct gswip_pae_mac_entry {
+	u16 refcnt;
+	u8 mac[ETH_ALEN];
+};
+
+struct gswip_pae_mtu_entry {
+	u16 refcnt;
+	u16 mtu; /* raw MTU value; HW programmed with mtu + 1 */
+};
+
+struct gswip_pae_node {
+	bool valid;
+	bool in_free;
+	u16 hval;
+	u16 hw_next;
+	s16 chain_prev;
+	s16 chain_next;
+	u16 bucket_valid_cnt;
+	s16 free_prev;
+	s16 free_next;
+
+	/* Sub-table references for clean release on delete */
+	u16 dst_ip_idx;
+	u16 src_ip_idx;
+	u16 nat_ip_idx;
+	u16 src_mac_idx;
+	u16 dst_mac_idx;
+	u8 mtu_idx;
+	u8 ext_id;
+
+	/* Cached tuple & counter state */
+	bool is_ipv6;
+	u8 l4proto;
+	union {
+		u32 ip4;
+		u16 ip6[8];
+	} src_ip, dst_ip;
+	u16 src_port;
+	u16 dst_port;
+	u16 dst_port_map;
+	u32 last_bytes;
+	u64 total_bytes;
+};
+
+struct gswip_pae {
+	struct gswip_priv *priv;
+	struct mutex lock;
+	bool ready;
+
+	struct gswip_pae_node *nodes;
+	struct gswip_pae_ip_entry *ip_tbl;
+	struct gswip_pae_mac_entry *mac_tbl;
+	struct gswip_pae_mtu_entry mtu_tbl[GSWIP_PAE_MTU_SIZE];
+
+	s16 free_head;
+	s16 free_tail;
+	u32 free_cnt;
+	u32 active_cnt;
+
+	/* Lifetime diagnostics */
+	u64 stat_adds;
+	u64 stat_dels;
+	u64 stat_add_errs;
+	u64 stat_hits;
+	u64 stat_bytes;
+
+	struct dentry *dbg_dir;
+};
+
+struct gswip_pae_rtbl_op {
+	u8 table;
+	u8 opmod;
+	u16 index;
+	bool valid;
+	u16 key[16];
+	u16 val[16];
+};
+
+static inline unsigned int gswip_pae_val_reg(unsigned int idx)
+{
+	return idx < 5 ? GSWIP_PCE_TBL_VAL(idx) : (0x43c - idx);
+}
+
+static int gswip_pae_rtbl_wait(struct gswip_priv *priv)
+{
+	u32 ctrl;
+
+	return regmap_read_poll_timeout(priv->gswip, GSWIP_PAE_RTBL_CTRL, ctrl,
+					!(ctrl & GSWIP_PAE_RTBL_CTRL_BAS),
+					10, 50000);
+}
+
+static int gswip_pae_rtbl_read(struct gswip_priv *priv,
+			       struct gswip_pae_rtbl_op *op)
+{
+	unsigned int i;
+	u32 ctrl, v;
+	int err;
+
+	mutex_lock(&priv->pce_table_lock);
+
+	err = gswip_pae_rtbl_wait(priv);
+	if (err)
+		goto out;
+
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, op->index);
+	regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL,
+		     GSWIP_PAE_RTBL_CTRL_BAS |
+		     (op->opmod & GSWIP_PAE_RTBL_CTRL_OPMOD_MASK) |
+		     (op->table & GSWIP_PAE_RTBL_CTRL_ADDR_MASK));
+
+	err = gswip_pae_rtbl_wait(priv);
+	if (err)
+		goto out_clr;
+
+	for (i = 0; i < 6; i++) {
+		regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(i), &v);
+		op->key[i] = v & 0xFFFF;
+	}
+	for (i = 0; i < 13; i++) {
+		regmap_read(priv->gswip, gswip_pae_val_reg(i), &v);
+		op->val[i] = v & 0xFFFF;
+	}
+	regmap_read(priv->gswip, GSWIP_PAE_RTBL_CTRL, &ctrl);
+	op->valid = !!(ctrl & GSWIP_PAE_RTBL_CTRL_VLD);
+
+out_clr:
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
+out:
+	mutex_unlock(&priv->pce_table_lock);
+	return err;
+}
+
+static int gswip_pae_rtbl_write(struct gswip_priv *priv,
+				const struct gswip_pae_rtbl_op *op,
+				unsigned int nkeys, unsigned int nvals)
+{
+	unsigned int i;
+	u32 ctrl;
+	int err;
+
+	mutex_lock(&priv->pce_table_lock);
+
+	err = gswip_pae_rtbl_wait(priv);
+	if (err)
+		goto out;
+
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, op->index);
+	for (i = 0; i < nkeys; i++)
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_KEY(i), op->key[i]);
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
+	for (i = 0; i < nvals; i++)
+		regmap_write(priv->gswip, gswip_pae_val_reg(i), op->val[i]);
+
+	ctrl = GSWIP_PAE_RTBL_CTRL_BAS |
+	       (op->valid ? GSWIP_PAE_RTBL_CTRL_VLD : 0) |
+	       (op->opmod & GSWIP_PAE_RTBL_CTRL_OPMOD_MASK) |
+	       (op->table & GSWIP_PAE_RTBL_CTRL_ADDR_MASK);
+	regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL, ctrl);
+
+	err = gswip_pae_rtbl_wait(priv);
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
+
+out:
+	mutex_unlock(&priv->pce_table_lock);
+	return err;
+}
+
+/* CRC-16/CCITT (poly 0x1021, init 0x0000, MSB-first) matching PAE silicon */
+static u16 gswip_pae_crc16(const u8 *data, size_t len)
+{
+	u16 crc = 0;
+	size_t i;
+	int b;
+
+	for (i = 0; i < len; i++) {
+		crc ^= (u16)data[i] << 8;
+		for (b = 0; b < 8; b++) {
+			if (crc & 0x8000)
+				crc = (crc << 1) ^ 0x1021;
+			else
+				crc <<= 1;
+		}
+	}
+	return crc;
+}
+
+static u16 gswip_pae_hash(const struct xrx500_pae_flow *flow, u8 ext_id)
+{
+	u8 hdata[13];
+	u32 sip, dip;
+
+	if (!flow->is_ipv6) {
+		sip = flow->src_ip.ip4;
+		dip = flow->dst_ip.ip4;
+	} else {
+		u32 w0, w1, w2, w3;
+
+		w0 = ((u32)flow->src_ip.ip6[0] << 16) | flow->src_ip.ip6[1];
+		w1 = ((u32)flow->src_ip.ip6[2] << 16) | flow->src_ip.ip6[3];
+		w2 = ((u32)flow->src_ip.ip6[4] << 16) | flow->src_ip.ip6[5];
+		w3 = ((u32)flow->src_ip.ip6[6] << 16) | flow->src_ip.ip6[7];
+		sip = w0 ^ w1 ^ w2 ^ w3;
+
+		w0 = ((u32)flow->dst_ip.ip6[0] << 16) | flow->dst_ip.ip6[1];
+		w1 = ((u32)flow->dst_ip.ip6[2] << 16) | flow->dst_ip.ip6[3];
+		w2 = ((u32)flow->dst_ip.ip6[4] << 16) | flow->dst_ip.ip6[5];
+		w3 = ((u32)flow->dst_ip.ip6[6] << 16) | flow->dst_ip.ip6[7];
+		dip = w0 ^ w1 ^ w2 ^ w3;
+	}
+
+	hdata[0] = (sip >> 24) & 0xFF;
+	hdata[1] = (sip >> 16) & 0xFF;
+	hdata[2] = (sip >> 8) & 0xFF;
+	hdata[3] = sip & 0xFF;
+	hdata[4] = (dip >> 24) & 0xFF;
+	hdata[5] = (dip >> 16) & 0xFF;
+	hdata[6] = (dip >> 8) & 0xFF;
+	hdata[7] = dip & 0xFF;
+	hdata[8] = (flow->src_port >> 8) & 0xFF;
+	hdata[9] = flow->src_port & 0xFF;
+	hdata[10] = (flow->dst_port >> 8) & 0xFF;
+	hdata[11] = flow->dst_port & 0xFF;
+	hdata[12] = ext_id;
+
+	return gswip_pae_crc16(hdata, sizeof(hdata)) & (GSWIP_PAE_SESS_SIZE - 1);
+}
+
+/* Sub-table helpers (caller holds pae->lock) */
+
+static int gswip_pae_ip_hw_write(struct gswip_pae *pae, u16 idx,
+				 const struct gswip_pae_ip_entry *e, bool clear)
+{
+	struct gswip_pae_rtbl_op op = {
+		.table = GSWIP_PAE_TBL_IP,
+		.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR,
+		.index = idx,
+		.valid = !clear,
+	};
+
+	if (!clear) {
+		if (!e->is_ipv6) {
+			op.val[0] = e->ip4 & 0xFFFF;
+			op.val[1] = (e->ip4 >> 16) & 0xFFFF;
+			op.val[8] = 0;
+		} else {
+			int i;
+
+			op.index = idx & ~3U;
+			for (i = 0; i < 8; i++)
+				op.val[i] = e->ip6[7 - i];
+			op.val[8] = BIT(15);
+		}
+	}
+
+	return gswip_pae_rtbl_write(pae->priv, &op, 0, 9);
+}
+
+static int gswip_pae_ip_get_v4(struct gswip_pae *pae, u32 ip4)
+{
+	int i, free_idx = -1, err;
+
+	for (i = 0; i < GSWIP_PAE_IP_SIZE; ) {
+		struct gswip_pae_ip_entry *e = &pae->ip_tbl[i];
+
+		if ((i & 3) == 0 && e->refcnt > 0 && e->is_ipv6) {
+			i += 4;
+			continue;
+		}
+		if (e->refcnt > 0 && !e->is_ipv6 && e->ip4 == ip4) {
+			if (e->refcnt == U16_MAX)
+				return -ENOSPC;
+			e->refcnt++;
+			return i;
+		}
+		if (free_idx < 0 && e->refcnt == 0)
+			free_idx = i;
+		i++;
+	}
+
+	if (free_idx < 0)
+		return -ENOSPC;
+
+	pae->ip_tbl[free_idx].is_ipv6 = false;
+	pae->ip_tbl[free_idx].ip4 = ip4;
+	err = gswip_pae_ip_hw_write(pae, free_idx, &pae->ip_tbl[free_idx], false);
+	if (err)
+		return err;
+	pae->ip_tbl[free_idx].refcnt = 1;
+	return free_idx;
+}
+
+static int gswip_pae_ip_get_v6(struct gswip_pae *pae, const u16 ip6[8])
+{
+	int i, free_idx = -1, err;
+
+	for (i = 0; i < GSWIP_PAE_IP_SIZE; i += 4) {
+		struct gswip_pae_ip_entry *e = &pae->ip_tbl[i];
+
+		if (e->refcnt > 0 && e->is_ipv6 &&
+		    memcmp(e->ip6, ip6, sizeof(e->ip6)) == 0) {
+			if (e->refcnt == U16_MAX)
+				return -ENOSPC;
+			e->refcnt++;
+			return i;
+		}
+		if (free_idx < 0 &&
+		    pae->ip_tbl[i].refcnt == 0 &&
+		    pae->ip_tbl[i + 1].refcnt == 0 &&
+		    pae->ip_tbl[i + 2].refcnt == 0 &&
+		    pae->ip_tbl[i + 3].refcnt == 0)
+			free_idx = i;
+	}
+
+	if (free_idx < 0)
+		return -ENOSPC;
+
+	pae->ip_tbl[free_idx].is_ipv6 = true;
+	memcpy(pae->ip_tbl[free_idx].ip6, ip6, sizeof(pae->ip_tbl[free_idx].ip6));
+	err = gswip_pae_ip_hw_write(pae, free_idx, &pae->ip_tbl[free_idx], false);
+	if (err)
+		return err;
+	pae->ip_tbl[free_idx].refcnt = 1;
+	return free_idx;
+}
+
+static void gswip_pae_ip_put(struct gswip_pae *pae, u16 idx)
+{
+	if (idx >= GSWIP_PAE_IP_SIZE || !pae->ip_tbl[idx].refcnt)
+		return;
+	if (--pae->ip_tbl[idx].refcnt == 0) {
+		memset(&pae->ip_tbl[idx], 0, sizeof(pae->ip_tbl[idx]));
+		gswip_pae_ip_hw_write(pae, idx, NULL, true);
+	}
+}
+
+static int gswip_pae_mac_hw_write(struct gswip_pae *pae, u16 idx,
+				  const u8 *mac, bool clear)
+{
+	struct gswip_pae_rtbl_op op = {
+		.table = GSWIP_PAE_TBL_MAC,
+		.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR,
+		.index = idx,
+		.valid = !clear,
+	};
+
+	if (!clear) {
+		op.val[0] = ((u16)mac[4] << 8) | mac[5];
+		op.val[1] = ((u16)mac[2] << 8) | mac[3];
+		op.val[2] = ((u16)mac[0] << 8) | mac[1];
+	}
+
+	return gswip_pae_rtbl_write(pae->priv, &op, 0, 3);
+}
+
+/* Index 0 is reserved; src MACs must live in 1..255 (8-bit field in val[4]) */
+static int gswip_pae_mac_get(struct gswip_pae *pae, const u8 mac[ETH_ALEN],
+			     bool is_src)
+{
+	int limit = is_src ? GSWIP_PAE_SRC_MAC_MAX : GSWIP_PAE_MAC_SIZE;
+	int i, free_idx = -1, err;
+
+	for (i = 1; i < limit; i++) {
+		struct gswip_pae_mac_entry *e = &pae->mac_tbl[i];
+
+		if (e->refcnt > 0 && ether_addr_equal(e->mac, mac)) {
+			if (e->refcnt == U16_MAX)
+				return -ENOSPC;
+			e->refcnt++;
+			return i;
+		}
+		if (free_idx < 0 && e->refcnt == 0)
+			free_idx = i;
+	}
+
+	if (free_idx < 0)
+		return -ENOSPC;
+
+	ether_addr_copy(pae->mac_tbl[free_idx].mac, mac);
+	err = gswip_pae_mac_hw_write(pae, free_idx, mac, false);
+	if (err)
+		return err;
+	pae->mac_tbl[free_idx].refcnt = 1;
+	return free_idx;
+}
+
+static void gswip_pae_mac_put(struct gswip_pae *pae, u16 idx)
+{
+	if (idx == 0 || idx >= GSWIP_PAE_MAC_SIZE || !pae->mac_tbl[idx].refcnt)
+		return;
+	if (--pae->mac_tbl[idx].refcnt == 0) {
+		memset(&pae->mac_tbl[idx], 0, sizeof(pae->mac_tbl[idx]));
+		gswip_pae_mac_hw_write(pae, idx, NULL, true);
+	}
+}
+
+static int gswip_pae_mtu_hw_write(struct gswip_pae *pae, u8 idx, u16 mtu,
+				  bool clear)
+{
+	struct gswip_pae_rtbl_op op = {
+		.table = GSWIP_PAE_TBL_MTU,
+		.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR,
+		.index = idx,
+		.valid = !clear,
+	};
+
+	/* Hardware compares frame_len < MTU entry, so program mtu + 1 */
+	if (!clear)
+		op.val[0] = (mtu + 1) & 0x3FFF;
+
+	return gswip_pae_rtbl_write(pae->priv, &op, 0, 1);
+}
+
+static int gswip_pae_mtu_get(struct gswip_pae *pae, u16 mtu)
+{
+	int i, free_idx = -1, err;
+
+	for (i = 0; i < GSWIP_PAE_MTU_SIZE; i++) {
+		if (pae->mtu_tbl[i].refcnt > 0 && pae->mtu_tbl[i].mtu == mtu) {
+			if (pae->mtu_tbl[i].refcnt == U16_MAX)
+				return -ENOSPC;
+			pae->mtu_tbl[i].refcnt++;
+			return i;
+		}
+		if (free_idx < 0 && pae->mtu_tbl[i].refcnt == 0)
+			free_idx = i;
+	}
+
+	if (free_idx < 0)
+		return -ENOSPC;
+
+	pae->mtu_tbl[free_idx].mtu = mtu;
+	err = gswip_pae_mtu_hw_write(pae, free_idx, mtu, false);
+	if (err)
+		return err;
+	pae->mtu_tbl[free_idx].refcnt = 1;
+	return free_idx;
+}
+
+static void gswip_pae_mtu_put(struct gswip_pae *pae, u8 idx)
+{
+	if (idx >= GSWIP_PAE_MTU_SIZE || !pae->mtu_tbl[idx].refcnt)
+		return;
+	if (--pae->mtu_tbl[idx].refcnt == 0) {
+		pae->mtu_tbl[idx].mtu = 0;
+		gswip_pae_mtu_hw_write(pae, idx, 0, true);
+	}
+}
+
+/* Free-list helpers (caller holds pae->lock) */
+
+static void gswip_pae_free_remove(struct gswip_pae *pae, u16 idx)
+{
+	struct gswip_pae_node *n = &pae->nodes[idx];
+
+	if (!n->in_free)
+		return;
+	if (n->free_prev >= 0)
+		pae->nodes[n->free_prev].free_next = n->free_next;
+	else
+		pae->free_head = n->free_next;
+	if (n->free_next >= 0)
+		pae->nodes[n->free_next].free_prev = n->free_prev;
+	else
+		pae->free_tail = n->free_prev;
+
+	n->free_prev = -1;
+	n->free_next = -1;
+	n->in_free = false;
+	pae->free_cnt--;
+}
+
+static void gswip_pae_free_push_tail(struct gswip_pae *pae, u16 idx)
+{
+	struct gswip_pae_node *n = &pae->nodes[idx];
+
+	if (n->in_free)
+		return;
+	n->in_free = true;
+	n->free_next = -1;
+	n->free_prev = pae->free_tail;
+	if (pae->free_tail >= 0)
+		pae->nodes[pae->free_tail].free_next = idx;
+	else
+		pae->free_head = idx;
+	pae->free_tail = idx;
+	pae->free_cnt++;
+}
+
+static int gswip_pae_hw_update_next(struct gswip_pae *pae, u16 idx)
+{
+	struct gswip_pae_node *n = &pae->nodes[idx];
+	struct gswip_pae_rtbl_op op = {
+		.table = GSWIP_PAE_TBL_SESSION,
+		.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADRD,
+		.index = idx,
+	};
+	int err;
+
+	err = gswip_pae_rtbl_read(pae->priv, &op);
+	if (err)
+		return err;
+
+	op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_NEXT;
+	op.valid = n->valid;
+	op.key[4] = (op.key[4] & ~BIT(15)) | (n->valid ? BIT(15) : 0);
+	op.key[5] = n->hw_next;
+	return gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+}
+
+static bool gswip_pae_node_matches(const struct gswip_pae_node *n,
+				   const struct xrx500_pae_flow *flow,
+				   u8 ext_id)
+{
+	if (!n->valid || n->is_ipv6 != flow->is_ipv6 || n->ext_id != ext_id ||
+	    n->src_port != flow->src_port || n->dst_port != flow->dst_port)
+		return false;
+
+	if (!flow->is_ipv6)
+		return n->src_ip.ip4 == flow->src_ip.ip4 &&
+		       n->dst_ip.ip4 == flow->dst_ip.ip4;
+
+	return memcmp(n->src_ip.ip6, flow->src_ip.ip6, sizeof(n->src_ip.ip6)) == 0 &&
+	       memcmp(n->dst_ip.ip6, flow->dst_ip.ip6, sizeof(n->dst_ip.ip6)) == 0;
+}
+
+static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
+			      u16 *out_idx)
+{
+	struct gswip_pae *pae = ctx;
+	struct gswip_pae_rtbl_op op = {};
+	int dst_ip_idx = -1, src_ip_idx = -1, nat_ip_idx = GSWIP_PAE_IP_NONE;
+	int src_mac_idx = -1, dst_mac_idx = -1, mtu_idx = -1;
+	int slot = -1, stub = -1, tail = -1;
+	bool appended = false;
+	u16 hval, cur;
+	u8 ext_id;
+	int steps = 0, err;
+
+	if (!pae || !pae->ready)
+		return -ENODEV;
+	if (flow->l4proto == IPPROTO_TCP)
+		ext_id = GSWIP_PAE_EXTID_TCP;
+	else if (flow->l4proto == IPPROTO_UDP)
+		ext_id = GSWIP_PAE_EXTID_UDP;
+	else
+		return -EOPNOTSUPP;
+
+	hval = gswip_pae_hash(flow, ext_id);
+
+	mutex_lock(&pae->lock);
+
+	if (!pae->ready) {
+		err = -ENODEV;
+		goto err_unlock;
+	}
+
+	/* Walk existing collision chain for duplicates, reusable stub, and tail */
+	if (!pae->nodes[hval].in_free) {
+		cur = hval;
+		for (;;) {
+			struct gswip_pae_node *n = &pae->nodes[cur];
+
+			if (gswip_pae_node_matches(n, flow, ext_id)) {
+				err = -EEXIST;
+				goto err_unlock;
+			}
+			if (!n->valid && stub < 0)
+				stub = cur;
+			tail = cur;
+			steps++;
+			if (n->chain_next < 0)
+				break;
+			cur = n->chain_next;
+			if (steps >= GSWIP_PAE_MAX_CHAIN)
+				break;
+		}
+		if (stub < 0 && steps >= GSWIP_PAE_MAX_CHAIN) {
+			err = -ENOSPC;
+			goto err_unlock;
+		}
+		if (stub < 0 && pae->free_head < 0) {
+			err = -ENOSPC;
+			goto err_unlock;
+		}
+	}
+
+	/* Allocate refcounted sub-table entries */
+	if (!flow->is_ipv6) {
+		dst_ip_idx = gswip_pae_ip_get_v4(pae, flow->dst_ip.ip4);
+		if (dst_ip_idx < 0) {
+			err = dst_ip_idx;
+			goto err_sub;
+		}
+		src_ip_idx = gswip_pae_ip_get_v4(pae, flow->src_ip.ip4);
+		if (src_ip_idx < 0) {
+			err = src_ip_idx;
+			goto err_sub;
+		}
+		if (flow->nat_mode >= XRX500_PAE_MODE_NAT) {
+			nat_ip_idx = gswip_pae_ip_get_v4(pae, flow->nat_ip4);
+			if (nat_ip_idx < 0) {
+				err = nat_ip_idx;
+				goto err_sub;
+			}
+		}
+	} else {
+		dst_ip_idx = gswip_pae_ip_get_v6(pae, flow->dst_ip.ip6);
+		if (dst_ip_idx < 0) {
+			err = dst_ip_idx;
+			goto err_sub;
+		}
+		src_ip_idx = gswip_pae_ip_get_v6(pae, flow->src_ip.ip6);
+		if (src_ip_idx < 0) {
+			err = src_ip_idx;
+			goto err_sub;
+		}
+	}
+
+	mtu_idx = gswip_pae_mtu_get(pae, flow->mtu ? flow->mtu : ETH_DATA_LEN);
+	if (mtu_idx < 0) {
+		err = mtu_idx;
+		goto err_sub;
+	}
+	src_mac_idx = gswip_pae_mac_get(pae, flow->src_mac, true);
+	if (src_mac_idx < 0) {
+		err = src_mac_idx;
+		goto err_sub;
+	}
+	dst_mac_idx = gswip_pae_mac_get(pae, flow->dst_mac, false);
+	if (dst_mac_idx < 0) {
+		err = dst_mac_idx;
+		goto err_sub;
+	}
+
+	/* Select session table slot */
+	if (pae->nodes[hval].in_free) {
+		gswip_pae_free_remove(pae, hval);
+		slot = hval;
+		pae->nodes[slot].hval = hval;
+		pae->nodes[slot].hw_next = slot;
+		pae->nodes[slot].chain_prev = -1;
+		pae->nodes[slot].chain_next = -1;
+	} else if (stub >= 0) {
+		slot = stub;
+		/* Keep existing chain_prev/chain_next/hw_next intact */
+	} else {
+		slot = pae->free_head;
+		gswip_pae_free_remove(pae, slot);
+		pae->nodes[slot].hval = hval;
+		pae->nodes[slot].hw_next = slot;
+		pae->nodes[slot].chain_prev = tail;
+		pae->nodes[slot].chain_next = -1;
+		appended = true;
+	}
+
+	/* Build HW session table entry */
+	op.table = GSWIP_PAE_TBL_SESSION;
+	op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
+	op.index = slot;
+	op.valid = true;
+
+	op.key[0] = dst_ip_idx & 0x7FF;
+	op.key[1] = src_ip_idx & 0x7FF;
+	op.key[2] = flow->dst_port;
+	op.key[3] = flow->src_port;
+	op.key[4] = BIT(15) | (ext_id & 0xFF);
+	op.key[5] = pae->nodes[slot].hw_next;
+
+	op.val[0] = flow->dst_port_map;
+	op.val[1] = 0; /* DstSubIfId = 0 for wired */
+	op.val[2] = nat_ip_idx & 0x7FF;
+	op.val[3] = (flow->nat_mode == XRX500_PAE_MODE_NAPT) ? flow->nat_port : 0;
+	op.val[4] = (mtu_idx & 0x7) | ((src_mac_idx & 0xFF) << 8);
+	op.val[5] = dst_mac_idx & 0x1FF;
+	op.val[6] = 0; /* no PPPoE / tunnel */
+	op.val[7] = 0x3F << 8; /* RTP measurement disabled */
+	op.val[8] = 0; /* FID=0, FlowId=0 */
+	op.val[9] = 0; /* DSCP/TC remarking disabled */
+	op.val[10] = 0; /* session byte counter low */
+	op.val[11] = 0; /* session byte counter high */
+	op.val[12] = (flow->upstream ? BIT(0) : 0) |
+		     (((u16)(flow->nat_mode & 0x3)) << 2) |
+		     BIT(12); /* bTTLDecrement = 1 */
+
+	err = gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+	if (err)
+		goto err_slot;
+
+	if (appended) {
+		pae->nodes[tail].chain_next = slot;
+		pae->nodes[tail].hw_next = slot;
+		err = gswip_pae_hw_update_next(pae, tail);
+		if (err) {
+			pae->nodes[tail].chain_next = -1;
+			pae->nodes[tail].hw_next = tail;
+			/* Invalidate newly written slot */
+			op.valid = false;
+			op.key[4] = 0;
+			gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+			goto err_slot;
+		}
+	}
+
+	/* Commit SW bookkeeping */
+	{
+		struct gswip_pae_node *n = &pae->nodes[slot];
+
+		n->valid = true;
+		n->dst_ip_idx = dst_ip_idx;
+		n->src_ip_idx = src_ip_idx;
+		n->nat_ip_idx = nat_ip_idx;
+		n->src_mac_idx = src_mac_idx;
+		n->dst_mac_idx = dst_mac_idx;
+		n->mtu_idx = mtu_idx;
+		n->ext_id = ext_id;
+		n->is_ipv6 = flow->is_ipv6;
+		n->l4proto = flow->l4proto;
+		if (!flow->is_ipv6) {
+			n->src_ip.ip4 = flow->src_ip.ip4;
+			n->dst_ip.ip4 = flow->dst_ip.ip4;
+		} else {
+			memcpy(n->src_ip.ip6, flow->src_ip.ip6, sizeof(n->src_ip.ip6));
+			memcpy(n->dst_ip.ip6, flow->dst_ip.ip6, sizeof(n->dst_ip.ip6));
+		}
+		n->src_port = flow->src_port;
+		n->dst_port = flow->dst_port;
+		n->dst_port_map = flow->dst_port_map;
+		n->last_bytes = 0;
+		n->total_bytes = 0;
+	}
+
+	pae->nodes[hval].bucket_valid_cnt++;
+	pae->active_cnt++;
+	pae->stat_adds++;
+	*out_idx = slot;
+
+	mutex_unlock(&pae->lock);
+	return 0;
+
+err_slot:
+	if (appended || slot == hval) {
+		pae->nodes[slot].hw_next = slot;
+		pae->nodes[slot].chain_prev = -1;
+		pae->nodes[slot].chain_next = -1;
+		gswip_pae_free_push_tail(pae, slot);
+	}
+err_sub:
+	if (dst_mac_idx > 0)
+		gswip_pae_mac_put(pae, dst_mac_idx);
+	if (src_mac_idx > 0)
+		gswip_pae_mac_put(pae, src_mac_idx);
+	if (mtu_idx >= 0)
+		gswip_pae_mtu_put(pae, mtu_idx);
+	if (nat_ip_idx != GSWIP_PAE_IP_NONE && nat_ip_idx >= 0)
+		gswip_pae_ip_put(pae, nat_ip_idx);
+	if (src_ip_idx >= 0)
+		gswip_pae_ip_put(pae, src_ip_idx);
+	if (dst_ip_idx >= 0)
+		gswip_pae_ip_put(pae, dst_ip_idx);
+	pae->stat_add_errs++;
+err_unlock:
+	mutex_unlock(&pae->lock);
+	return err;
+}
+
+static int gswip_pae_flow_del(void *ctx, u16 idx)
+{
+	struct gswip_pae *pae = ctx;
+	struct gswip_pae_rtbl_op op = {};
+	struct gswip_pae_node *n;
+	u16 hval;
+
+	if (!pae || idx >= GSWIP_PAE_SESS_SIZE)
+		return -EINVAL;
+
+	mutex_lock(&pae->lock);
+
+	n = &pae->nodes[idx];
+	if (!n->valid) {
+		mutex_unlock(&pae->lock);
+		return -ENOENT;
+	}
+
+	hval = n->hval;
+
+	/* Fold final hardware byte counter before invalidating the slot */
+	if (pae->ready) {
+		struct gswip_pae_rtbl_op rop = {
+			.table = GSWIP_PAE_TBL_SESSION,
+			.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADRD,
+			.index = idx,
+		};
+
+		if (gswip_pae_rtbl_read(pae->priv, &rop) == 0) {
+			u32 cur_bytes = (u32)rop.val[10] |
+					((u32)rop.val[11] << 16);
+
+			pae->stat_bytes += cur_bytes - n->last_bytes;
+			if (rop.val[12] & BIT(15))
+				pae->stat_hits++;
+		}
+	}
+
+	n->valid = false;
+	if (pae->nodes[hval].bucket_valid_cnt > 0)
+		pae->nodes[hval].bucket_valid_cnt--;
+	if (pae->active_cnt > 0)
+		pae->active_cnt--;
+	pae->stat_dels++;
+
+	/* Step 1: Invalidate entry in HW first while preserving hw_next link */
+	op.table = GSWIP_PAE_TBL_SESSION;
+	op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
+	op.index = idx;
+	op.valid = false;
+	op.key[5] = n->hw_next;
+	gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+
+	/* Step 2: Release sub-table references */
+	gswip_pae_ip_put(pae, n->dst_ip_idx);
+	gswip_pae_ip_put(pae, n->src_ip_idx);
+	if (n->nat_ip_idx != GSWIP_PAE_IP_NONE)
+		gswip_pae_ip_put(pae, n->nat_ip_idx);
+	gswip_pae_mac_put(pae, n->src_mac_idx);
+	gswip_pae_mac_put(pae, n->dst_mac_idx);
+	gswip_pae_mtu_put(pae, n->mtu_idx);
+
+	/* Step 3: Unlink non-head node immediately from chain & reclaim it */
+	if (idx != hval) {
+		s16 prev = n->chain_prev;
+		s16 next = n->chain_next;
+
+		if (prev >= 0) {
+			pae->nodes[prev].chain_next = next;
+			pae->nodes[prev].hw_next = (next >= 0) ? (u16)next : (u16)prev;
+			gswip_pae_hw_update_next(pae, prev);
+		}
+		if (next >= 0)
+			pae->nodes[next].chain_prev = prev;
+
+		n->chain_prev = -1;
+		n->chain_next = -1;
+		n->hw_next = idx;
+		gswip_pae_hw_update_next(pae, idx);
+		gswip_pae_free_push_tail(pae, idx);
+	}
+
+	/* Step 4: If entire bucket is now empty, reclaim head stub as well */
+	if (pae->nodes[hval].bucket_valid_cnt == 0 && !pae->nodes[hval].in_free) {
+		struct gswip_pae_node *hn = &pae->nodes[hval];
+
+		hn->chain_prev = -1;
+		hn->chain_next = -1;
+		hn->hw_next = hval;
+		gswip_pae_hw_update_next(pae, hval);
+		gswip_pae_free_push_tail(pae, hval);
+	}
+
+	mutex_unlock(&pae->lock);
+	return 0;
+}
+
+static int gswip_pae_flow_stats(void *ctx, u16 idx,
+				struct xrx500_pae_stats *stats)
+{
+	struct gswip_pae *pae = ctx;
+	struct gswip_pae_rtbl_op op = {
+		.table = GSWIP_PAE_TBL_SESSION,
+		.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADRD,
+		.index = idx,
+	};
+	struct gswip_pae_node *n;
+	u32 cur_bytes, delta;
+	bool hit;
+	int err;
+
+	if (!pae || idx >= GSWIP_PAE_SESS_SIZE)
+		return -EINVAL;
+
+	mutex_lock(&pae->lock);
+
+	n = &pae->nodes[idx];
+	if (!pae->ready || !n->valid) {
+		mutex_unlock(&pae->lock);
+		return -ENOENT;
+	}
+
+	err = gswip_pae_rtbl_read(pae->priv, &op);
+	if (err) {
+		mutex_unlock(&pae->lock);
+		return err;
+	}
+
+	hit = !!(op.val[12] & BIT(15));
+	cur_bytes = (u32)op.val[10] | ((u32)op.val[11] << 16);
+	delta = cur_bytes - n->last_bytes;
+	n->last_bytes = cur_bytes;
+	n->total_bytes += delta;
+
+	if (hit) {
+		pae->stat_hits++;
+		op.val[12] &= ~BIT(15);
+		op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_HIT;
+		gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+	}
+	pae->stat_bytes += delta;
+
+	stats->bytes = delta;
+	stats->hit = hit || delta > 0;
+
+	mutex_unlock(&pae->lock);
+	return 0;
+}
+
+/* PCE parser-flag nibble LUT & TFLOW rule programming */
+
+static int gswip_pae_pce_flag_write(struct gswip_priv *priv, u16 idx,
+				    u16 key_val, u16 bit_mask)
+{
+	u16 col[4] = {};
+	int i, v, err;
+	u32 ctrl;
+
+	for (i = 0; i < 4; i++) {
+		u8 m = (bit_mask >> (i * 4)) & 0xF;
+		u8 k = (key_val >> (i * 4)) & 0xF;
+
+		for (v = 0; v < 16; v++) {
+			if (((v ^ k) & ~m & 0xF) == 0)
+				col[i] |= BIT(v);
+		}
+	}
+
+	mutex_lock(&priv->pce_table_lock);
+
+	err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+				       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+				       20, 50000);
+	if (err)
+		goto out;
+
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, idx);
+	for (i = 0; i < 4; i++)
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_KEY(i), col[i]);
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
+
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+		     GSWIP_PCE_TBL_CTRL_BAS | GSWIP_PCE_TBL_CTRL_VLD |
+		     GSWIP_PCE_TBL_CTRL_KEYFORM |
+		     GSWIP_PCE_TBL_CTRL_OPMOD_ADWR |
+		     GSWIP_PAE_PCE_TBL_PARSER_FLAGS);
+
+	err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+				       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+				       20, 50000);
+	/* Always clear KEYFORM after parser-flags write */
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
+
+out:
+	mutex_unlock(&priv->pce_table_lock);
+	return err;
+}
+
+static int gswip_pae_pce_tflow_write(struct gswip_priv *priv, u16 slot,
+				     u16 key0, u16 key12, u16 val9)
+{
+	u16 key[GSWIP_XRX500_PCE_FLOW_KEYS] = { key0 };
+	u16 val[GSWIP_XRX500_PCE_FLOW_VALS] = {
+		[0] = 0x0000,
+		[1] = 0xFFFF,
+		[2] = 0x0000,
+		[3] = 0x7F1F,
+		[4] = 0x0000,
+		[5] = 0x0000,
+		[6] = 0x0006,
+		[7] = 0x0000,
+		[8] = 0x0000,
+		[9] = val9,
+	};
+	unsigned int i;
+	u32 ctrl;
+	int err;
+
+	memcpy(&key[1], gswip_xrx500_pce_flow_key,
+	       sizeof(gswip_xrx500_pce_flow_key));
+	key[12] = key12;
+
+	mutex_lock(&priv->pce_table_lock);
+
+	err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+				       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+				       20, 50000);
+	if (err)
+		goto out;
+
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, slot);
+	for (i = 0; i < ARRAY_SIZE(key); i++)
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_KEY(i), key[i]);
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
+	for (i = 0; i < ARRAY_SIZE(val); i++)
+		regmap_write(priv->gswip, gswip_pae_val_reg(i), val[i]);
+
+	regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+		     GSWIP_PCE_TBL_CTRL_BAS | GSWIP_PCE_TBL_CTRL_VLD |
+		     GSWIP_PCE_TBL_CTRL_OPMOD_ADWR |
+		     GSWIP_XRX500_PCE_TBL_FLOW);
+
+	err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+				       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+				       20, 50000);
+
+out:
+	mutex_unlock(&priv->pce_table_lock);
+	return err;
+}
+
+static int gswip_pae_program_pce_rules(struct gswip_priv *priv)
+{
+	u16 tcp_msb_mask = (u16)~(GSWIP_PFLAG_MSB_IP_FRAG |
+				  GSWIP_PFLAG_MSB_OUTR_IPV6_EXT |
+				  GSWIP_PFLAG_MSB_IPV4_OPT |
+				  GSWIP_PFLAG_MSB_TCP |
+				  GSWIP_PFLAG_MSB_RT_EXCEP |
+				  GSWIP_PFLAG_MSB_INNR_IPV6 |
+				  GSWIP_PFLAG_MSB_INNR_IPV4);
+	u16 tcp_lsb_mask = (u16)~(GSWIP_PFLAG_LSB_GRE |
+				  GSWIP_PFLAG_LSB_CAPWAP);
+	u16 udp4_msb_mask = (u16)~(GSWIP_PFLAG_MSB_IP_FRAG |
+				   GSWIP_PFLAG_MSB_OUTR_IPV6_EXT |
+				   GSWIP_PFLAG_MSB_IPV4_OPT |
+				   GSWIP_PFLAG_MSB_UDP_1ST |
+				   GSWIP_PFLAG_MSB_RT_EXCEP |
+				   GSWIP_PFLAG_MSB_INNR_IPV6 |
+				   GSWIP_PFLAG_MSB_INNR_IPV4);
+	u16 udp4_lsb_mask = (u16)~(GSWIP_PFLAG_LSB_OUTR_IPV4 |
+				   GSWIP_PFLAG_LSB_GRE |
+				   GSWIP_PFLAG_LSB_CAPWAP |
+				   GSWIP_PFLAG_LSB_WOL);
+	u16 udp6_msb_mask = (u16)~(GSWIP_PFLAG_MSB_IP_FRAG |
+				   GSWIP_PFLAG_MSB_OUTR_IPV6_EXT |
+				   GSWIP_PFLAG_MSB_IPV4_OPT |
+				   GSWIP_PFLAG_MSB_UDP_1ST |
+				   GSWIP_PFLAG_MSB_RT_EXCEP |
+				   GSWIP_PFLAG_MSB_INNR_IPV6 |
+				   GSWIP_PFLAG_MSB_INNR_IPV4 |
+				   GSWIP_PFLAG_MSB_OUTR_IPV6);
+	u16 udp6_lsb_mask = (u16)~(GSWIP_PFLAG_LSB_GRE |
+				   GSWIP_PFLAG_LSB_CAPWAP |
+				   GSWIP_PFLAG_LSB_WOL);
+	int err;
+
+	/* Parser flags sub-table indices 0..5 */
+	err = gswip_pae_pce_flag_write(priv, 0, GSWIP_PFLAG_MSB_TCP, tcp_msb_mask);
+	if (err)
+		return err;
+	err = gswip_pae_pce_flag_write(priv, 1, 0x0000, tcp_lsb_mask);
+	if (err)
+		return err;
+	err = gswip_pae_pce_flag_write(priv, 2, GSWIP_PFLAG_MSB_UDP_1ST, udp4_msb_mask);
+	if (err)
+		return err;
+	err = gswip_pae_pce_flag_write(priv, 3, GSWIP_PFLAG_LSB_OUTR_IPV4, udp4_lsb_mask);
+	if (err)
+		return err;
+	err = gswip_pae_pce_flag_write(priv, 4,
+				       GSWIP_PFLAG_MSB_UDP_1ST | GSWIP_PFLAG_MSB_OUTR_IPV6,
+				       udp6_msb_mask);
+	if (err)
+		return err;
+	err = gswip_pae_pce_flag_write(priv, 5, 0x0000, udp6_lsb_mask);
+	if (err)
+		return err;
+
+	/* Slot 0: CPU port 0 exclude (RtCtrlEna=1, RtAccelEna=0) */
+	err = gswip_pae_pce_tflow_write(priv, 0,
+					GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY | 0,
+					0x3f3f, 0xFF79);
+	if (err)
+		return err;
+
+	/* Slot 1: TCP unicast -> PAE ExtId 0 */
+	err = gswip_pae_pce_tflow_write(priv, 1,
+					GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY |
+					GSWIP_XRX500_PCE_FLOW_KEY0_PORT,
+					(0U << 8) | 1U,
+					((u16)GSWIP_PAE_EXTID_TCP << 8) | 0x03);
+	if (err)
+		return err;
+
+	/* Slot 2: UDP IPv4 -> PAE ExtId 100 */
+	err = gswip_pae_pce_tflow_write(priv, 2,
+					GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY |
+					GSWIP_XRX500_PCE_FLOW_KEY0_PORT,
+					(2U << 8) | 3U,
+					((u16)GSWIP_PAE_EXTID_UDP << 8) | 0x03);
+	if (err)
+		return err;
+
+	/* Slot 3: UDP IPv6 -> PAE ExtId 100 */
+	return gswip_pae_pce_tflow_write(priv, 3,
+					 GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY |
+					 GSWIP_XRX500_PCE_FLOW_KEY0_PORT,
+					 (4U << 8) | 5U,
+					 ((u16)GSWIP_PAE_EXTID_UDP << 8) | 0x03);
+}
+
+/* Debugfs inspection */
+
+static int gswip_pae_dbg_stats_show(struct seq_file *s, void *unused)
+{
+	struct gswip_pae *pae = s->private;
+
+	mutex_lock(&pae->lock);
+	seq_printf(s, "ready:       %u\n", pae->ready);
+	seq_printf(s, "active:      %u\n", pae->active_cnt);
+	seq_printf(s, "free:        %u\n", pae->free_cnt);
+	seq_printf(s, "adds:        %llu\n", pae->stat_adds);
+	seq_printf(s, "dels:        %llu\n", pae->stat_dels);
+	seq_printf(s, "add_errs:    %llu\n", pae->stat_add_errs);
+	seq_printf(s, "hw_hits:     %llu\n", pae->stat_hits);
+	seq_printf(s, "hw_bytes:    %llu\n", pae->stat_bytes);
+	mutex_unlock(&pae->lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(gswip_pae_dbg_stats);
+
+static int gswip_pae_dbg_sessions_show(struct seq_file *s, void *unused)
+{
+	struct gswip_pae *pae = s->private;
+	unsigned int i;
+
+	mutex_lock(&pae->lock);
+	for (i = 0; i < GSWIP_PAE_SESS_SIZE; i++) {
+		const struct gswip_pae_node *n = &pae->nodes[i];
+
+		if (!n->valid)
+			continue;
+		if (!n->is_ipv6) {
+			__be32 sip = htonl(n->src_ip.ip4);
+			__be32 dip = htonl(n->dst_ip.ip4);
+
+			seq_printf(s, "[%4u] h=%4u %s %pI4:%u -> %pI4:%u pmap=0x%04x bytes=%llu\n",
+				   i, n->hval,
+				   n->l4proto == IPPROTO_TCP ? "TCP" : "UDP",
+				   &sip, n->src_port, &dip, n->dst_port,
+				   n->dst_port_map, n->total_bytes);
+		} else {
+			struct in6_addr sip6, dip6;
+			int k;
+
+			for (k = 0; k < 8; k++) {
+				sip6.s6_addr16[k] = htons(n->src_ip.ip6[k]);
+				dip6.s6_addr16[k] = htons(n->dst_ip.ip6[k]);
+			}
+			seq_printf(s, "[%4u] h=%4u %s6 [%pI6c]:%u -> [%pI6c]:%u pmap=0x%04x bytes=%llu\n",
+				   i, n->hval,
+				   n->l4proto == IPPROTO_TCP ? "TCP" : "UDP",
+				   &sip6, n->src_port, &dip6, n->dst_port,
+				   n->dst_port_map, n->total_bytes);
+		}
+	}
+	mutex_unlock(&pae->lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(gswip_pae_dbg_sessions);
+
+static const struct xrx500_pae_ops gswip_xrx500_pae_ops = {
+	.owner      = THIS_MODULE,
+	.flow_add   = gswip_pae_flow_add,
+	.flow_del   = gswip_pae_flow_del,
+	.flow_stats = gswip_pae_flow_stats,
+};
+
+static int gswip_pae_hw_clear_all(struct gswip_pae *pae)
+{
+	struct gswip_pae_rtbl_op op = {};
+	unsigned int i;
+	int err;
+
+	op.table = GSWIP_PAE_TBL_SESSION;
+	op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
+	op.valid = false;
+	for (i = 0; i < GSWIP_PAE_SESS_SIZE; i++) {
+		op.index = i;
+		op.key[5] = i;
+		err = gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+		if (err)
+			return err;
+	}
+
+	memset(&op, 0, sizeof(op));
+	op.table = GSWIP_PAE_TBL_IP;
+	op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
+	for (i = 0; i < GSWIP_PAE_IP_SIZE; i++) {
+		op.index = i;
+		err = gswip_pae_rtbl_write(pae->priv, &op, 0, 9);
+		if (err)
+			return err;
+	}
+
+	memset(&op, 0, sizeof(op));
+	op.table = GSWIP_PAE_TBL_MAC;
+	op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
+	for (i = 0; i < GSWIP_PAE_MAC_SIZE; i++) {
+		op.index = i;
+		err = gswip_pae_rtbl_write(pae->priv, &op, 0, 3);
+		if (err)
+			return err;
+	}
+
+	memset(&op, 0, sizeof(op));
+	op.table = GSWIP_PAE_TBL_MTU;
+	op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
+	for (i = 0; i < GSWIP_PAE_MTU_SIZE; i++) {
+		op.index = i;
+		err = gswip_pae_rtbl_write(pae->priv, &op, 0, 1);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+static int gswip_xrx500_pae_init(struct gswip_priv *priv,
+				 struct gswip_pae **pae_out)
+{
+	struct gswip_pae *pae;
+	unsigned int i;
+	int err;
+
+	pae = devm_kzalloc(priv->dev, sizeof(*pae), GFP_KERNEL);
+	if (!pae)
+		return -ENOMEM;
+
+	pae->nodes = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
+				  sizeof(*pae->nodes), GFP_KERNEL);
+	pae->ip_tbl = devm_kcalloc(priv->dev, GSWIP_PAE_IP_SIZE,
+				   sizeof(*pae->ip_tbl), GFP_KERNEL);
+	pae->mac_tbl = devm_kcalloc(priv->dev, GSWIP_PAE_MAC_SIZE,
+				    sizeof(*pae->mac_tbl), GFP_KERNEL);
+	if (!pae->nodes || !pae->ip_tbl || !pae->mac_tbl)
+		return -ENOMEM;
+
+	pae->priv = priv;
+	mutex_init(&pae->lock);
+
+	pae->free_head = 0;
+	pae->free_tail = GSWIP_PAE_SESS_SIZE - 1;
+	pae->free_cnt = GSWIP_PAE_SESS_SIZE;
+	for (i = 0; i < GSWIP_PAE_SESS_SIZE; i++) {
+		struct gswip_pae_node *n = &pae->nodes[i];
+
+		n->in_free = true;
+		n->hw_next = i;
+		n->chain_prev = -1;
+		n->chain_next = -1;
+		n->free_prev = (i == 0) ? -1 : (s16)(i - 1);
+		n->free_next = (i == GSWIP_PAE_SESS_SIZE - 1) ? -1 : (s16)(i + 1);
+	}
+
+	/* Enable 32-bit byte counter mode for PAE routing sessions */
+	regmap_set_bits(priv->gswip, GSWIP_PCE_GCTRL_1,
+			GSWIP_PAE_PCE_GCTRL_1_RSCNTMD);
+
+	err = gswip_pae_hw_clear_all(pae);
+	if (err) {
+		dev_err(priv->dev, "PAE table clear failed: %d\n", err);
+		return err;
+	}
+
+	err = gswip_pae_program_pce_rules(priv);
+	if (err) {
+		dev_err(priv->dev, "PAE PCE rules init failed: %d\n", err);
+		return err;
+	}
+
+	pae->ready = true;
+	*pae_out = pae;
+
+	pae->dbg_dir = debugfs_create_dir("gswip_pae", NULL);
+	if (!IS_ERR_OR_NULL(pae->dbg_dir)) {
+		debugfs_create_file("stats", 0444, pae->dbg_dir, pae,
+				    &gswip_pae_dbg_stats_fops);
+		debugfs_create_file("sessions", 0444, pae->dbg_dir, pae,
+				    &gswip_pae_dbg_sessions_fops);
+	}
+
+	err = xrx500_cbm_register_pae_ops(&gswip_xrx500_pae_ops, pae);
+	if (err) {
+		dev_warn(priv->dev, "PAE ops registration failed: %d\n", err);
+		debugfs_remove_recursive(pae->dbg_dir);
+		pae->dbg_dir = NULL;
+		pae->ready = false;
+		*pae_out = NULL;
+		return err;
+	}
+
+	dev_info(priv->dev, "GSWIP-R PAE wired HW flow offload ready (4096 sessions)\n");
+	return 0;
+}
+
+static void gswip_xrx500_pae_fini(struct gswip_pae **pae_ptr)
+{
+	struct gswip_pae *pae = *pae_ptr;
+
+	if (!pae)
+		return;
+
+	xrx500_cbm_unregister_pae_ops(pae);
+
+	mutex_lock(&pae->lock);
+	pae->ready = false;
+	mutex_unlock(&pae->lock);
+
+	debugfs_remove_recursive(pae->dbg_dir);
+	pae->dbg_dir = NULL;
+	*pae_ptr = NULL;
+}
+
+#endif /* __LANTIQ_GSWIP_PAE_H */

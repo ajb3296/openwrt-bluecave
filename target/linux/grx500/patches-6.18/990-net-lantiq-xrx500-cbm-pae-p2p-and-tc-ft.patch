@@ -1,0 +1,475 @@
+From: OpenWrt Blue Cave <bluecave@openwrt.org>
+Subject: [PATCH] net: lantiq: xrx500-cbm: wire PAE P2P bridge, full QIDT, and TC_SETUP_FT
+
+Enable wired hardware flow offload on the xRX500 CBM conduit driver:
+1. Program all 1024 CBM QIDT slots per endpoint (all class/flowid/mpe/enc/dec
+   combinations) so PAE-hit WAN->LAN packets entering CBM EQM Port 8 via
+   DMA1RX ch 5 are enqueued to TMU queues 17..20 (LAN ports 2..5).
+2. Route GSWIP-L ingress (DMA2RX ch 0) directly into GSWIP-R PAE (DMA1TX ch 0)
+   via a 32-descriptor P2P DMA ring when pae_offload=1, while sharing cbm1's
+   DMA1RX ch 0 CPU NAPI ring for PAE misses and demultiplexing by PMAC sppid
+   (ports 2..5 -> cbm0, port 15 -> cbm1).
+3. Implement ndo_setup_tc(TC_SETUP_FT) with a single shared flow_block_cb
+   across cbm0/cbm1, forwarding wired GSWIP DSA flows to the GSWIP-R PAE
+   engine while keeping Wi-Fi/non-DSA flows on SW flow offload.
+
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -515,6 +515,8 @@ static_assert(sizeof(struct xrx500_cbm_r
+ #define CBM_RX_RING_MIN			16U
+ #define CBM_RX_RING_MAX			1024U
+ #define CBM_RX_RING_DEFAULT		512U
++#define CBM_P2P_RING_LEN		32U
++#define CBM_P2P_BUF_SIZE		2048U
+ #define XRX500_CBM_RX_HEADROOM		NET_SKB_PAD
+ 
+ /* Driver state */
+@@ -684,6 +686,12 @@ struct xrx500_cbm {
+ 	struct xrx500_cbm_stats stats;
+ 	atomic_t force_empty;
+ 	bool closing;
++	bool rx_up;
++	bool p2p_active;
++	struct xrx500_cbm_rxd *p2p_ring;
++	dma_addr_t p2p_ring_pa;
++	void **p2p_bufs;
++	dma_addr_t *p2p_dmas;
+ 
+ 	struct xrx500_cbm_rx rx;
+ 	struct list_head node;
+@@ -762,6 +770,14 @@ module_param(own_rx, bool, 0444);
+ MODULE_PARM_DESC(own_rx, "terminate the switch receive ring on the CPU");
+ 
+ /*
++ * Enable GSWIP-R PAE wired hardware flow offload (P2P bridge + TC_SETUP_FT).
++ */
++static bool pae_offload = true;
++module_param(pae_offload, bool, 0444);
++MODULE_PARM_DESC(pae_offload, "enable GSWIP-R PAE wired hardware flow offload");
++
++#include "xrx500_cbm_pae.h"
++/*
+  * Descriptors in the receive ring. Settable, because the ring is built when
+  * the device comes up, so a size can be changed without a reboot.
+  */
+@@ -808,6 +824,7 @@ MODULE_PARM_DESC(tx_force_empty,
+  */
+ static DEFINE_MUTEX(xrx500_cbm_lock);
+ static LIST_HEAD(xrx500_cbm_conduits);
++static unsigned int xrx500_cbm_shared_rx_refs;
+ 
+ /* Register access */
+ 
+@@ -1117,16 +1134,26 @@ static DEFINE_SPINLOCK(xrx500_cbm_qidt_l
+ 
+ static void xrx500_cbm_qidt_set(struct xrx500_cbm *priv, u32 ep, u8 qid)
+ {
+-	u32 idx = ((ep << 4) & 0xF0) >> 2;
+-	u32 shift = (((ep << 4) & 0xF0) % 4) << 3;
+-	u32 mask = 0xFFU << shift;
++	u32 hi, cls;
+ 	unsigned long flags;
+-	u32 val;
+ 
++	/* Program all 1024 QIDT slots for this endpoint (all class, mpe1/2,
++	 * enc/dec and flowid combinations) so both CPU enqueues and PAE-hit
++	 * frames entering CBM EQM Port 8 reach the port's TMU egress queue.
++	 */
+ 	spin_lock_irqsave(&xrx500_cbm_qidt_lock, flags);
+-	val = cbm_r32(priv->qidt, idx * 4);
+-	val = (val & ~mask) | ((u32)qid << shift);
+-	cbm_w32(priv->qidt, idx * 4, val);
++	for (hi = 0; hi < 64; hi++) {
++		for (cls = 0; cls < 16; cls++) {
++			u32 qidt = (hi << 8) | ((ep << 4) & 0xF0U) | cls;
++			u32 idx = qidt >> 2;
++			u32 shift = (qidt & 3U) << 3;
++			u32 mask = 0xFFU << shift;
++			u32 val = cbm_r32(priv->qidt, idx * 4);
++
++			val = (val & ~mask) | ((u32)qid << shift);
++			cbm_w32(priv->qidt, idx * 4, val);
++		}
++	}
+ 	wmb(); /* the table must be live before the first enqueue */
+ 	spin_unlock_irqrestore(&xrx500_cbm_qidt_lock, flags);
+ }
+@@ -2194,6 +2221,7 @@ static bool xrx500_cbm_rx_one(struct xrx
+ 	u32 len = FIELD_GET(CBM_RXD_CTL_LEN, d->ctl);
+ 	u32 boff = FIELD_GET(CBM_RXD_CTL_BOFF, d->ctl);
+ 	struct net_device *ndev = priv->ndev;
++	struct xrx500_cbm *dst_priv = priv;
+ 	struct sk_buff *skb;
+ 	const u8 *frame;
+ 	u32 sppid;
+@@ -2245,6 +2273,22 @@ static bool xrx500_cbm_rx_one(struct xrx
+ 		rx->stats.bytes += len;
+ 		sppid = frame[2] >> 4;
+ 		rx->sppid[sppid]++;
++		if (pae_offload && priv == READ_ONCE(xrx500_cbm_wan_priv)) {
++			if (sppid >= 2 && sppid <= 5) {
++				struct xrx500_cbm *lan = READ_ONCE(xrx500_cbm_lan_priv);
++
++				if (unlikely(!lan || !READ_ONCE(lan->rx_up))) {
++					kfree_skb(skb);
++					return true;
++				}
++				dst_priv = lan;
++				dst_priv->rx.sppid[sppid]++;
++				ndev = dst_priv->ndev;
++			} else if (unlikely(!READ_ONCE(priv->rx_up))) {
++				kfree_skb(skb);
++				return true;
++			}
++		}
+ 		skb_reserve(skb, XRX500_CBM_RX_HEADROOM + boff);
+ 		skb_put(skb, len);
+ 		dev_sw_netstats_rx_add(ndev, len - PMAC_RX_HDR_LEN);
+@@ -2253,6 +2297,8 @@ static bool xrx500_cbm_rx_one(struct xrx
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 		skb->protocol = eth_type_trans(skb, ndev);
+ 		rx->stats.delivered++;
++		if (dst_priv != priv)
++			dst_priv->rx.stats.delivered++;
+ 		napi_gro_receive(&rx->napi, skb);
+ 		return true;
+ 	}
+@@ -2266,6 +2312,20 @@ static bool xrx500_cbm_rx_one(struct xrx
+ 	sppid = frame[2] >> 4;
+ 	rx->sppid[sppid]++;
+ 
++	if (pae_offload && priv == READ_ONCE(xrx500_cbm_wan_priv)) {
++		if (sppid >= 2 && sppid <= 5) {
++			struct xrx500_cbm *lan = READ_ONCE(xrx500_cbm_lan_priv);
++
++			if (unlikely(!lan || !READ_ONCE(lan->rx_up)))
++				return false;
++			dst_priv = lan;
++			dst_priv->rx.sppid[sppid]++;
++			ndev = dst_priv->ndev;
++		} else if (unlikely(!READ_ONCE(priv->rx_up))) {
++			return false;
++		}
++	}
++
+ 	skb = napi_alloc_skb(&rx->napi, len);
+ 	if (!skb) {
+ 		rx->stats.drop_noskb++;
+@@ -2281,6 +2341,8 @@ static bool xrx500_cbm_rx_one(struct xrx
+ 		skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 	skb->protocol = eth_type_trans(skb, ndev);
+ 	rx->stats.delivered++;
++	if (dst_priv != priv)
++		dst_priv->rx.stats.delivered++;
+ 	napi_gro_receive(&rx->napi, skb);
+ 	return false;
+ }
+@@ -2593,37 +2655,234 @@ static void xrx500_cbm_rx_release(struct
+ 	ltq_dma_chan_irq_sync(priv->rx_chan);
+ }
+ 
++static int xrx500_cbm_shared_rx_get(struct xrx500_cbm *wan)
++{
++	int ret = 0;
++
++	mutex_lock(&xrx500_cbm_lock);
++	if (xrx500_cbm_shared_rx_refs > 0) {
++		xrx500_cbm_shared_rx_refs++;
++		mutex_unlock(&xrx500_cbm_lock);
++		return 0;
++	}
++
++	ret = xrx500_cbm_rx_ring_alloc(wan);
++	if (ret) {
++		mutex_unlock(&xrx500_cbm_lock);
++		return ret;
++	}
++
++	napi_enable(&wan->rx.napi);
++	WRITE_ONCE(wan->rx.active, true);
++
++	ret = xrx500_cbm_rx_take(wan);
++	if (ret) {
++		WRITE_ONCE(wan->rx.active, false);
++		xrx500_cbm_rx_release(wan);
++		napi_disable(&wan->rx.napi);
++		synchronize_rcu();
++		xrx500_cbm_rx_ring_free(wan);
++		mutex_unlock(&xrx500_cbm_lock);
++		return ret;
++	}
++
++	xrx500_cbm_shared_rx_refs = 1;
++	mutex_unlock(&xrx500_cbm_lock);
++
++	napi_schedule(&wan->rx.napi);
++	return 0;
++}
++
++static void xrx500_cbm_shared_rx_put(struct xrx500_cbm *wan)
++{
++	mutex_lock(&xrx500_cbm_lock);
++	if (!xrx500_cbm_shared_rx_refs || --xrx500_cbm_shared_rx_refs > 0) {
++		mutex_unlock(&xrx500_cbm_lock);
++		return;
++	}
++
++	if (READ_ONCE(wan->rx.active)) {
++		WRITE_ONCE(wan->rx.active, false);
++		xrx500_cbm_rx_release(wan);
++		napi_disable(&wan->rx.napi);
++		synchronize_rcu();
++		ltq_dma_chan_irq_disable(wan->rx_chan);
++		ltq_dma_chan_irq_sync(wan->rx_chan);
++		xrx500_cbm_rx_ring_free(wan);
++	}
++	mutex_unlock(&xrx500_cbm_lock);
++}
++
++static void xrx500_cbm_p2p_ring_free(struct xrx500_cbm *priv)
++{
++	unsigned int i;
++
++	if (priv->p2p_bufs) {
++		for (i = 0; i < CBM_P2P_RING_LEN; i++) {
++			if (!priv->p2p_bufs[i])
++				continue;
++			dma_unmap_single(priv->dev, priv->p2p_dmas[i],
++					 CBM_P2P_BUF_SIZE, DMA_BIDIRECTIONAL);
++			kfree(priv->p2p_bufs[i]);
++		}
++		kfree(priv->p2p_bufs);
++		priv->p2p_bufs = NULL;
++	}
++	kfree(priv->p2p_dmas);
++	priv->p2p_dmas = NULL;
++
++	if (priv->p2p_ring) {
++		dma_free_coherent(priv->dev,
++				  CBM_P2P_RING_LEN * sizeof(*priv->p2p_ring),
++				  priv->p2p_ring, priv->p2p_ring_pa);
++		priv->p2p_ring = NULL;
++	}
++}
++
++static int xrx500_cbm_p2p_start(struct xrx500_cbm *priv)
++{
++	unsigned int i;
++	int ret;
++
++	priv->p2p_ring = dma_alloc_coherent(priv->dev,
++					    CBM_P2P_RING_LEN * sizeof(*priv->p2p_ring),
++					    &priv->p2p_ring_pa, GFP_KERNEL);
++	if (!priv->p2p_ring)
++		return -ENOMEM;
++
++	priv->p2p_bufs = kcalloc(CBM_P2P_RING_LEN, sizeof(*priv->p2p_bufs),
++				 GFP_KERNEL);
++	priv->p2p_dmas = kcalloc(CBM_P2P_RING_LEN, sizeof(*priv->p2p_dmas),
++				 GFP_KERNEL);
++	if (!priv->p2p_bufs || !priv->p2p_dmas) {
++		ret = -ENOMEM;
++		goto err_free;
++	}
++
++	for (i = 0; i < CBM_P2P_RING_LEN; i++) {
++		priv->p2p_bufs[i] = kmalloc(CBM_P2P_BUF_SIZE, GFP_KERNEL);
++		if (!priv->p2p_bufs[i]) {
++			ret = -ENOMEM;
++			goto err_free;
++		}
++		priv->p2p_dmas[i] = dma_map_single(priv->dev, priv->p2p_bufs[i],
++						   CBM_P2P_BUF_SIZE,
++						   DMA_BIDIRECTIONAL);
++		if (dma_mapping_error(priv->dev, priv->p2p_dmas[i])) {
++			kfree(priv->p2p_bufs[i]);
++			priv->p2p_bufs[i] = NULL;
++			ret = -ENOMEM;
++			goto err_free;
++		}
++		xrx500_cbm_rxd_arm(&priv->p2p_ring[i], priv->p2p_dmas[i], 0,
++				   CBM_P2P_BUF_SIZE);
++	}
++
++	ret = ltq_dma_chan_reset(priv->rx_chan);
++	if (ret)
++		goto err_free;
++	ret = ltq_dma_chan_reset(priv->rx_relay);
++	if (ret)
++		goto err_free;
++
++	ltq_dma_chan_desc_free(priv->rx_chan);
++	ret = ltq_dma_chan_desc_cfg(priv->rx_chan, priv->p2p_ring_pa,
++				    CBM_P2P_RING_LEN);
++	if (ret)
++		goto err_free;
++
++	ret = ltq_dma_chan_p2p_cfg(priv->rx_chan, priv->rx_relay,
++				   CBM_P2P_BUF_SIZE);
++	if (ret)
++		goto err_free;
++
++	ltq_dma_chan_irq_disable(priv->rx_chan);
++	ltq_dma_chan_irq_disable(priv->rx_relay);
++
++	ret = ltq_dma_chan_on(priv->rx_relay);
++	if (ret)
++		goto err_p2p;
++	ret = ltq_dma_chan_on(priv->rx_chan);
++	if (ret) {
++		ltq_dma_chan_off(priv->rx_relay);
++		goto err_p2p;
++	}
++
++	priv->p2p_active = true;
++	netdev_info(priv->ndev,
++		    "GSWIP-L -> GSWIP-R PAE P2P bridge active (%u x %uB ring at %pad)\n",
++		    CBM_P2P_RING_LEN, CBM_P2P_BUF_SIZE, &priv->p2p_ring_pa);
++	return 0;
++
++err_p2p:
++	ltq_dma_chan_p2p_clear(priv->rx_relay);
++err_free:
++	xrx500_cbm_p2p_ring_free(priv);
++	return ret;
++}
++
++static void xrx500_cbm_p2p_stop(struct xrx500_cbm *priv)
++{
++	if (!priv->p2p_active)
++		return;
++
++	ltq_dma_chan_off(priv->rx_chan);
++	ltq_dma_chan_off(priv->rx_relay);
++	ltq_dma_chan_p2p_clear(priv->rx_relay);
++	synchronize_rcu();
++	xrx500_cbm_p2p_ring_free(priv);
++	priv->p2p_active = false;
++}
++
+ /* Network device */
+ 
+ static int xrx500_cbm_open(struct net_device *ndev)
+ {
+ 	struct xrx500_cbm *priv = netdev_priv(ndev);
++	struct xrx500_cbm *wan = READ_ONCE(xrx500_cbm_wan_priv);
+ 	int ret;
+ 
+ 	WRITE_ONCE(priv->closing, false);
+ 
+ 	if (own_rx) {
+-		scoped_guard(mutex, &xrx500_cbm_lock)
+-			ret = xrx500_cbm_rx_ring_alloc(priv);
+-		if (ret)
+-			return ret;
+-
+-		napi_enable(&priv->rx.napi);
+-		WRITE_ONCE(priv->rx.active, true);
+-
+-		ret = xrx500_cbm_rx_take(priv);
+-		if (ret) {
+-			WRITE_ONCE(priv->rx.active, false);
+-			xrx500_cbm_rx_release(priv);
+-			napi_disable(&priv->rx.napi);
+-			synchronize_rcu();
++		if (pae_offload && wan) {
++			WRITE_ONCE(priv->rx_up, true);
++			ret = xrx500_cbm_shared_rx_get(wan);
++			if (ret) {
++				WRITE_ONCE(priv->rx_up, false);
++				return ret;
++			}
++			if (priv->rx_relay != CBM_RX_RELAY_NONE) {
++				ret = xrx500_cbm_p2p_start(priv);
++				if (ret) {
++					WRITE_ONCE(priv->rx_up, false);
++					xrx500_cbm_shared_rx_put(wan);
++					return ret;
++				}
++			}
++		} else {
+ 			scoped_guard(mutex, &xrx500_cbm_lock)
+-				xrx500_cbm_rx_ring_free(priv);
+-			return ret;
+-		}
++				ret = xrx500_cbm_rx_ring_alloc(priv);
++			if (ret)
++				return ret;
++
++			napi_enable(&priv->rx.napi);
++			WRITE_ONCE(priv->rx.active, true);
++
++			ret = xrx500_cbm_rx_take(priv);
++			if (ret) {
++				WRITE_ONCE(priv->rx.active, false);
++				xrx500_cbm_rx_release(priv);
++				napi_disable(&priv->rx.napi);
++				synchronize_rcu();
++				scoped_guard(mutex, &xrx500_cbm_lock)
++					xrx500_cbm_rx_ring_free(priv);
++				return ret;
++			}
+ 
+-		/* Anything the engine completed before the poll existed. */
+-		napi_schedule(&priv->rx.napi);
++			/* Anything the engine completed before the poll existed. */
++			napi_schedule(&priv->rx.napi);
++		}
+ 	}
+ 
+ 	netif_tx_start_all_queues(ndev);
+@@ -2638,6 +2897,7 @@ static int xrx500_cbm_open(struct net_de
+ static int xrx500_cbm_stop(struct net_device *ndev)
+ {
+ 	struct xrx500_cbm *priv = netdev_priv(ndev);
++	struct xrx500_cbm *wan = READ_ONCE(xrx500_cbm_wan_priv);
+ 
+ 	netif_carrier_off(ndev);
+ 	WRITE_ONCE(priv->closing, true);
+@@ -2654,7 +2914,13 @@ static int xrx500_cbm_stop(struct net_de
+ 	 */
+ 	timer_delete_sync(&priv->restart);
+ 
+-	if (READ_ONCE(priv->rx.active)) {
++	if (own_rx && pae_offload && wan) {
++		WRITE_ONCE(priv->rx_up, false);
++		synchronize_net();
++		if (priv->p2p_active)
++			xrx500_cbm_p2p_stop(priv);
++		xrx500_cbm_shared_rx_put(wan);
++	} else if (READ_ONCE(priv->rx.active)) {
+ 		/*
+ 		 * Order matters: stop new polls being scheduled, then stop
+ 		 * the engine, then wait for the poll that may be running, and
+@@ -2805,6 +3071,7 @@ static const struct net_device_ops xrx50
+ 	.ndo_select_queue = xrx500_cbm_select_queue,
+ 	.ndo_set_mac_address = eth_mac_addr,
+ 	.ndo_validate_addr = eth_validate_addr,
++	.ndo_setup_tc = xrx500_cbm_setup_tc,
+ };
+ 
+ /* Parameter callbacks */
+@@ -3213,6 +3480,11 @@ static int xrx500_cbm_probe(struct platf
+ 		goto err_qidt;
+ 	}
+ 
++	if (index == 0)
++		WRITE_ONCE(xrx500_cbm_lan_priv, priv);
++	else if (index == 1)
++		WRITE_ONCE(xrx500_cbm_wan_priv, priv);
++
+ 	platform_set_drvdata(pdev, priv);
+ 	scoped_guard(mutex, &xrx500_cbm_lock)
+ 		list_add_tail(&priv->node, &xrx500_cbm_conduits);
+@@ -3275,6 +3547,11 @@ static void xrx500_cbm_remove(struct pla
+ 	list_del(&priv->node);
+ 	mutex_unlock(&xrx500_cbm_lock);
+ 
++	if (READ_ONCE(xrx500_cbm_lan_priv) == priv)
++		WRITE_ONCE(xrx500_cbm_lan_priv, NULL);
++	if (READ_ONCE(xrx500_cbm_wan_priv) == priv)
++		WRITE_ONCE(xrx500_cbm_wan_priv, NULL);
++
+ 	if (READ_ONCE(xrx500_cbm_zc_priv) == priv) {
+ 		/* Keep [va_lo, va_hi) intact so any late-freed in-flight ZC
+ 		 * skb is absorbed by xrx500_cbm_zc_try_free_head() instead of

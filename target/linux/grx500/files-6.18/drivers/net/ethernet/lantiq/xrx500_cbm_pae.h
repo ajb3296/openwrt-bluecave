@@ -1,0 +1,569 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Wired hardware flow offload (TC_SETUP_FT) glue for xrx500-cbm.
+ *
+ * Bridges Linux nf_flow_table hardware offload callbacks (forwarded from
+ * GSWIP DSA user ports lan1..4 and wan via TC_SETUP_FT) into the GSWIP-R
+ * PAE engine registered by lantiq_gswip_xrx500.
+ *
+ * Non-DSA interfaces (such as Wi-Fi phy0-ap0/phy1-ap0) are rejected silently
+ * with -EOPNOTSUPP so they remain cleanly on software flow offload.
+ */
+#ifndef __XRX500_CBM_PAE_H
+#define __XRX500_CBM_PAE_H
+
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/math64.h>
+#include <linux/module.h>
+#include <linux/rhashtable.h>
+#include <linux/xrx500_pae.h>
+#include <net/dsa.h>
+#include <net/flow_offload.h>
+#include <net/pkt_cls.h>
+
+struct xrx500_pae_ft_entry {
+	unsigned long cookie;
+	struct flow_block *block;
+	struct rhash_head node;
+	u16 hw_idx;
+};
+
+static const struct rhashtable_params xrx500_pae_ht_params = {
+	.head_offset = offsetof(struct xrx500_pae_ft_entry, node),
+	.key_offset  = offsetof(struct xrx500_pae_ft_entry, cookie),
+	.key_len     = sizeof(unsigned long),
+	.automatic_shrinking = true,
+};
+
+static DEFINE_MUTEX(xrx500_pae_lock);
+static const struct xrx500_pae_ops *xrx500_pae_ops;
+static void *xrx500_pae_ctx;
+static struct rhashtable xrx500_pae_ft;
+static bool xrx500_pae_ft_ready;
+
+static LIST_HEAD(xrx500_cbm_ft_block_list);
+static int xrx500_cbm_ft_cb_ident;
+
+/* Bound conduits populated by xrx500_cbm_probe */
+static struct xrx500_cbm *xrx500_cbm_lan_priv;
+static struct xrx500_cbm *xrx500_cbm_wan_priv;
+
+static void xrx500_pae_ft_flush_block_locked(struct flow_block *block)
+{
+	struct xrx500_pae_ft_entry *entry;
+	struct rhashtable_iter iter;
+
+	if (!xrx500_pae_ft_ready)
+		return;
+
+	rhashtable_walk_enter(&xrx500_pae_ft, &iter);
+	rhashtable_walk_start(&iter);
+	while ((entry = rhashtable_walk_next(&iter)) != NULL) {
+		if (IS_ERR(entry)) {
+			if (PTR_ERR(entry) != -EAGAIN)
+				break;
+			continue;
+		}
+		if (block && entry->block != block)
+			continue;
+		if (xrx500_pae_ops && xrx500_pae_ops->flow_del)
+			xrx500_pae_ops->flow_del(xrx500_pae_ctx, entry->hw_idx);
+		rhashtable_remove_fast(&xrx500_pae_ft, &entry->node,
+				       xrx500_pae_ht_params);
+		kfree(entry);
+	}
+	rhashtable_walk_stop(&iter);
+	rhashtable_walk_exit(&iter);
+}
+
+static void xrx500_pae_ft_flush_locked(void)
+{
+	xrx500_pae_ft_flush_block_locked(NULL);
+}
+
+int xrx500_cbm_register_pae_ops(const struct xrx500_pae_ops *ops, void *ctx)
+{
+	int err = 0;
+
+	if (!ops || !ops->flow_add || !ops->flow_del || !ops->flow_stats)
+		return -EINVAL;
+
+	mutex_lock(&xrx500_pae_lock);
+	if (!xrx500_pae_ft_ready) {
+		err = rhashtable_init(&xrx500_pae_ft, &xrx500_pae_ht_params);
+		if (err) {
+			mutex_unlock(&xrx500_pae_lock);
+			return err;
+		}
+		xrx500_pae_ft_ready = true;
+	}
+	xrx500_pae_ops = ops;
+	xrx500_pae_ctx = ctx;
+	mutex_unlock(&xrx500_pae_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(xrx500_cbm_register_pae_ops);
+
+void xrx500_cbm_unregister_pae_ops(void *ctx)
+{
+	mutex_lock(&xrx500_pae_lock);
+	if (xrx500_pae_ctx == ctx) {
+		xrx500_pae_ft_flush_locked();
+		xrx500_pae_ops = NULL;
+		xrx500_pae_ctx = NULL;
+	}
+	mutex_unlock(&xrx500_pae_lock);
+}
+EXPORT_SYMBOL_GPL(xrx500_cbm_unregister_pae_ops);
+
+static int xrx500_pae_resolve_wired_port(struct net_device *dev,
+					 bool *is_wan, u8 *port)
+{
+#if IS_ENABLED(CONFIG_NET_DSA)
+	struct xrx500_cbm *lan = READ_ONCE(xrx500_cbm_lan_priv);
+	struct xrx500_cbm *wan = READ_ONCE(xrx500_cbm_wan_priv);
+	struct net_device *conduit;
+	struct dsa_port *dp;
+
+	if (!dev)
+		return -EOPNOTSUPP;
+
+	dp = dsa_port_from_netdev(dev);
+	if (IS_ERR(dp))
+		return -EOPNOTSUPP;
+
+	conduit = dsa_port_to_conduit(dp);
+	if (lan && conduit == lan->ndev && dp->index >= 2 && dp->index <= 5) {
+		*is_wan = false;
+		*port = dp->index;
+		return 0;
+	}
+	if (wan && conduit == wan->ndev && dp->index == 15) {
+		*is_wan = true;
+		*port = 15;
+		return 0;
+	}
+#endif
+	return -EOPNOTSUPP;
+}
+
+/*
+ * Endian-safe decode of Ethernet MAC mangles produced by
+ * net/netfilter/nf_flow_table_offload.c (flow_offload_eth_src / eth_dst):
+ *   offset 0, mask 0:          h_dest[0..3] in raw bytes of &val
+ *   offset 4, mask ~0x0000ffff: h_dest[4..5] via u16 val16 = (u16)val
+ *   offset 4, mask ~0xffff0000: h_source[0..1] via u16 val16 = (u16)(val >> 16)
+ *   offset 8, mask 0:          h_source[2..5] in raw bytes of &val
+ */
+static int xrx500_pae_mangle_eth(const struct flow_action_entry *act,
+				 u8 src_mac[ETH_ALEN], u8 dst_mac[ETH_ALEN])
+{
+	u32 off = act->mangle.offset;
+	u32 mask = act->mangle.mask;
+	u32 val = act->mangle.val;
+
+	if (off == 0 && mask == 0) {
+		memcpy(dst_mac, &val, 4);
+		return 0;
+	}
+	if (off == 4 && mask == ~0x0000ffffU) {
+		u16 v16 = (u16)val;
+
+		memcpy(dst_mac + 4, &v16, 2);
+		return 0;
+	}
+	if (off == 4 && mask == ~0xffff0000U) {
+		u16 v16 = (u16)(val >> 16);
+
+		memcpy(src_mac, &v16, 2);
+		return 0;
+	}
+	if (off == 8 && mask == 0) {
+		memcpy(src_mac + 2, &val, 4);
+		return 0;
+	}
+	return -EOPNOTSUPP;
+}
+
+static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
+					struct flow_block *block)
+{
+	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+	struct flow_dissector *dissector = rule->match.dissector;
+	struct xrx500_pae_flow pf = {};
+	struct xrx500_pae_ft_entry *entry;
+	const struct flow_action_entry *act;
+	struct net_device *idev = NULL, *odev = NULL;
+	bool in_is_wan = false, out_is_wan = false;
+	u8 in_port = 0, out_port = 0;
+	bool has_snat = false, has_dnat = false;
+	bool has_snat_ip = false, has_dnat_ip = false;
+	bool has_snat_port = false, has_dnat_port = false;
+	u32 snat_ip = 0, dnat_ip = 0;
+	u16 snat_port = 0, dnat_port = 0;
+	u16 addr_type, hw_idx = 0;
+	unsigned long long allowed_keys;
+	int i, err;
+
+	if (!pae_offload || !xrx500_pae_ops || !xrx500_pae_ft_ready)
+		return -EOPNOTSUPP;
+
+	if (rhashtable_lookup_fast(&xrx500_pae_ft, &f->cookie,
+				   xrx500_pae_ht_params))
+		return -EEXIST;
+
+	allowed_keys = BIT_ULL(FLOW_DISSECTOR_KEY_META) |
+		       BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+		       BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
+		       BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
+		       BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
+		       BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS) |
+		       BIT_ULL(FLOW_DISSECTOR_KEY_TCP);
+	if (dissector->used_keys & ~allowed_keys)
+		return -EOPNOTSUPP;
+
+	/* Ingress interface must be a wired GSWIP DSA user port */
+	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
+		return -EOPNOTSUPP;
+	{
+		struct flow_match_meta match;
+
+		flow_rule_match_meta(rule, &match);
+		idev = dev_get_by_index(&init_net, match.key->ingress_ifindex);
+		if (!idev)
+			return -EOPNOTSUPP;
+		err = xrx500_pae_resolve_wired_port(idev, &in_is_wan, &in_port);
+		dev_put(idev);
+		if (err)
+			return err;
+	}
+
+	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
+	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
+	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
+		return -EOPNOTSUPP;
+
+	{
+		struct flow_match_control match;
+
+		flow_rule_match_control(rule, &match);
+		addr_type = match.key->addr_type;
+		if (flow_rule_has_control_flags(match.mask->flags,
+						f->common.extack))
+			return -EOPNOTSUPP;
+	}
+
+	{
+		struct flow_match_basic match;
+
+		flow_rule_match_basic(rule, &match);
+		if (match.key->ip_proto != IPPROTO_TCP &&
+		    match.key->ip_proto != IPPROTO_UDP)
+			return -EOPNOTSUPP;
+		pf.l4proto = match.key->ip_proto;
+	}
+
+	{
+		struct flow_match_ports match;
+
+		flow_rule_match_ports(rule, &match);
+		pf.src_port = ntohs(match.key->src);
+		pf.dst_port = ntohs(match.key->dst);
+	}
+
+	if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
+		struct flow_match_ipv4_addrs match;
+
+		flow_rule_match_ipv4_addrs(rule, &match);
+		pf.is_ipv6 = false;
+		pf.src_ip.ip4 = ntohl(match.key->src);
+		pf.dst_ip.ip4 = ntohl(match.key->dst);
+	} else if (addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS) {
+		struct flow_match_ipv6_addrs match;
+		int k;
+
+		flow_rule_match_ipv6_addrs(rule, &match);
+		pf.is_ipv6 = true;
+		for (k = 0; k < 8; k++) {
+			pf.src_ip.ip6[k] = ntohs(match.key->src.s6_addr16[k]);
+			pf.dst_ip.ip6[k] = ntohs(match.key->dst.s6_addr16[k]);
+		}
+	} else {
+		return -EOPNOTSUPP;
+	}
+
+	flow_action_for_each(i, act, &rule->action) {
+		switch (act->id) {
+		case FLOW_ACTION_MANGLE:
+			switch (act->mangle.htype) {
+			case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
+				err = xrx500_pae_mangle_eth(act, pf.src_mac,
+							    pf.dst_mac);
+				if (err)
+					return err;
+				break;
+			case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
+				if (pf.is_ipv6)
+					return -EOPNOTSUPP;
+				if (act->mangle.offset == offsetof(struct iphdr, saddr)) {
+					__be32 v;
+
+					memcpy(&v, &act->mangle.val, 4);
+					snat_ip = ntohl(v);
+					has_snat = true;
+					has_snat_ip = true;
+				} else if (act->mangle.offset == offsetof(struct iphdr, daddr)) {
+					__be32 v;
+
+					memcpy(&v, &act->mangle.val, 4);
+					dnat_ip = ntohl(v);
+					has_dnat = true;
+					has_dnat_ip = true;
+				} else {
+					return -EOPNOTSUPP;
+				}
+				break;
+			case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
+			case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
+				if (pf.is_ipv6)
+					return -EOPNOTSUPP;
+				if (act->mangle.offset == 0 &&
+				    act->mangle.mask == ~htonl(0xffff0000U)) {
+					snat_port = (u16)(ntohl(act->mangle.val) >> 16);
+					has_snat = true;
+					has_snat_port = true;
+				} else if (act->mangle.offset == 0 &&
+					   act->mangle.mask == ~htonl(0x0000ffffU)) {
+					dnat_port = (u16)(ntohl(act->mangle.val) & 0xffff);
+					has_dnat = true;
+					has_dnat_port = true;
+				} else if (act->mangle.offset == 2) {
+					dnat_port = (u16)(ntohl(act->mangle.val) & 0xffff);
+					has_dnat = true;
+					has_dnat_port = true;
+				} else {
+					return -EOPNOTSUPP;
+				}
+				break;
+			default:
+				return -EOPNOTSUPP;
+			}
+			break;
+		case FLOW_ACTION_REDIRECT:
+			odev = act->dev;
+			break;
+		case FLOW_ACTION_CSUM:
+		case FLOW_ACTION_PRIORITY:
+			break;
+		default:
+			return -EOPNOTSUPP;
+		}
+	}
+
+	/* Egress interface must also be a wired GSWIP DSA user port */
+	if (!odev)
+		return -EOPNOTSUPP;
+	err = xrx500_pae_resolve_wired_port(odev, &out_is_wan, &out_port);
+	if (err)
+		return err;
+
+	/* Reject hairpin out the same port or simultaneous SNAT+DNAT */
+	if ((in_is_wan == out_is_wan && in_port == out_port) ||
+	    (has_snat && has_dnat))
+		return -EOPNOTSUPP;
+
+	if (!is_valid_ether_addr(pf.src_mac) || !is_valid_ether_addr(pf.dst_mac))
+		return -EINVAL;
+
+	pf.dst_port_map = BIT(out_port);
+	pf.mtu = min_t(u16, READ_ONCE(odev->mtu), ETH_DATA_LEN);
+
+	if (has_snat) {
+		pf.upstream = true;
+		pf.nat_mode = XRX500_PAE_MODE_NAPT;
+		pf.nat_ip4 = has_snat_ip ? snat_ip : pf.src_ip.ip4;
+		pf.nat_port = has_snat_port ? snat_port : pf.src_port;
+	} else if (has_dnat) {
+		pf.upstream = false;
+		pf.nat_mode = XRX500_PAE_MODE_NAPT;
+		pf.nat_ip4 = has_dnat_ip ? dnat_ip : pf.dst_ip.ip4;
+		pf.nat_port = has_dnat_port ? dnat_port : pf.dst_port;
+	} else {
+		pf.upstream = out_is_wan;
+		pf.nat_mode = XRX500_PAE_MODE_ROUTING;
+	}
+
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry)
+		return -ENOMEM;
+
+	if (!try_module_get(xrx500_pae_ops->owner)) {
+		kfree(entry);
+		return -EOPNOTSUPP;
+	}
+
+	err = xrx500_pae_ops->flow_add(xrx500_pae_ctx, &pf, &hw_idx);
+	if (err) {
+		module_put(xrx500_pae_ops->owner);
+		kfree(entry);
+		return err;
+	}
+
+	entry->cookie = f->cookie;
+	entry->block = block;
+	entry->hw_idx = hw_idx;
+
+	err = rhashtable_insert_fast(&xrx500_pae_ft, &entry->node,
+				     xrx500_pae_ht_params);
+	if (err) {
+		xrx500_pae_ops->flow_del(xrx500_pae_ctx, hw_idx);
+		module_put(xrx500_pae_ops->owner);
+		kfree(entry);
+		return err;
+	}
+
+	module_put(xrx500_pae_ops->owner);
+	return 0;
+}
+
+static int xrx500_pae_ft_destroy_locked(struct flow_cls_offload *f)
+{
+	struct xrx500_pae_ft_entry *entry;
+
+	if (!xrx500_pae_ft_ready)
+		return -ENOENT;
+
+	entry = rhashtable_lookup_fast(&xrx500_pae_ft, &f->cookie,
+				       xrx500_pae_ht_params);
+	if (!entry)
+		return -ENOENT;
+
+	if (xrx500_pae_ops && try_module_get(xrx500_pae_ops->owner)) {
+		xrx500_pae_ops->flow_del(xrx500_pae_ctx, entry->hw_idx);
+		module_put(xrx500_pae_ops->owner);
+	}
+
+	rhashtable_remove_fast(&xrx500_pae_ft, &entry->node,
+			       xrx500_pae_ht_params);
+	kfree(entry);
+	return 0;
+}
+
+static int xrx500_pae_ft_stats_locked(struct flow_cls_offload *f)
+{
+	struct xrx500_pae_ft_entry *entry;
+	struct xrx500_pae_stats st = {};
+	int err;
+
+	if (!xrx500_pae_ops || !xrx500_pae_ft_ready)
+		return -ENOENT;
+
+	entry = rhashtable_lookup_fast(&xrx500_pae_ft, &f->cookie,
+				       xrx500_pae_ht_params);
+	if (!entry)
+		return -ENOENT;
+
+	if (!try_module_get(xrx500_pae_ops->owner))
+		return -ENOENT;
+
+	err = xrx500_pae_ops->flow_stats(xrx500_pae_ctx, entry->hw_idx, &st);
+	module_put(xrx500_pae_ops->owner);
+	if (err)
+		return err;
+
+	if (st.hit || st.bytes) {
+		f->stats.bytes += st.bytes;
+		f->stats.pkts += st.bytes ? max_t(u64, 1, div_u64(st.bytes + 1399, 1400)) : 1;
+		f->stats.lastused = jiffies;
+	}
+	return 0;
+}
+
+static int xrx500_cbm_ft_block_cb(enum tc_setup_type type, void *type_data,
+				  void *cb_priv)
+{
+	struct flow_cls_offload *cls = type_data;
+	struct flow_block *block = cb_priv;
+	int err;
+
+	if (type != TC_SETUP_CLSFLOWER)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&xrx500_pae_lock);
+	switch (cls->command) {
+	case FLOW_CLS_REPLACE:
+		err = xrx500_pae_ft_replace_locked(cls, block);
+		break;
+	case FLOW_CLS_DESTROY:
+		err = xrx500_pae_ft_destroy_locked(cls);
+		break;
+	case FLOW_CLS_STATS:
+		err = xrx500_pae_ft_stats_locked(cls);
+		break;
+	default:
+		err = -EOPNOTSUPP;
+		break;
+	}
+	mutex_unlock(&xrx500_pae_lock);
+	return err;
+}
+
+static int xrx500_cbm_setup_tc(struct net_device *dev, enum tc_setup_type type,
+			       void *type_data)
+{
+	struct flow_block_offload *f = type_data;
+	struct flow_block_cb *block_cb;
+
+	if (type != TC_SETUP_FT)
+		return -EOPNOTSUPP;
+	if (!pae_offload)
+		return -EOPNOTSUPP;
+	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+		return -EOPNOTSUPP;
+
+	f->driver_block_list = &xrx500_cbm_ft_block_list;
+
+	switch (f->command) {
+	case FLOW_BLOCK_BIND:
+		block_cb = flow_block_cb_lookup(f->block, xrx500_cbm_ft_block_cb,
+						&xrx500_cbm_ft_cb_ident);
+		if (block_cb) {
+			flow_block_cb_incref(block_cb);
+			return 0;
+		}
+		block_cb = flow_block_cb_alloc(xrx500_cbm_ft_block_cb,
+					       &xrx500_cbm_ft_cb_ident,
+					       f->block, NULL);
+		if (IS_ERR(block_cb))
+			return PTR_ERR(block_cb);
+
+		flow_block_cb_incref(block_cb);
+		flow_block_cb_add(block_cb, f);
+		list_add_tail(&block_cb->driver_list, &xrx500_cbm_ft_block_list);
+		return 0;
+	case FLOW_BLOCK_UNBIND:
+		block_cb = flow_block_cb_lookup(f->block, xrx500_cbm_ft_block_cb,
+						&xrx500_cbm_ft_cb_ident);
+		if (!block_cb)
+			return -ENOENT;
+
+		if (!flow_block_cb_decref(block_cb)) {
+			flow_block_cb_remove(block_cb, f);
+			list_del(&block_cb->driver_list);
+			mutex_lock(&xrx500_pae_lock);
+			if (xrx500_pae_ops && try_module_get(xrx500_pae_ops->owner)) {
+				xrx500_pae_ft_flush_block_locked(f->block);
+				module_put(xrx500_pae_ops->owner);
+			} else if (!xrx500_pae_ops) {
+				xrx500_pae_ft_flush_block_locked(f->block);
+			}
+			mutex_unlock(&xrx500_pae_lock);
+		}
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+#endif /* __XRX500_CBM_PAE_H */
