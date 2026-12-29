@@ -1,23 +1,24 @@
 From: Blue Cave OpenWrt Bringup <bringup@bluecave>
 Subject: [PATCH] grx500: harden CBM NAPI/EQM, HDMA/CBM probe, CGU PLL, PCIe MSI remove, and SSO LEDs
 
-Address verified findings from the full-codebase audit of 59a6d8b5:
+Address verified findings from the full-codebase audit:
 - xrx500-cbm.c: prevent rx->next out-of-bounds read and data race after
   napi_complete_done(); keep per-port CBM_EQM_IGP_IRNEN masked (0) and
   preserve POCC when !own_cbm.
 - hdma.h / hdma.c: validate DMA_ID and DT IRQ presence, clear stale
-  pctrl->dev/ports/membase on probe failure, unwind chained IRQ/domain/
-  descs/tasklet on devm_request_irq() failure, and hold pch->ch_lock
-  across HW register writes in desc_clear / p2p_cfg / p2p_clear.
-- cbm.c: use devm_clk_get_optional_enabled() so devm LIFO unregisters
-  cbm_isr_0 before disabling cbm_clk, and clear g_cbm_*_base globals on
-  probe failure/remove.
+  pctrl->dev/ports/membase on probe failure, unwind previously requested
+  per-channel IRQs before tearing down chained IRQ/domain/descs/tasklet
+  on devm_request_irq() failure, and hold pch->ch_lock across HW register
+  writes in desc_clear / p2p_cfg / p2p_clear.
+- cbm.c: use devm_clk_get_optional_enabled() and a devm action for
+  clearing g_cbm_*_base globals so devm LIFO guarantees free_irq(cbm_isr_0)
+  before clock disable and global teardown.
 - clk-cgu-pll.c: read PLL lock bit directly in .is_enabled instead of
   sleeping in regmap_read_poll_timeout() under clk_enable_lock().
 - pcie-intel-gw.c: wire .deinit = intel_pcie_rc_deinit to tear down
   xRX500 MSI PIC and chained GIC handlers before gating core_clk and
-  asserting core_rst (also covering late dw_pcie_host_init() errors),
-  and report endianness accurately on LE builds.
+  asserting core_rst (keeping pcie->msi.pic NULL on ioremap error), and
+  report endianness accurately on LE builds.
 - leds-lgm-sso.c: compute hardware blink delays into locals before
   software-blink fallback checks and guard against 32-bit sum overflow
   and zero rate.
@@ -153,10 +154,28 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  
  	/*
  	 * v6.18: irq_set_chained_handler_and_data folds the AVM
-@@ -1112,6 +1117,21 @@
+@@ -1112,6 +1117,39 @@
  				dev_err(pctrl->dev,
  					"Failed to register irq %d on chan %d %s\n",
  					pch->irq, pch->nr, pctrl->name);
++				/* Free already-requested channel IRQs BEFORE
++				 * tearing down the IRQ domain and descriptors
++				 * so devres_release_all() never calls free_irq()
++				 * on freed descriptors.
++				 */
++				while (j-- > 0)
++					devm_free_irq(pctrl->dev,
++						      pport->chans[j].irq,
++						      &pport->chans[j]);
++				while (i-- > 0) {
++					struct dma_port *pp = &pctrl->ports[i];
++					u32 k = pp->chan_nrs;
++
++					while (k-- > 0)
++						devm_free_irq(pctrl->dev,
++							      pp->chans[k].irq,
++							      &pp->chans[k]);
++				}
 +				if (pctrl->chained_irq) {
 +					irq_set_chained_handler_and_data(
 +						pctrl->chained_irq, NULL, NULL);
@@ -175,7 +194,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  				return -ENODEV;
  			}
  		}
-@@ -1193,7 +1213,8 @@
+@@ -1193,7 +1231,8 @@
  	pctrl->membase = devm_ioremap_resource(&pdev->dev, memres);
  	if (IS_ERR(pctrl->membase)) {
  		dev_err(&pdev->dev, "failed to remap dma resource\n");
@@ -185,7 +204,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  	}
  
  	err = dma_set_mask(pctrl->dev, DMA_BIT_MASK(32));
-@@ -1202,22 +1223,34 @@
+@@ -1202,22 +1241,34 @@
  		if (err) {
  			dev_err(&pdev->dev,
  				"No usable DMA configuration, aborting\n");
@@ -223,7 +242,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  
  	/* Link platform with driver data for retrieving */
  	platform_set_drvdata(pdev, pctrl);
-@@ -1228,6 +1261,12 @@
+@@ -1228,6 +1279,12 @@
  		cidx, pctrl->name, (unsigned long)memres->start, irq);
  
  	return 0;
@@ -236,7 +255,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  }
  
  /* 1. */
-@@ -1837,7 +1876,6 @@
+@@ -1837,7 +1894,6 @@
  	pch->desc_len = 0;
  	pch->desc_phys = 0;
  	pch->desc_configured = false;
@@ -244,7 +263,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  
  	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
  	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
-@@ -1845,6 +1883,7 @@
+@@ -1845,6 +1901,7 @@
  	ltq_dma_w32(pctrl, 0, DMA_CDLEN);
  	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
  
@@ -252,7 +271,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  	return 0;
  }
  EXPORT_SYMBOL_GPL(ltq_dma_chan_desc_clear);
-@@ -1881,8 +1920,6 @@
+@@ -1881,8 +1938,6 @@
  	tch->pkt_size = pkt_size;
  	tch->p2pcpy = 1;
  	tch->global_buffer_len = pkt_size;
@@ -261,7 +280,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  
  	spin_lock_irqsave(&tctrl->ctrl_lock, flags);
  	ltq_dma_w32(tctrl, tch->nr, DMA_CS);
-@@ -1892,6 +1929,8 @@
+@@ -1892,6 +1947,8 @@
  	ltq_dma_w32(tctrl, pkt_size & DMA_CGBL_GBL, DMA_CGBL);
  	spin_unlock_irqrestore(&tctrl->ctrl_lock, flags);
  
@@ -270,7 +289,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  	return 0;
  }
  EXPORT_SYMBOL_GPL(ltq_dma_chan_p2p_cfg);
-@@ -1915,7 +1954,6 @@
+@@ -1915,7 +1972,6 @@
  	tch->p2pcpy = 0;
  	tch->global_buffer_len = 0;
  	tch->desc_configured = false;
@@ -278,7 +297,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  
  	spin_lock_irqsave(&tctrl->ctrl_lock, flags);
  	ltq_dma_w32(tctrl, tch->nr, DMA_CS);
-@@ -1925,6 +1963,7 @@
+@@ -1925,6 +1981,7 @@
  	ltq_dma_w32(tctrl, 0, DMA_CDLEN);
  	spin_unlock_irqrestore(&tctrl->ctrl_lock, flags);
  
@@ -288,7 +307,38 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  EXPORT_SYMBOL_GPL(ltq_dma_chan_p2p_clear);
 --- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
 +++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
-@@ -477,30 +477,22 @@
+@@ -424,6 +424,14 @@
+ 	{ DMA1RX_CBM_P8_CLASS11_JUMBO, 8, CBM_PORT_F_JUMBO_BUF },
+ };
+ 
++static void cbm_clear_mmio_globals(void *data)
++{
++	int i;
++
++	for (i = 0; i < (int)ARRAY_SIZE(cbm_ioremap_table); i++)
++		*cbm_ioremap_table[i].store = NULL;
++}
++
+ /* cbm_xrx500_probe - DT-bind entry point. */
+ static int cbm_xrx500_probe(struct platform_device *pdev)
+ {
+@@ -445,6 +453,15 @@
+ 		return -EBUSY;
+ 	}
+ 
++	/* Register MMIO-global clearing BEFORE mapping windows, cbm_clk, and
++	 * cbm_hw_init() so devm LIFO guarantees free_irq(cbm_isr_0) -> clk
++	 * disable -> iounmap -> clear globals, and also cleans up partial
++	 * mappings if the loop below fails mid-way.
++	 */
++	ret = devm_add_action_or_reset(dev, cbm_clear_mmio_globals, NULL);
++	if (ret)
++		goto err;
++
+ 	/* (b) Map every named MMIO window. */
+ 	for (i = 0; i < (int)ARRAY_SIZE(cbm_ioremap_table); i++) {
+ 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+@@ -477,30 +494,22 @@
  
  	/*
  	 * (d) The gate. Without it the common clock framework switches the
@@ -325,7 +375,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  	}
  
  	cbm_pdev_cache = pdev;
-@@ -511,20 +503,19 @@
+@@ -511,20 +520,19 @@
  	ret = cbm_hw_init(pdev);
  	if (ret) {
  		dev_err(dev, "cbm: cbm_hw_init failed: %d\n", ret);
@@ -350,7 +400,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  	}
  
  	if (g_cbm_qidt_base) {
-@@ -674,12 +665,10 @@
+@@ -674,12 +682,8 @@
  		ltq_dma_chan_desc_clear((u32)cbm_eqm_rx_chans[eqm_opened].chan);
  		ltq_free_dma((u32)cbm_eqm_rx_chans[eqm_opened].chan);
  	}
@@ -360,13 +410,11 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
 -		cbm_clk = NULL;
 -	}
  err:
-+	for (i = 0; i < (int)ARRAY_SIZE(cbm_ioremap_table); i++)
-+		*cbm_ioremap_table[i].store = NULL;
 +	cbm_clk = NULL;
  	cbm_pdev_cache = NULL;
  	atomic_dec(&cbm_probe_count);
  	return ret;
-@@ -688,10 +677,9 @@
+@@ -688,10 +692,9 @@
  /*
   * cbm_xrx500_remove - tear down in reverse.
   *
@@ -375,11 +423,11 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
 + * This function only needs to undo what is NOT devm-tracked: - atomic_dec the
   * probe guard - clear the g_cbm_buff buffer pointers so a re-bind sees them
 - * empty
-+ * empty (cbm_clk is managed by devm_clk_get_optional_enabled)
++ * empty (cbm_clk and g_cbm_*_base globals are managed by devm)
   */
  static void cbm_xrx500_remove(struct platform_device *pdev)
  {
-@@ -710,10 +698,9 @@
+@@ -710,10 +713,7 @@
  	g_cbm_buff.std_buf_base = NULL;
  	g_cbm_buff.std_buf_addr = NULL;
  
@@ -387,8 +435,6 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
 -		clk_disable_unprepare(cbm_clk);
 -		cbm_clk = NULL;
 -	}
-+	for (i = 0; i < (int)ARRAY_SIZE(cbm_ioremap_table); i++)
-+		*cbm_ioremap_table[i].store = NULL;
 +	cbm_clk = NULL;
  	cbm_pdev_cache = NULL;
  	atomic_dec(&cbm_probe_count);
@@ -489,7 +535,24 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  	}
  	dw_pcie_free_msi(&pcie->pci.pp);
  }
-@@ -871,8 +892,10 @@
+@@ -856,9 +877,13 @@
+ 	if (!msi_res || !pic_res)
+ 		return 0;
+ 
+-	pcie->msi.pic = devm_ioremap_resource(dev, pic_res);
+-	if (IS_ERR(pcie->msi.pic))
+-		return PTR_ERR(pcie->msi.pic);
++	{
++		void __iomem *pic = devm_ioremap_resource(dev, pic_res);
++
++		if (IS_ERR(pic))
++			return PTR_ERR(pic);
++		pcie->msi.pic = pic;
++	}
+ 
+ 	pcie->msi.phy_base = msi_res->start;
+ 	raw_spin_lock_init(&pcie->msi.lock);
+@@ -871,8 +896,10 @@
  	pp->msi_irq_chip = &intel_pcie_xrx500_msi_chip;
  
  	ret = dw_pcie_allocate_domains(pp);
@@ -501,7 +564,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  
  	for (i = 0; i < XRX500_MSI_MAX_IRQS; i++) {
  		char name[8];
-@@ -888,6 +911,7 @@
+@@ -888,6 +915,7 @@
  				irq_set_chained_handler_and_data(
  					pcie->msi.slots[j].gic_irq, NULL, NULL);
  			dw_pcie_free_msi(pp);
@@ -509,7 +572,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  			return irq;
  		}
  		pcie->msi.slots[i].pcie = pcie;
-@@ -904,7 +928,7 @@
+@@ -904,7 +932,7 @@
  
  	dev_info(dev, "xRX500 MSI PIC enabled (base %pa, %d vectors, endian=%u)\n",
  		 &pcie->msi.phy_base, XRX500_MSI_MAX_IRQS,
@@ -518,7 +581,7 @@ Address verified findings from the full-codebase audit of 59a6d8b5:
  	return 0;
  }
  
-@@ -918,6 +942,7 @@
+@@ -918,6 +946,7 @@
  
  static const struct dw_pcie_host_ops intel_pcie_xrx500_dw_ops = {
  	.init = intel_pcie_xrx500_rc_init,

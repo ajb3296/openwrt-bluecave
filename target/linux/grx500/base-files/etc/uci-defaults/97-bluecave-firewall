@@ -10,9 +10,9 @@ uci set firewall.bluecave_defaults=bluecave_defaults
 uci set firewall.bluecave_defaults.applied='1'
 if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ]; then
 	uci set firewall.@defaults[0].flow_offloading='1'
-fi
-if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" ]; then
-	uci set firewall.@defaults[0].flow_offloading_hw='1'
+	if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" ]; then
+		uci set firewall.@defaults[0].flow_offloading_hw='1'
+	fi
 fi
 uci commit firewall
 

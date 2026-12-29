@@ -296,6 +296,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				WRITE_ONCE(priv->cur_freq, 0);
 				WRITE_ONCE(priv->cur_width, 0);
 				WRITE_ONCE(priv->cur_cf1, 0);
+				WRITE_ONCE(priv->scan_offchan, false);
 				WRITE_ONCE(priv->test_ap_active, false);
 				priv->hdk_configured = false;
 				priv->bf_configured = false;
@@ -391,9 +392,7 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 						    IEEE80211_CHAN_RADAR);
 				} else if (READ_ONCE(priv->radar_enabled) &&
 					   !READ_ONCE(priv->scanning) &&
-					   (!READ_ONCE(priv->op_freq) ||
-					    READ_ONCE(priv->cur_freq) ==
-					    READ_ONCE(priv->op_freq))) {
+					   !READ_ONCE(priv->scan_offchan)) {
 					pri_f = READ_ONCE(priv->cur_freq);
 					cf1 = READ_ONCE(priv->cur_cf1) ?: pri_f;
 					w = READ_ONCE(priv->cur_width);
@@ -1672,6 +1671,8 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 		WRITE_ONCE(priv->cur_freq, freq);
 		WRITE_ONCE(priv->cur_width, width);
 		WRITE_ONCE(priv->cur_cf1, center_freq ?: freq);
+		if (!READ_ONCE(priv->scanning))
+			WRITE_ONCE(priv->scan_offchan, false);
 		spin_unlock_irqrestore(&priv->ind_lock, iflags);
 	}
 	dev_info(dev, "UMI SET_CHAN(freq=%u ch=%d low=%d w=%u radar=%u) cfm: status=%02x %02x\n",

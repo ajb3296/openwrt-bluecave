@@ -1624,14 +1624,18 @@ static void wav500_scan_finish(struct wav500_priv *priv, bool aborted)
 			priv->op_freq = 0;
 			priv->op_width = 0;
 			priv->op_cf1 = 0;
+			WRITE_ONCE(priv->scan_offchan, false);
 		}
-	} else if (!wav500_any_ap_started(priv) && !priv->cac_active &&
-		   !READ_ONCE(priv->test_ap_active) &&
-		   READ_ONCE(priv->radio_on)) {
-		wav500_coc_stop(priv);
-		WRITE_ONCE(priv->radio_on, false);
-		if (priv->fw_ready)
-			wav500_umi_set_radio_mode(priv, false);
+	} else {
+		if (!wav500_any_ap_started(priv) && !priv->cac_active &&
+		    !READ_ONCE(priv->test_ap_active) &&
+		    READ_ONCE(priv->radio_on)) {
+			wav500_coc_stop(priv);
+			WRITE_ONCE(priv->radio_on, false);
+			if (priv->fw_ready)
+				wav500_umi_set_radio_mode(priv, false);
+		}
+		WRITE_ONCE(priv->scan_offchan, false);
 	}
 
 	if (req)
@@ -1781,6 +1785,7 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 	priv->scan_chan_idx = 0;
 	priv->scan_aborted = false;
 	priv->scan_inform_count = 0;
+	WRITE_ONCE(priv->scan_offchan, true);
 	priv->scanning = true;
 	spin_unlock_bh(&priv->dp_lock);
 
@@ -1792,6 +1797,7 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 	if (ret) {
 		spin_lock_bh(&priv->dp_lock);
 		priv->scanning = false;
+		WRITE_ONCE(priv->scan_offchan, false);
 		priv->scan_req = NULL;
 		spin_unlock_bh(&priv->dp_lock);
 		goto err_scan_rollback;

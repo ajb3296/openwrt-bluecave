@@ -1875,12 +1875,36 @@ static u32 wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 	return total_consumed;
 }
 
-static void wav500_clear_stuck_dp_irqs(struct wav500_priv *priv, u32 stat)
+static bool wav500_dp_rings_have_work(struct wav500_priv *priv)
+{
+	struct wav500_dp_ring *rings[4] = {
+		&priv->tx_ring,
+		&priv->rx_ring,
+		&priv->bss_tx_ring,
+		&priv->bss_rx_ring,
+	};
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		struct wav500_dp_ring *r = rings[i];
+		u32 idx = READ_ONCE(r->read_idx);
+
+		if (r->hds && idx < r->count &&
+		    (le32_to_cpu(READ_ONCE(r->hds[idx].w[3])) & WAV500_HD_OWN_BIT))
+			return true;
+	}
+	return false;
+}
+
+static void wav500_clear_stuck_dp_irqs(struct wav500_priv *priv,
+				       u32 *out_tx_gh, u32 *out_rx_gh,
+				       u32 *out_btx_gh, u32 *out_brx_gh)
 {
 	struct wav500_dp_ring *tx = &priv->tx_ring;
 	struct wav500_dp_ring *rx = &priv->rx_ring;
+	struct wav500_dp_ring *btx = &priv->bss_tx_ring;
 	struct wav500_dp_ring *brx = &priv->bss_rx_ring;
-	u32 tx_gh = 0, rx_gh = 0, brx_gh = 0;
+	u32 tx_gh = 0, rx_gh = 0, btx_gh = 0, brx_gh = 0;
 	unsigned long flags;
 
 	/*
@@ -1903,15 +1927,21 @@ static void wav500_clear_stuck_dp_irqs(struct wav500_priv *priv, u32 stat)
 		wav500_ring_clear_int(priv, rx, rx_gh);
 
 	spin_lock_bh(&priv->dp_lock);
+	btx_gh = wav500_ring_get_hds(priv, btx);
+	if (btx_gh && btx->hds &&
+	    !(le32_to_cpu(READ_ONCE(btx->hds[btx->read_idx].w[3])) & WAV500_HD_OWN_BIT))
+		wav500_ring_clear_int(priv, btx, btx_gh);
+
 	brx_gh = wav500_ring_get_hds(priv, brx);
 	if (brx_gh && brx->hds &&
 	    !(le32_to_cpu(READ_ONCE(brx->hds[brx->read_idx].w[3])) & WAV500_HD_OWN_BIT))
 		wav500_ring_clear_int(priv, brx, brx_gh);
 	spin_unlock_bh(&priv->dp_lock);
 
-	dev_warn_ratelimited(&priv->pdev->dev,
-			     "cleared stuck DP IRQ stat=0x%x (get_hds: tx=%u rx=%u bss_rx=%u)\n",
-			     stat, tx_gh, rx_gh, brx_gh);
+	*out_tx_gh = tx_gh;
+	*out_rx_gh = rx_gh;
+	*out_btx_gh = btx_gh;
+	*out_brx_gh = brx_gh;
 }
 
 int wav500_napi_poll(struct napi_struct *napi, int budget)
@@ -1920,6 +1950,9 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	u32 bss_rx_work, bss_tx_work, tx_work;
 	int rx_work = 0;
 	u32 total_work;
+	bool cleared_stuck = false;
+	u32 stuck_stat = 0, still_stuck = 0;
+	u32 tx_gh = 0, rx_gh = 0, btx_gh = 0, brx_gh = 0;
 
 	if (!READ_ONCE(priv->dp_inited)) {
 		napi_complete_done(napi, 0);
@@ -1935,21 +1968,23 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	rx_work = wav500_drain_data_rx(priv, budget);
 	total_work = bss_rx_work + bss_tx_work + tx_work + (u32)rx_work;
 
-	bool cleared_stuck = false;
-
 	if (total_work) {
 		priv->napi_empty_polls = 0;
 	} else if (++priv->napi_empty_polls >= 3) {
-		u32 stuck_stat = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
+		stuck_stat = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
 
 		priv->napi_empty_polls = 0;
 		if (stuck_stat) {
 			/* Clear stuck hardware get_hds counters BEFORE
 			 * napi_complete_done() so NAPI exclusivity prevents
 			 * racing with concurrent wav500_drain_data_rx() or
-			 * napi_disable()/wav500_pci_remove().
+			 * napi_disable()/wav500_pci_remove(). Record any bits
+			 * that remain asserted right after clear so real
+			 * packets arriving before unmask still rearm NAPI.
 			 */
-			wav500_clear_stuck_dp_irqs(priv, stuck_stat);
+			wav500_clear_stuck_dp_irqs(priv, &tx_gh, &rx_gh,
+						   &btx_gh, &brx_gh);
+			still_stuck = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
 			cleared_stuck = true;
 		}
 	}
@@ -1972,7 +2007,8 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 			 * prevents re-enabling DP IRQs after MAC_FATAL/teardown.
 			 */
 			stat = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
-			if (stat && !cleared_stuck) {
+			if (stat && (!cleared_stuck || (stat & ~still_stuck) ||
+				     wav500_dp_rings_have_work(priv))) {
 				if (napi_schedule_prep(napi)) {
 					wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
 					rearm_napi = true;
@@ -1986,6 +2022,11 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 		if (rearm_napi)
 			__napi_schedule(napi);
 	}
+	if (cleared_stuck)
+		dev_warn_ratelimited(&priv->pdev->dev,
+				     "cleared stuck DP IRQ stat=0x%x (still=0x%x get_hds: tx=%u rx=%u bss_tx=%u bss_rx=%u)\n",
+				     stuck_stat, still_stuck,
+				     tx_gh, rx_gh, btx_gh, brx_gh);
 	return rx_work;
 }
 

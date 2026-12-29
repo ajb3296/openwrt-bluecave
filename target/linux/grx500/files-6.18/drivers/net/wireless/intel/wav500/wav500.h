@@ -306,6 +306,7 @@ struct wav500_priv {
 	struct cfg80211_scan_request *scan_req;
 	struct wiphy_delayed_work scan_work;
 	bool scanning;
+	bool scan_offchan;
 	bool scan_aborted;
 	u32 scan_chan_idx;
 	u32 scan_inform_count;
