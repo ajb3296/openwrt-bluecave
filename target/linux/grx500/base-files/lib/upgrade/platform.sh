@@ -142,28 +142,34 @@ bluecave_prepare_ubi() {
 	# volume can always be created after flashing.
 	min_data_lebs=16
 
-	# Account for inactive-bank volumes (and any one-time legacy layout
-	# volume) that will be reclaimed BEFORE modifying anything on UBI, so
+	# Account for inactive-bank volumes BEFORE modifying anything on UBI, so
 	# an oversized image never deletes the existing standby bank.
 	reclaim_lebs=$(( $(bluecave_vol_lebs "$ubidev" "$CI_KERNPART") + \
 			 $(bluecave_vol_lebs "$ubidev" "$CI_ROOTPART") ))
-	if [ "$CI_ROOTPART" = "rootfsB" ] &&
-	   [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
-		rootfsa_vol="$(nand_find_volume "$ubidev" rootfsA)"
-		if [ -n "$rootfsa_vol" ]; then
-			rootfsa_bytes="$(cat "/sys/class/ubi/$rootfsa_vol/data_bytes" 2>/dev/null)"
-			if [ -n "$rootfsa_bytes" ] && [ "$rootfsa_bytes" -gt 16777216 ]; then
-				legacy_rootfsa=1
-				reclaim_lebs=$((reclaim_lebs + $(bluecave_vol_lebs "$ubidev" rootfsA)))
-			fi
-		fi
-	elif [ "$CI_ROOTPART" = "rootfsA" ] &&
-	     [ -n "$(nand_find_volume "$ubidev" rootfsB)" ] &&
-	     [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
-		legacy_rootfs=1
-		reclaim_lebs=$((reclaim_lebs + $(bluecave_vol_lebs "$ubidev" rootfs)))
-	fi
 	data_lebs="$(bluecave_vol_lebs "$ubidev" rootfs_data)"
+
+	# Only consider one-time legacy single-"rootfs" volume reclamation when
+	# normal inactive-bank space is actually insufficient, so a stock
+	# fallback or custom >16 MiB rootfsA is never deleted gratuitously.
+	if [ "$((avail_lebs + reclaim_lebs + data_lebs))" -lt "$((need_lebs + min_data_lebs))" ]; then
+		if [ "$CI_ROOTPART" = "rootfsB" ] &&
+		   [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
+			rootfsa_vol="$(nand_find_volume "$ubidev" rootfsA)"
+			if [ -n "$rootfsa_vol" ]; then
+				rootfsa_bytes="$(cat "/sys/class/ubi/$rootfsa_vol/data_bytes" 2>/dev/null)"
+				# Stock ASUSWRT rootfsA is ~40 MiB (>24 MiB)
+				if [ -n "$rootfsa_bytes" ] && [ "$rootfsa_bytes" -gt 25165824 ]; then
+					legacy_rootfsa=1
+					reclaim_lebs=$((reclaim_lebs + $(bluecave_vol_lebs "$ubidev" rootfsA)))
+				fi
+			fi
+		elif [ "$CI_ROOTPART" = "rootfsA" ] &&
+		     [ -n "$(nand_find_volume "$ubidev" rootfsB)" ] &&
+		     [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
+			legacy_rootfs=1
+			reclaim_lebs=$((reclaim_lebs + $(bluecave_vol_lebs "$ubidev" rootfs)))
+		fi
+	fi
 
 	if [ "$((avail_lebs + reclaim_lebs + data_lebs))" -lt "$((need_lebs + min_data_lebs))" ]; then
 		echo "Not enough UBI space (${avail_lebs}+${reclaim_lebs}+${data_lebs} < ${need_lebs}+${min_data_lebs} LEBs)"
@@ -217,12 +223,16 @@ bluecave_reset_rootfs_data() {
 bluecave_upgrade_tar() {
 	local tar_file="$1"
 	local cmd="${2:-cat}"
+	local expected_dir="sysupgrade-$(echo "$(board_name)" | tr ',' '_')"
 	local board_dir kernel_length rootfs_length rootfs_type
 	local ubidev kern_ubivol root_ubivol
 
 	board_dir="$($cmd < "$tar_file" | tar tf - | grep -m 1 '^sysupgrade-.*/$')"
 	board_dir="${board_dir%/}"
-	[ -n "$board_dir" ] || return 1
+	if [ -z "$board_dir" ] || [ "$board_dir" != "$expected_dir" ]; then
+		echo "Unexpected sysupgrade board directory '${board_dir}' (expected '${expected_dir}')"
+		return 1
+	fi
 
 	kernel_length="$( ($cmd < "$tar_file" | tar xOf - "$board_dir/kernel" | wc -c) 2>/dev/null )"
 	[ "$kernel_length" != "0" ] || kernel_length=

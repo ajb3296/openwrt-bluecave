@@ -124,7 +124,8 @@ return view.extend({
 				    irq  = c[6] - this.lastStatArray[i][6],
 				    sirq = c[7] - this.lastStatArray[i][7];
 				let sum  = user + nice + sys + idle + io + irq + sirq;
-				if (sum > 0) {
+				if (user >= 0 && nice >= 0 && sys >= 0 && idle >= 0 &&
+				    io >= 0 && irq >= 0 && sirq >= 0 && sum > 0) {
 					loadUser = Number((100 * user / sum).toFixed(1));
 					loadNice = Number((100 * nice / sum).toFixed(1));
 					loadSys  = Number((100 * sys / sum).toFixed(1));
@@ -202,13 +203,13 @@ return view.extend({
 	updateGraph(cpu_num, svg, peak, lines, cb) {
 		let G                 = svg.firstElementChild;
 		let view              = document.querySelector('#view');
-		let width             = view.offsetWidth - 2;
+		let width             = (view && view.offsetWidth > 2) ? (view.offsetWidth - 2) : 600;
 		let height            = 300 - 2;
 		let base_step         = 5;
 		let time_interval     = 60;
 		let time_interval_min = time_interval / 60
 		let step              = base_step * this.pollInterval;
-		let data_wanted       = Math.ceil(width / step);
+		let data_wanted       = Math.max(2, Math.ceil(width / step));
 		let timeline_offset   = width % step;
 		let data_values       = [];
 		let line_elements     = [];
@@ -354,8 +355,6 @@ return view.extend({
 						ctx.timestamp = last_timestamp;
 					};
 
-					let size   = Math.floor(Math.log2(info.peak));
-					let div    = Math.pow(2, size - (size % 10));
 					data_scale = ctx.height / peak;
 
 					/* plot data */
@@ -366,9 +365,10 @@ return view.extend({
 
 						let el = ctx.svg.firstElementChild.getElementById(lines[di].line);
 						let pt = '0,' + ctx.height;
-						let y  = 0;
+						let y  = ctx.height;
 
 						if(!el) {
+							i++;
 							continue;
 						};
 
@@ -376,8 +376,7 @@ return view.extend({
 							let x = j * ctx.step;
 
 							y  = ctx.height - Math.floor(values[i][j] * data_scale);
-							//y -= Math.floor(y % (1 / data_scale));
-							y  = isNaN(y) ? ctx.height + 1 : y;
+							y  = isNaN(y) ? ctx.height + 1 : Math.max(0, Math.min(ctx.height, y));
 							pt += ` ${x},${y}`;
 						};
 
@@ -498,6 +497,13 @@ return view.extend({
 
 		let tabNodes = Array.from(this.tabsEl.children).filter(el => el.hasAttribute('data-tab'));
 		if(tabNodes.length > 0) {
+			if(this.tabsEl.getAttribute('data-initialized') === 'true') {
+				let prevMenu = this.tabsEl.previousElementSibling;
+				if(prevMenu && prevMenu.classList && prevMenu.classList.contains('cbi-tabmenu')) {
+					prevMenu.remove();
+				};
+				this.tabsEl.removeAttribute('data-initialized');
+			};
 			ui.tabs.initTabGroup(tabNodes);
 		};
 	},

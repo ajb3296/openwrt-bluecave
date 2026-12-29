@@ -350,6 +350,15 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 							vif->ap_started = false;
 							memset(vif->key_valid, 0,
 							       sizeof(vif->key_valid));
+							spin_lock(&vif->igtk_lock);
+							memzero_explicit(vif->igtk,
+									 sizeof(vif->igtk));
+							memset(vif->igtk_ipn, 0,
+							       sizeof(vif->igtk_ipn));
+							memset(vif->igtk_valid, 0,
+							       sizeof(vif->igtk_valid));
+							vif->igtk_active = 0;
+							spin_unlock(&vif->igtk_lock);
 							if (vif->ndev)
 								netif_carrier_off(vif->ndev);
 						}
@@ -952,6 +961,11 @@ int wav500_load_psdb(struct wav500_priv *priv)
 	release_firmware(fw);
 	dev_info(dev, "PSD.bin loaded (blk@0x%zx type='%c' rev='%c'): fields=%u tables=%d\n",
 		 blk_off, target_type, target_rev, nrows, tables_loaded);
+	if (!tables_loaded) {
+		dev_err(dev, "PSD.bin loaded 0 tables for type='%c' rev='%c'\n",
+			target_type, target_rev);
+		return -EIO;
+	}
 	return 0;
 }
 
@@ -1953,14 +1967,14 @@ int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,
 {
 	struct device *dev = &priv->pdev->dev;
 	struct wav500_vif *vif;
-	size_t total = head_len + tail_len;
 	size_t prev_total = 0;
 	u8 *prev_buf = NULL;
 	u8 req[16] = { };
 	u8 rsp[16] = { };
 	int ret;
 
-	if (!head || !head_len || total > 1024 || vap_id >= WAV500_MAX_VAPS)
+	if (!head || !head_len || head_len > 1024 || tail_len > 1024 - head_len ||
+	    vap_id >= WAV500_MAX_VAPS)
 		return -EINVAL;
 
 	vif = priv->vifs[vap_id];

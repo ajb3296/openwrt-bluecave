@@ -49,19 +49,23 @@ return baseclass.extend({
 	lastStatArray     : null,
 
 	restoreSettingsFromLocalStorage() {
-		let viewModeLocal = localStorage.getItem(`luci-app-${this.viewName}-viewMode`);
-		if(viewModeLocal !== null) {
-			let parsed = Number(viewModeLocal);
-			if(Object.prototype.hasOwnProperty.call(this.availableViewModes, parsed)) {
-				this.viewMode = parsed;
+		try {
+			let viewModeLocal = localStorage.getItem(`luci-app-${this.viewName}-viewMode`);
+			if(viewModeLocal !== null) {
+				let parsed = Number(viewModeLocal);
+				if(Object.prototype.hasOwnProperty.call(this.availableViewModes, parsed)) {
+					this.viewMode = parsed;
+				};
 			};
-		};
+		} catch (e) {};
 	},
 
 	saveSettingsToLocalStorage(viewMode) {
 		if(this.viewMode != viewMode) {
-			localStorage.setItem(
-				`luci-app-${this.viewName}-viewMode`, String(viewMode));
+			try {
+				localStorage.setItem(
+					`luci-app-${this.viewName}-viewMode`, String(viewMode));
+			} catch (e) {};
 		};
 	},
 
@@ -100,7 +104,8 @@ return baseclass.extend({
 				    irq  = c[6] - this.lastStatArray[i][6],
 				    sirq = c[7] - this.lastStatArray[i][7];
 				let sum  = user + nice + sys + idle + io + irq + sirq;
-				if (sum > 0) {
+				if (user >= 0 && nice >= 0 && sys >= 0 && idle >= 0 &&
+				    io >= 0 && irq >= 0 && sirq >= 0 && sum > 0) {
 					loadUser = Number((100 * user / sum).toFixed(1));
 					loadNice = Number((100 * nice / sum).toFixed(1));
 					loadSys  = Number((100 * sys / sum).toFixed(1));

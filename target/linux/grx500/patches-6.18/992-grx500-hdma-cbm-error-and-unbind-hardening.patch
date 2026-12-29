@@ -8,10 +8,12 @@ xRX500 datapath drivers:
   allocation failure in hdma_ig192_toe_dma3_reset(); roll back
   previously requested channels if ltq_request_dma() fails mid-loop in
   hdma_port_enable(); propagate -ETIMEDOUT from dma_chan_off() /
-  ltq_dma_chan_off() and ltq_dma_chan_reset() instead of silently
-  reporting success when DMA_CCTRL_ON/RST fails to clear.
-- cbm.c: clear EQM RX channel descriptors on err_eqm unwind and stop/free
-  opened EQM RX DMA channels in cbm_xrx500_remove().
+  ltq_dma_chan_off() and ltq_dma_chan_reset() and clear pch->onoff on
+  reset; serialize pch->desc_configured = true under pch->ch_lock.
+- cbm.c: clear EQM RX channel descriptors on err_eqm unwind, stop/free
+  opened EQM RX DMA channels in cbm_xrx500_remove(), and set
+  .suppress_bind_attrs = true on the built-in cbm_xrx500_driver to
+  prevent unsafe sysfs unbind while conduit children/IRQs are live.
 - xrx500-cbm.c: set *pa = 0 on the force_empty branch of
   xrx500_cbm_seg_get() to uphold the caller contract.
 
@@ -59,7 +61,7 @@ xRX500 datapath drivers:
  }
  
  /*
-@@ -1454,9 +1457,11 @@
+@@ -1454,10 +1457,13 @@
  	while (i > 0 && ((reg = ltq_dma_r32(pctrl, DMA_CCTRL)) & DMA_CCTRL_RST))
  		i--;
  	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
@@ -70,9 +72,27 @@ xRX500 datapath drivers:
 +		return -ETIMEDOUT;
 +	}
  	pch->rst = 1;
++	pch->onoff = DMA_CH_OFF;
  	/* Re-arm CDBA / CDLEN with the cached descriptor ring base. */
  	if (pch->desc_phys && pch->desc_len) {
-@@ -2177,8 +2182,11 @@
+ 		spin_lock_irqsave(&pctrl->ctrl_lock, flags);
+@@ -1805,6 +1811,7 @@
+ 	pch->desc_phys = desc_base;
+ 	mutex_unlock(&pch->ch_lock);
+ 
++	mutex_lock(&pch->ch_lock);
+ 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
+ 	ltq_dma_w32(pctrl, desc_base, DMA_CDBA);
+@@ -1812,6 +1819,7 @@
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 
+ 	pch->desc_configured = true;
++	mutex_unlock(&pch->ch_lock);
+ 	return 0;
+ }
+ 
+@@ -2177,8 +2185,11 @@
  	if (pctrl->port_nrs) {
  		pctrl->ports = kcalloc(pctrl->port_nrs, sizeof(*pport),
  				       GFP_KERNEL);
@@ -85,7 +105,7 @@ xRX500 datapath drivers:
  		pport = &pctrl->ports[0];
  		pport->chan_nrs = pctrl->chans;
  		pport->pid = 0;
-@@ -2192,8 +2200,13 @@
+@@ -2192,8 +2203,13 @@
  		pport->flush_memcpy = 0;	/* AVM:4298 DMA3/DMA4 */
  		pport->chans = kcalloc(pport->chan_nrs, sizeof(*pch),
  				       GFP_KERNEL);
@@ -100,7 +120,7 @@ xRX500 datapath drivers:
  		for (i = 0; i < pport->chan_nrs; i++) {
  			pch = &pport->chans[i];
  			pch->nr = i;
-@@ -2248,6 +2261,10 @@
+@@ -2248,6 +2264,10 @@
  		if (ret) {
  			pr_err("hdma_port_enable(%d): ltq_request_dma(%s) failed: %d\n",
  			       port_id, e->label, ret);
@@ -138,6 +158,18 @@ xRX500 datapath drivers:
  	g_cbm_buff.jbo_buf_base = NULL;
  	g_cbm_buff.jbo_buf_addr = NULL;
  	g_cbm_buff.std_buf_base = NULL;
+@@ -725,8 +734,9 @@
+ 	 * name, and two platform drivers cannot share one.
+ 	 */
+ 	.driver = {
+-		.name           = "xrx500-buffer-manager",
+-		.of_match_table = cbm_xrx500_match,
++		.name                = "xrx500-buffer-manager",
++		.of_match_table      = cbm_xrx500_match,
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ module_platform_driver(cbm_xrx500_driver);
 --- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
 +++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
 @@ -1310,6 +1310,7 @@

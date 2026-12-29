@@ -925,19 +925,25 @@ static int wav500_cfg_del_virtual_intf(struct wiphy *wiphy,
 		}
 	}
 
-	if (vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id] == vif)
-		WRITE_ONCE(priv->vifs[vap_id], NULL);
+	{
+		unsigned long iflags;
 
-	if (priv->primary_vif == vif) {
-		struct wav500_vif *next = NULL;
+		spin_lock_irqsave(&priv->ind_lock, iflags);
+		if (vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id] == vif)
+			WRITE_ONCE(priv->vifs[vap_id], NULL);
 
-		for (i = 0; i < WAV500_MAX_VAPS; i++) {
-			if (priv->vifs[i]) {
-				next = priv->vifs[i];
-				break;
+		if (priv->primary_vif == vif) {
+			struct wav500_vif *next = NULL;
+
+			for (i = 0; i < WAV500_MAX_VAPS; i++) {
+				if (priv->vifs[i]) {
+					next = priv->vifs[i];
+					break;
+				}
 			}
+			WRITE_ONCE(priv->primary_vif, next);
 		}
-		WRITE_ONCE(priv->primary_vif, next);
+		spin_unlock_irqrestore(&priv->ind_lock, iflags);
 	}
 
 	/* NAPI runs on a shared dummy napi_dev. napi_synchronize() loops

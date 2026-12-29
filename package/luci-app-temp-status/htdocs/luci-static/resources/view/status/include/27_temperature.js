@@ -175,21 +175,25 @@ return baseclass.extend({
 	},
 
 	restoreSettingsFromLocalStorage() {
-		let hiddenItems = localStorage.getItem(`luci-app-${this.viewName}-hiddenItems`);
-		if(hiddenItems) {
-			this.hiddenItems = new Set(hiddenItems.split(','));
-		};
-		let view = localStorage.getItem(`luci-app-${this.viewName}-view`);
-		if(view) {
-			this.viewType = view;
-		};
+		try {
+			let hiddenItems = localStorage.getItem(`luci-app-${this.viewName}-hiddenItems`);
+			if(hiddenItems !== null) {
+				this.hiddenItems = new Set(hiddenItems.split(',').filter(Boolean));
+			};
+			let view = localStorage.getItem(`luci-app-${this.viewName}-view`);
+			if(view === 'table' || view === 'list') {
+				this.viewType = view;
+			};
+		} catch (e) {};
 	},
 
 	saveSettingsToLocalStorage() {
-		localStorage.setItem(
-			`luci-app-${this.viewName}-hiddenItems`, Array.from(this.hiddenItems).join(','));
-		localStorage.setItem(
-			`luci-app-${this.viewName}-view`, this.viewType);
+		try {
+			localStorage.setItem(
+				`luci-app-${this.viewName}-hiddenItems`, Array.from(this.hiddenItems).join(','));
+			localStorage.setItem(
+				`luci-app-${this.viewName}-view`, this.viewType);
+		} catch (e) {};
 	},
 
 	makeTempTableContent() {
@@ -236,6 +240,9 @@ return baseclass.extend({
 						if(tpoints) {
 							for(let i of Object.values(tpoints)) {
 								let t = this.formatTemp(i.temp);
+								if(isNaN(t)) {
+									continue;
+								};
 								tpointsString += `\n${i.type}: ${t} °C`;
 
 								if(i.type == 'max' || i.type == 'critical' || i.type == 'emergency') {
@@ -244,7 +251,9 @@ return baseclass.extend({
 									};
 								}
 								else if(i.type == 'hot') {
-									tempHot = t;
+									if(!(tempHot <= t)) {
+										tempHot = t;
+									};
 								};
 							};
 						};
@@ -254,8 +263,9 @@ return baseclass.extend({
 							tempOverheat = this.tempOverheat;
 						};
 
-						let rowStyle = (temp >= tempOverheat) ? ' temp-status-overheat':
-							(temp >= tempHot) ? ' temp-status-hot' : '';
+						let hasTemp  = (temp !== undefined && temp !== null && !isNaN(temp));
+						let rowStyle = (hasTemp && temp >= tempOverheat) ? ' temp-status-overheat':
+							(hasTemp && temp >= tempHot) ? ' temp-status-hot' : '';
 
 						this.tempTable.append(
 							E('tr', {
@@ -277,7 +287,7 @@ return baseclass.extend({
 										'class'     : 'td left',
 										'data-title': _('Temperature')
 									},
-									(temp === undefined || temp === null) ? '-' : temp + ' °C'
+									hasTemp ? (temp + ' °C') : '-'
 								),
 								E('td', {
 										'class'     : 'td right',
@@ -313,6 +323,7 @@ return baseclass.extend({
 	makeTempAreaContent() {
 		this.tempArea.innerHTML = '';
 
+		if(this.sensorsData && this.tempData) {
 		for(let [k, v] of Object.entries(this.sensorsData)) {
 			v.sort(this.sortFunc);
 
@@ -346,6 +357,9 @@ return baseclass.extend({
 					if(tpoints) {
 						for(let i of Object.values(tpoints)) {
 							let t = this.formatTemp(i.temp);
+							if(isNaN(t)) {
+								continue;
+							};
 							tpointsString += `\n${i.type}: ${t} °C`;
 
 							if(i.type == 'max' || i.type == 'critical' || i.type == 'emergency') {
@@ -354,7 +368,9 @@ return baseclass.extend({
 								};
 							}
 							else if(i.type == 'hot') {
-								tempHot = t;
+								if(!(tempHot <= t)) {
+									tempHot = t;
+								};
 							};
 						};
 					};
@@ -364,8 +380,9 @@ return baseclass.extend({
 						tempOverheat = this.tempOverheat;
 					};
 
-					let itemStyle = (temp >= tempOverheat) ? ' temp-status-overheat':
-						(temp >= tempHot) ? ' temp-status-hot' : '';
+					let hasTemp   = (temp !== undefined && temp !== null && !isNaN(temp));
+					let itemStyle = (hasTemp && temp >= tempOverheat) ? ' temp-status-overheat':
+						(hasTemp && temp >= tempHot) ? ' temp-status-hot' : '';
 
 					this.tempArea.append(
 						E('div', { 'class': 'temp-status-list-item' + itemStyle }, [
@@ -376,7 +393,7 @@ return baseclass.extend({
 							}, '&#935;'),
 							E('span', {
 								'class': 'temp-status-temp-value',
-							}, (temp === undefined || temp === null) ? '-' : temp + ' °C'),
+							}, hasTemp ? (temp + ' °C') : '-'),
 							E('span', {
 								'class': 'temp-status-sensor-name'
 							}, (tpointsString.length > 0) ?
@@ -390,6 +407,7 @@ return baseclass.extend({
 					);
 				};
 			};
+		};
 		};
 
 		if(this.tempArea.childNodes.length == 0) {

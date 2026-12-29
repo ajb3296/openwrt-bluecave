@@ -123,7 +123,7 @@ struct gswip_pae_node {
 	u16 dst_port;
 	u16 dst_port_map;
 	u32 last_bytes;
-	u32 pending_bytes;
+	u64 pending_bytes;
 	u64 total_bytes;
 };
 
@@ -1106,7 +1106,7 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 			u32 cur_bytes = (u32)rop.val[10] |
 					((u32)rop.val[11] << 16);
 
-			pae->stat_bytes += (cur_bytes - n->last_bytes) +
+			pae->stat_bytes += (u64)(u32)(cur_bytes - n->last_bytes) +
 					   n->pending_bytes;
 			n->pending_bytes = 0;
 			if (rop.val[12] & BIT(15))
@@ -1246,7 +1246,8 @@ static int gswip_pae_flow_stats(void *ctx, u16 handle,
 	struct gswip_pae_node *n;
 	s16 idx_s;
 	u16 idx;
-	u32 cur_bytes, delta;
+	u32 cur_bytes;
+	u64 delta;
 	bool hit;
 	int err;
 
@@ -1277,7 +1278,7 @@ static int gswip_pae_flow_stats(void *ctx, u16 handle,
 
 	hit = !!(op.val[12] & BIT(15));
 	cur_bytes = (u32)op.val[10] | ((u32)op.val[11] << 16);
-	delta = (cur_bytes - n->last_bytes) + n->pending_bytes;
+	delta = (u64)(u32)(cur_bytes - n->last_bytes) + n->pending_bytes;
 	n->last_bytes = cur_bytes;
 	n->pending_bytes = 0;
 	n->total_bytes += delta;

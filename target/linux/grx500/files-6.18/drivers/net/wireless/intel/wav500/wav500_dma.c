@@ -184,7 +184,6 @@ static int wav500_ring_alloc_rx_cbm(struct wav500_priv *priv,
 
 	ring->buf_count = buf_count;
 	ring->buf_stride = XRX500_CBM_ZC_RX_MAX_LEN;
-	ring->rx_cbm_inf_cnt = 0;
 
 	for (i = 0; i < buf_count; i++) {
 		u32 pa = 0;
@@ -234,14 +233,6 @@ static void wav500_ring_free_pool(struct wav500_priv *priv,
 			ring->rx_cbm_gen[i] = 0;
 			ring->rx_dmas[i] = 0;
 		}
-		for (i = 0; i < ring->rx_cbm_inf_cnt; i++) {
-			xrx500_cbm_zc_seg_free(ring->rx_cbm_inf_pa[i],
-					       ring->rx_cbm_inf_gen[i]);
-			ring->rx_cbm_inf_va[i] = NULL;
-			ring->rx_cbm_inf_pa[i] = 0;
-			ring->rx_cbm_inf_gen[i] = 0;
-		}
-		ring->rx_cbm_inf_cnt = 0;
 		ring->rx_cbm = false;
 	}
 	if (ring->rx_paged) {
@@ -352,18 +343,6 @@ static bool sta_link_debug;
 module_param_named(sta_link_debug, sta_link_debug, bool, 0644);
 MODULE_PARM_DESC(sta_link_debug,
 		 "Dump per-station link state, TX-ring/netdev snapshot, last 10s of mgmt frames (incl. PwrMgmt bit) and a FW POLL_CLIENT(0x0451) liveness reply before each low-ack notify. Default 0/off.");
-
-static void wav500_poll_client_work(struct work_struct *w)
-{
-	struct wav500_priv *priv = container_of(w, struct wav500_priv, poll_work);
-	u8 alive = 0xff;
-	int ret;
-
-	ret = wav500_umi_poll_client(priv, priv->poll_vap, priv->poll_sid, &alive);
-	dev_info(&priv->pdev->dev,
-		 "POLL_CLIENT(0x0451) sid=%u vap=%u ret=%d alive=%u\n",
-		 priv->poll_sid, priv->poll_vap, ret, alive);
-}
 
 static void wav500_sta_link_debug_dump(struct wav500_priv *priv, const u8 *mac,
 				       u16 sid, u8 vap_id, unsigned long last_tx,
@@ -846,8 +825,6 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 		 priv->tx_ring.doorbell_off, priv->rx_ring.doorbell_off,
 		 priv->bss_tx_ring.doorbell_off, priv->bss_rx_ring.doorbell_off);
 
-	INIT_WORK(&priv->poll_work, wav500_poll_client_work);
-	WRITE_ONCE(priv->poll_work_on, true);
 	INIT_WORK(&priv->link_wd_work, wav500_link_wd_work);
 	priv->link_wd_cand_cnt = 0;
 	WRITE_ONCE(priv->link_wd_work_on, true);
@@ -870,10 +847,6 @@ void wav500_dma_stop_watchdog(struct wav500_priv *priv)
 	if (READ_ONCE(priv->link_wd_work_on)) {
 		WRITE_ONCE(priv->link_wd_work_on, false);
 		cancel_work_sync(&priv->link_wd_work);
-	}
-	if (READ_ONCE(priv->poll_work_on)) {
-		WRITE_ONCE(priv->poll_work_on, false);
-		cancel_work_sync(&priv->poll_work);
 	}
 }
 
@@ -1702,6 +1675,9 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			u16 old_gen = ring->rx_cbm_gen[idx];
 			u8 *buf_base = (u8 *)old_va + XRX500_CBM_ZC_RX_OFFSET;
 			u8 *frame = buf_base + off;
+
+			dma_sync_single_range_for_cpu(dev, ring->rx_dmas[idx],
+						      off, len, DMA_FROM_DEVICE);
 
 			if (len > WAV500_RX_COPYBREAK) {
 				u32 new_pa = 0;

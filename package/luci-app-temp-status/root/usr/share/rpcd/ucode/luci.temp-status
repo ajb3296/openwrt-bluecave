@@ -11,6 +11,10 @@ function readFile(path) {
 	return r && trim(r);
 }
 
+function parseInt(s) {
+	return (s && match(s, /^-?[0-9]+$/)) ? int(s) : null;
+}
+
 function findTPoints(thermalDirPath) {
 	let tPoints = {};
 	if(stat(thermalDirPath)?.type == 'directory') {
@@ -20,9 +24,9 @@ function findTPoints(thermalDirPath) {
 				let m         = match(tItem, /[0-9]+/);
 				let pNumber   = m && m[0];
 				let pType     = readFile(pTypePath);
-				let pTemp     = readFile(replace(pTypePath, /_type$/, '_temp'));
-				if(pNumber && pType && pTemp) {
-					tPoints[pNumber] = { type: pType, temp: int(pTemp) };
+				let pTemp     = parseInt(readFile(replace(pTypePath, /_type$/, '_temp')));
+				if(pNumber && pType && pTemp !== null) {
+					tPoints[pNumber] = { type: pType, temp: pTemp };
 				}
 			}
 		}
@@ -51,25 +55,25 @@ function getHwmonData(tDevPath, tempData) {
 							let m              = match(source, /[0-9]+/);
 							let sNumber        = m && m[0];
 							let sourceFilePath = sprintf('%s/%s', hwmonDirPath, source);
-							let temp           = readFile(sourceFilePath);
-							if(sNumber && temp) {
-								tempData[sourceFilePath] = int(temp);
+							let temp           = parseInt(readFile(sourceFilePath));
+							if(sNumber && temp !== null) {
+								tempData[sourceFilePath] = temp;
 								let label = readFile(sprintf(
 									"%s/%s", hwmonDirPath, replace(source, /_input$/, '_label')));
-								let tPointEmer = readFile(sprintf(
-									"%s/%s", hwmonDirPath, replace(source, /_input$/, '_emergency')));
-								if(tPointEmer) {
-									tPoints['0'] = { type: 'emergency', temp: int(tPointEmer) };
+								let tPointEmer = parseInt(readFile(sprintf(
+									"%s/%s", hwmonDirPath, replace(source, /_input$/, '_emergency'))));
+								if(tPointEmer !== null) {
+									tPoints['0'] = { type: 'emergency', temp: tPointEmer };
 								}
-								let tPointCrit = readFile(sprintf(
-									"%s/%s", hwmonDirPath, replace(source, /_input$/, '_crit')));
-								if(tPointCrit) {
-									tPoints['1'] = { type: 'critical', temp: int(tPointCrit) };
+								let tPointCrit = parseInt(readFile(sprintf(
+									"%s/%s", hwmonDirPath, replace(source, /_input$/, '_crit'))));
+								if(tPointCrit !== null) {
+									tPoints['1'] = { type: 'critical', temp: tPointCrit };
 								}
-								let tPointMax = readFile(sprintf(
-									"%s/%s", hwmonDirPath, replace(source, /_input$/, '_max')));
-								if(tPointMax) {
-									tPoints['2'] = { type: 'max', temp: int(tPointMax) };
+								let tPointMax = parseInt(readFile(sprintf(
+									"%s/%s", hwmonDirPath, replace(source, /_input$/, '_max'))));
+								if(tPointMax !== null) {
+									tPoints['2'] = { type: 'max', temp: tPointMax };
 								}
 								if(deviceDirPath && length(tPoints) == 0) {
 									tPoints = (findTPoints(deviceDirPath) || tPoints);
@@ -78,7 +82,7 @@ function getHwmonData(tDevPath, tempData) {
 									number: int(sNumber),
 									item  : source,
 									path  : sourceFilePath,
-									temp  : int(temp),
+									temp  : temp,
 								};
 								if(label) {
 									sDict['label'] = label;
@@ -121,15 +125,15 @@ function getThermalData(tDevPath, tempData) {
 				let m            = match(item, /[0-9]+/);
 				let number       = m && m[0];
 				let tempFilePath = thermalDirPath + '/temp';
-				let temp         = readFile(tempFilePath);
-				if(number && temp) {
-					tempData[tempFilePath] = int(temp);
+				let temp         = parseInt(readFile(tempFilePath));
+				if(number && temp !== null) {
+					tempData[tempFilePath] = temp;
 					let title   = readFile(thermalDirPath + '/type');
 					let tPoints = findTPoints(thermalDirPath);
 					let sDict = {
 						number: 0,
 						path  : tempFilePath,
-						temp  : int(temp),
+						temp  : temp,
 					};
 					if(tPoints && length(tPoints) > 0) {
 						sDict['tpoints'] = tPoints;
@@ -180,8 +184,7 @@ const methods = {
 					if(type(i) != 'string' ||
 					   !match(i, /^\/sys\/class\/(hwmon\/hwmon[0-9]+\/temp[0-9]+_input|thermal\/thermal_zone[0-9]+\/temp)$/))
 						continue;
-					let t    = readFile(i);
-					tData[i] = (t && match(t, /^-?[0-9]+$/)) ? int(t) : null;
+					tData[i] = parseInt(readFile(i));
 				}
 			}
 			return { temp: tData };

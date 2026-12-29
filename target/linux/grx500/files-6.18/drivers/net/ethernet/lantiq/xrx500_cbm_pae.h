@@ -276,6 +276,19 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 			return -EOPNOTSUPP;
 	}
 
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_TCP)) {
+		struct flow_match_tcp match;
+
+		flow_rule_match_tcp(rule, &match);
+		/*
+		 * PAE TFLOW rules exclude TCP FIN/RST packets via RT_EXCEP and
+		 * cannot match arbitrary TCP flag combinations.
+		 */
+		if (match.key->flags != 0 ||
+		    (match.mask->flags & ~(TCP_FLAG_FIN | TCP_FLAG_RST)))
+			return -EOPNOTSUPP;
+	}
+
 	{
 		struct flow_match_basic match;
 
@@ -373,10 +386,6 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 					dnat_port = (u16)(ntohl(act->mangle.val) & 0xffff);
 					has_dnat = true;
 					has_dnat_port = true;
-				} else if (act->mangle.offset == 2) {
-					dnat_port = (u16)(ntohl(act->mangle.val) & 0xffff);
-					has_dnat = true;
-					has_dnat_port = true;
 				} else {
 					return -EOPNOTSUPP;
 				}
@@ -386,6 +395,8 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 			}
 			break;
 		case FLOW_ACTION_REDIRECT:
+			if (odev)
+				return -EOPNOTSUPP;
 			odev = act->dev;
 			break;
 		case FLOW_ACTION_CSUM:

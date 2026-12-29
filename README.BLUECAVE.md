@@ -77,40 +77,52 @@ You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUS
    KFILE=/tmp/owrt/sysupgrade-asus_blue-cave/kernel
    RFILE=/tmp/owrt/sysupgrade-asus_blue-cave/root
 
-   # Pre-flight checks (abort before modifying UBI)
+   # Pre-flight checks (abort BEFORE modifying any UBI volume)
    [ -s "$KFILE" ] && [ -s "$RFILE" ]
-   grep -qw 'active_bank=A' /proc/cmdline
+   ACTIVE_BANK=$(awk '{for(i=1;i<=NF;i++) if($i~/^active_bank=[AB]$/){sub(/^active_bank=/,"",$i); print $i; exit}}' /proc/cmdline)
+   [ "$ACTIVE_BANK" = "A" ] || { echo "Expected active_bank=A, got '$ACTIVE_BANK'"; exit 1; }
    command -v fw_setenv >/dev/null 2>&1 && command -v fw_printenv >/dev/null 2>&1
    fw_printenv update_chk >/dev/null
 
-   # Free inactive Bank B volumes (leaves Bank A stock firmware untouched)
-   ubirmvol /dev/ubi0 -N rootfsB 2>/dev/null || true
-   ubirmvol /dev/ubi0 -N rootfs 2>/dev/null || true
-   ubirmvol /dev/ubi0 -N rootfs_data 2>/dev/null || true
-   ubirmvol /dev/ubi0 -N kernelB 2>/dev/null || true
+   # Resolve the UBI device attached to MTD "system_sw"
+   SYS_MTD=$(awk -F: '/"system_sw"/{sub(/^mtd/,"",$1); print $1; exit}' /proc/mtd)
+   UBIDEV=$(grep -l "^${SYS_MTD}$" /sys/class/ubi/ubi[0-9]*/mtd_num 2>/dev/null | head -n 1 | sed 's|.*/\(ubi[0-9]*\)/mtd_num|\1|')
+   [ -n "$UBIDEV" ] && [ -e "/dev/$UBIDEV" ] || { echo "system_sw UBI device not attached"; exit 1; }
 
+   # Verify sufficient UBI space (free + reclaimable inactive Bank B volumes) BEFORE deleting anything
    KSIZE=$(wc -c < "$KFILE")
    RSIZE=$(wc -c < "$RFILE")
-   LEB=$(cat /sys/class/ubi/ubi0/eraseblock_size)
-   AVAIL=$(cat /sys/class/ubi/ubi0/avail_eraseblocks)
+   LEB=$(cat "/sys/class/ubi/$UBIDEV/eraseblock_size")
+   AVAIL=$(cat "/sys/class/ubi/$UBIDEV/avail_eraseblocks")
+   RECLAIM=0
+   for V in rootfsB rootfs rootfs_data kernelB; do
+       VD=$(grep -l "^${V}$" /sys/class/ubi/${UBIDEV}_*/name 2>/dev/null | head -n 1 | sed 's|/name$||')
+       [ -n "$VD" ] && RECLAIM=$((RECLAIM + $(cat "$VD/reserved_ebs")))
+   done
    NEED=$(( (KSIZE + LEB - 1) / LEB + (RSIZE + LEB - 1) / LEB + 18 ))
-   [ "$AVAIL" -ge "$NEED" ] || { echo "Not enough UBI space ($AVAIL < $NEED LEBs)"; exit 1; }
+   [ $((AVAIL + RECLAIM)) -ge "$NEED" ] || { echo "Not enough UBI space ($((AVAIL + RECLAIM)) < $NEED LEBs)"; exit 1; }
 
-   ubimkvol /dev/ubi0 -N kernelB -s "$KSIZE"
-   KDEV=$(grep -l '^kernelB$' /sys/class/ubi/ubi0_*/name | sed 's|.*/\(ubi0_[0-9]*\)/name|\1|')
+   # Free inactive Bank B volumes (leaves Bank A stock firmware untouched)
+   ubirmvol "/dev/$UBIDEV" -N rootfsB 2>/dev/null || true
+   ubirmvol "/dev/$UBIDEV" -N rootfs 2>/dev/null || true
+   ubirmvol "/dev/$UBIDEV" -N rootfs_data 2>/dev/null || true
+   ubirmvol "/dev/$UBIDEV" -N kernelB 2>/dev/null || true
+
+   ubimkvol "/dev/$UBIDEV" -N kernelB -s "$KSIZE"
+   KDEV=$(grep -l '^kernelB$' /sys/class/ubi/${UBIDEV}_*/name | sed "s|.*/\(${UBIDEV}_[0-9]*\)/name|\1|")
    [ -n "$KDEV" ] && ubiupdatevol "/dev/$KDEV" "$KFILE"
 
-   ubimkvol /dev/ubi0 -N rootfsB -s "$RSIZE"
-   RDEV=$(grep -l '^rootfsB$' /sys/class/ubi/ubi0_*/name | sed 's|.*/\(ubi0_[0-9]*\)/name|\1|')
+   ubimkvol "/dev/$UBIDEV" -N rootfsB -s "$RSIZE"
+   RDEV=$(grep -l '^rootfsB$' /sys/class/ubi/${UBIDEV}_*/name | sed "s|.*/\(${UBIDEV}_[0-9]*\)/name|\1|")
    [ -n "$RDEV" ] && ubiupdatevol "/dev/$RDEV" "$RFILE"
 
    # Reserve ~20 MiB (160 LEBs) free so future A/B bank upgrades never need to
    # delete rootfs_data; otherwise use -m to allocate all remaining LEBs.
-   AVAIL=$(cat /sys/class/ubi/ubi0/avail_eraseblocks)
+   AVAIL=$(cat "/sys/class/ubi/$UBIDEV/avail_eraseblocks")
    if [ "$AVAIL" -gt 224 ]; then
-       ubimkvol /dev/ubi0 -N rootfs_data -s "$(( (AVAIL - 160) * LEB ))"
+       ubimkvol "/dev/$UBIDEV" -N rootfs_data -s "$(( (AVAIL - 160) * LEB ))"
    else
-       ubimkvol /dev/ubi0 -N rootfs_data -m
+       ubimkvol "/dev/$UBIDEV" -N rootfs_data -m
    fi
    ```
 4. Set U-Boot `loadaddr=0x82000000` (required because the uncompressed Linux 6.18 kernel exceeds the 8 MiB gap from stock `0x80800000`), arm a **one-shot trial boot** of Bank B, and verify the saved values before rebooting:

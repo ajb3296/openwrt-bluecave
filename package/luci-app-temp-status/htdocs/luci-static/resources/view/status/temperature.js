@@ -114,7 +114,7 @@ return view.extend({
 	},
 
 	getSensorsData() {
-		return this.callSensors().then(data => {
+		return L.resolveDefault(this.callSensors(), null).then(data => {
 			if(data) {
 				this.sensorsData = data.sensors;
 				this.sensorsPath = data.temp ? new Array(...Object.keys(data.temp)) : [];
@@ -155,7 +155,9 @@ return view.extend({
 											};
 										}
 										else if(i.type === 'hot') {
-											temp_hot = t;
+											if(!(temp_hot <= t)) {
+												temp_hot = t;
+											};
 										};
 									};
 								};
@@ -175,6 +177,10 @@ return view.extend({
 										tpoints,
 									};
 								} else {
+									this.tempSources[path].name          = name;
+									this.tempSources[path].temp_hot      = temp_hot;
+									this.tempSources[path].temp_overheat = temp_overheat;
+									this.tempSources[path].tpoints       = tpoints;
 									let temp_array = this.tempSources[path].temp;
 									temp_array.push([ new Date().getTime(), (temp === undefined || temp === null) ? NaN : temp ]);
 									if(temp_array.length > this.tempBufferSize) {
@@ -191,7 +197,7 @@ return view.extend({
 	},
 
 	getTempData() {
-		return this.callTempData(this.sensorsPath).then(data => {
+		return L.resolveDefault(this.callTempData(this.sensorsPath), null).then(data => {
 			if(data) {
 				let tempData = data.temp;
 				if(this.sensorsData && tempData) {
@@ -228,13 +234,13 @@ return view.extend({
 	updateGraph(tpath, svg, y_peaks, lines, cb) {
 		let G                 = svg.firstElementChild;
 		let view              = document.querySelector('#view');
-		let width             = view.offsetWidth - 2;
+		let width             = (view && view.offsetWidth > 2) ? (view.offsetWidth - 2) : 600;
 		let height            = 300 - 2;
 		let base_step         = 5;
 		let time_interval     = 60;
 		let time_interval_min = time_interval / 60
 		let step              = base_step * this.pollInterval;
-		let data_wanted       = Math.ceil(width / step);
+		let data_wanted       = Math.max(2, Math.ceil(width / step));
 		let timeline_offset   = width % step;
 		let data_values       = [];
 		let line_elements     = [];
@@ -418,6 +424,13 @@ return view.extend({
 
 		let tabNodes = Array.from(this.tabsEl.children).filter(el => el.hasAttribute('data-tab'));
 		if(tabNodes.length > 0) {
+			if(this.tabsEl.getAttribute('data-initialized') === 'true') {
+				let prevMenu = this.tabsEl.previousElementSibling;
+				if(prevMenu && prevMenu.classList && prevMenu.classList.contains('cbi-tabmenu')) {
+					prevMenu.remove();
+				};
+				this.tabsEl.removeAttribute('data-initialized');
+			};
 			ui.tabs.initTabGroup(tabNodes);
 		};
 	},
@@ -457,7 +470,7 @@ return view.extend({
 							continue;
 						};
 
-						for(let j = ctx.timestamp ? 0 : 1; j < data.length; j++) {
+						for(let j = 0; j < data.length; j++) {
 
 							/* skip overlapping and empty entries */
 							if(data[j][0] <= ctx.timestamp) {
@@ -537,6 +550,7 @@ return view.extend({
 
 						let el = ctx.svg.firstElementChild.getElementById(lines[di].line);
 						if(!el) {
+							i++;
 							continue;
 						};
 
@@ -597,19 +611,23 @@ return view.extend({
 					};
 
 					/* hot line y */
-					if(!isNaN(temp_hot)) {
-						info.hot_line.setAttribute(
-							'y1', ctx.height - Math.floor(temp_hot * data_scale));
-						info.hot_line.setAttribute(
-							'y2', ctx.height - Math.floor(temp_hot * data_scale));
+					if(info.hot_line) {
+						let hy = !isNaN(temp_hot) ? (ctx.height - Math.floor(temp_hot * data_scale)) : -1;
+						if(hy < 0 || hy > ctx.height) {
+							hy = -1;
+						};
+						info.hot_line.setAttribute('y1', hy);
+						info.hot_line.setAttribute('y2', hy);
 					};
 
 					/* overheat line y */
-					if(!isNaN(temp_overheat)) {
-						info.overheat_line.setAttribute(
-							'y1', ctx.height - Math.floor(temp_overheat * data_scale));
-						info.overheat_line.setAttribute(
-							'y2', ctx.height - Math.floor(temp_overheat * data_scale));
+					if(info.overheat_line) {
+						let oy = !isNaN(temp_overheat) ? (ctx.height - Math.floor(temp_overheat * data_scale)) : -1;
+						if(oy < 0 || oy > ctx.height) {
+							oy = -1;
+						};
+						info.overheat_line.setAttribute('y1', oy);
+						info.overheat_line.setAttribute('y2', oy);
 					};
 
 					info.label_25 = 0.25 * info.peak;

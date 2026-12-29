@@ -1,8 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 
-[ -s "/lib/firmware/$FIRMWARE" ] && exit 0
-
 case "$FIRMWARE" in
 wav500/cal_wlan0.bin|wav500/cal_wlan1.bin)
 	cal_file="${FIRMWARE#wav500/}"
@@ -12,10 +10,13 @@ wav500/cal_wlan0.bin|wav500/cal_wlan1.bin)
 	;;
 esac
 
+[ -s "/lib/firmware/$FIRMWARE" ] && exit 0
+
 mtd="$(awk -F: '/"calibration"/{print $1; exit}' /proc/mtd 2>/dev/null)"
 [ -n "$mtd" ] && [ -r "/dev/${mtd}ro" ] || exit 1
 
 tmp="/tmp/wav500-cal.$$"
+trap 'rm -rf "$tmp"' EXIT INT TERM HUP
 mkdir -p "$tmp" /lib/firmware/wav500
 
 if ! tar -xzf - -C "$tmp" < "/dev/${mtd}ro" 2>/dev/null; then

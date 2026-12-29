@@ -218,6 +218,9 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	WRITE_ONCE(priv->ipc_ready, false);
 	WRITE_ONCE(priv->radio_on, false);
 	WRITE_ONCE(priv->test_ap_active, false);
+	if (READ_ONCE(priv->removing))
+		return -ENODEV;
+
 	priv->pre_activated = false;
 	priv->hdk_configured = false;
 	priv->bf_configured = false;
@@ -1016,6 +1019,9 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 		}
 		spin_unlock_irqrestore(&priv->ind_lock, iflags);
 	}
+	/* Serialize against any concurrent wav500_boot_fw() before CPU reset/IRQ free */
+	mutex_lock(&priv->fw_boot_lock);
+	mutex_unlock(&priv->fw_boot_lock);
 	/* Drain any in-flight process-context UMI poll before cancelling radar_work */
 	mutex_lock(&priv->man_lock);
 	mutex_unlock(&priv->man_lock);

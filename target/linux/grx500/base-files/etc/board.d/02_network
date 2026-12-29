@@ -7,11 +7,17 @@
 board_config_update
 
 bluecave_get_mac() {
-	local mac
+	local tok mac
 
-	# U-Boot passes ethaddr=XX:XX:XX:XX:XX:XX on kernel cmdline
-	mac=$(sed -nE 's/(^|.*[[:space:]])ethaddr=([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})([[:space:]]|$).*/\2/p' /proc/cmdline)
-	[ -n "$mac" ] && { echo "$mac"; return 0; }
+	# U-Boot passes ethaddr=XX:XX:XX:XX:XX:XX on kernel cmdline (first match)
+	for tok in $(cat /proc/cmdline 2>/dev/null); do
+		case "$tok" in
+		ethaddr=[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+			echo "${tok#ethaddr=}"
+			return 0
+			;;
+		esac
+	done
 
 	# Fallback to U-Boot environment MTD partitions
 	mac=$(mtd_get_mac_ascii ubootconfigA ethaddr 2>/dev/null)

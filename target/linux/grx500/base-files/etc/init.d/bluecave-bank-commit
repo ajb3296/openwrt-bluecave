@@ -59,7 +59,13 @@ boot() {
 	[ "$cur" = "$want" ] && return 0
 
 	if fw_setenv update_chk "$want"; then
-		logger -t bluecave-bank-commit "committed active_bank=$bank (update_chk $cur -> $want)"
+		local verify
+		verify="$(fw_printenv -n update_chk 2>/dev/null)"
+		if [ "$verify" = "$want" ]; then
+			logger -t bluecave-bank-commit "committed active_bank=$bank (update_chk $cur -> $want)"
+		else
+			logger -t bluecave-bank-commit "verify failed for active_bank=$bank (wanted $want, read '$verify')"
+		fi
 	else
 		logger -t bluecave-bank-commit "failed to commit active_bank=$bank (update_chk $cur -> $want)"
 	fi

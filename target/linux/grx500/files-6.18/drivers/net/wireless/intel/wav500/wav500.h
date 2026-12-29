@@ -73,10 +73,6 @@ struct wav500_dp_ring {
 	void *rx_cbm_va[WAV500_DP_RING_SIZE];
 	u32 rx_cbm_pa[WAV500_DP_RING_SIZE];
 	u16 rx_cbm_gen[WAV500_DP_RING_SIZE];
-	void *rx_cbm_inf_va[WAV500_DP_RING_SIZE];
-	u32 rx_cbm_inf_pa[WAV500_DP_RING_SIZE];
-	u16 rx_cbm_inf_gen[WAV500_DP_RING_SIZE];
-	u16 rx_cbm_inf_cnt;
 	struct wav500_hd rx_def_hd[WAV500_DP_RING_SIZE];
 	u16 rx_def_list[WAV500_DP_RING_SIZE];
 	u16 rx_def_len[WAV500_DP_RING_SIZE];
@@ -343,7 +339,6 @@ struct wav500_priv {
 	s8 sta_by_sid[WAV500_MAX_SID];
 	struct timer_list sta_link_timer;
 	bool sta_link_timer_on;
-	bool poll_work_on;
 	struct work_struct link_wd_work;
 	bool link_wd_work_on;
 	struct {
@@ -362,9 +357,6 @@ struct wav500_priv {
 	struct wav500_mgmt_evt mgmt_log[WAV500_MGMT_LOG_N];
 	u32 mgmt_log_head;
 	spinlock_t mgmt_log_lock;
-	struct work_struct poll_work;
-	u16 poll_sid;
-	u8 poll_vap;
 	u64 mgmt_cookie;
 	u32 irq_count;
 	u32 chi_magic_seen;

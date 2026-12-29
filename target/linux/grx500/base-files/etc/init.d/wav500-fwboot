@@ -16,6 +16,7 @@ extract_caldata() {
 	fi
 
 	tmp="/tmp/wav500-cal.$$"
+	trap 'rm -rf "$tmp"' EXIT INT TERM HUP
 	mkdir -p "$tmp" /lib/firmware/wav500
 
 	if ! tar -xzf - -C "$tmp" < "/dev/${mtd}ro" 2>/dev/null; then
@@ -44,9 +45,12 @@ extract_caldata() {
 	done
 
 	rm -rf "$tmp"
+	trap - EXIT INT TERM HUP
 }
 
 start() {
+	local pids="" pid dev
+
 	extract_caldata
 
 	# Load regulatory.db now that rootfs is mounted (cfg80211 is built-in)
@@ -72,9 +76,12 @@ start() {
 			[ -f /lib/firmware/wav500/ap_upper_gen5b_wrx_514.bin ] || continue
 			;;
 		esac
-		echo 1 > "$dev/fw_boot" &
+		( echo 1 > "$dev/fw_boot" || logger -t wav500-fwboot "fw_boot failed for $(basename "$dev")" ) &
+		pids="$pids $!"
 	done
-	wait
+	for pid in $pids; do
+		wait "$pid" || true
+	done
 }
 
 boot() {

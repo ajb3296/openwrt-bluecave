@@ -12,7 +12,10 @@ add|move) ;;
 esac
 case "$INTERFACE" in
 phy*-ap*) ;;
-*) exit 0 ;;
+*)
+	# Also cover custom wireless AP ifnames while ignoring non-wireless devs
+	[ -d "/sys/class/net/$INTERFACE/phy80211" ] || exit 0
+	;;
 esac
 
 [ "$(uci -q get firewall.@defaults[0].flow_offloading)" = "1" ] || exit 0
@@ -28,17 +31,29 @@ sh -c '
 	rl_held=0
 
 	acquire_lock() {
-		local dir="$1" pid
+		local dir="$1" reap="${1}.reap" pid
 		if mkdir "$dir" 2>/dev/null; then
 			echo "$$" > "$dir/pid" 2>/dev/null
 			return 0
 		fi
 		pid="$(cat "$dir/pid" 2>/dev/null)"
-		if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-			rm -rf "$dir" 2>/dev/null
-			if mkdir "$dir" 2>/dev/null; then
-				echo "$$" > "$dir/pid" 2>/dev/null
-				return 0
+		if [ -z "$pid" ]; then
+			# Allow a just-created lock a brief moment to write its PID
+			sleep 1
+			pid="$(cat "$dir/pid" 2>/dev/null)"
+		fi
+		if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+			if mkdir "$reap" 2>/dev/null; then
+				pid="$(cat "$dir/pid" 2>/dev/null)"
+				if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+					rm -rf "$dir" 2>/dev/null
+					if mkdir "$dir" 2>/dev/null; then
+						echo "$$" > "$dir/pid" 2>/dev/null
+						rmdir "$reap" 2>/dev/null
+						return 0
+					fi
+				fi
+				rmdir "$reap" 2>/dev/null
 			fi
 		fi
 		return 1
@@ -57,8 +72,9 @@ sh -c '
 	trap cleanup EXIT
 	trap "exit 1" INT TERM HUP
 
+	# Wait up to 650s to cover both standard 60s DFS CAC and 600s weather-radar CAC
 	i=0
-	while [ "$i" -lt 24 ]; do
+	while [ "$i" -lt 130 ]; do
 		[ -e "/sys/class/net/$INTERFACE/master" ] && break
 		[ -d "/sys/class/net/$INTERFACE" ] || exit 0
 		sleep 5
@@ -68,13 +84,18 @@ sh -c '
 
 	j=0
 	while ! acquire_lock "$rl_lock"; do
-		[ "$j" -ge 30 ] && exit 0
+		[ "$j" -ge 60 ] && {
+			logger -t fw4-flowtable "timed out waiting for reload lock for $INTERFACE"
+			exit 0
+		}
 		sleep 1
 		j=$((j + 1))
 	done
 	rl_held=1
 	if ! nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\""; then
-		/etc/init.d/firewall reload
+		if ! /etc/init.d/firewall reload; then
+			logger -t fw4-flowtable "firewall reload failed for $INTERFACE"
+		fi
 	fi
 	release_lock "$rl_lock"
 	rl_held=0
