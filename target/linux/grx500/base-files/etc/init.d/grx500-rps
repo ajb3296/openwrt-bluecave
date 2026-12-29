@@ -70,27 +70,31 @@ dev_rps_mask() {
 }
 
 apply() {
-	local q dev steering rmask
-	pin_irqs
-	tune_cbm_napi
-	steering="$(uci -q get network.@globals[0].packet_steering)"
-	if [ "$steering" = "0" ]; then
-		echo 0 > /proc/sys/net/core/rps_default_mask 2>/dev/null
-	else
-		echo 8 > /proc/sys/net/core/rps_default_mask 2>/dev/null
-	fi
-	for q in /sys/class/net/*/queues/rx-*; do
-		[ -e "$q/rps_cpus" ] || continue
-		dev=${q#/sys/class/net/}
-		dev=${dev%%/*}
-		[ "$dev" = "lo" ] && continue
+	mkdir -p /var/lock 2>/dev/null
+	(
+		local q dev steering rmask
+		flock -x 9 2>/dev/null || true
+		pin_irqs
+		tune_cbm_napi
+		steering="$(uci -q get network.@globals[0].packet_steering)"
 		if [ "$steering" = "0" ]; then
-			rmask=0
+			echo 0 > /proc/sys/net/core/rps_default_mask 2>/dev/null
 		else
-			rmask="$(dev_rps_mask "$dev")"
+			echo 8 > /proc/sys/net/core/rps_default_mask 2>/dev/null
 		fi
-		echo "$rmask" > "$q/rps_cpus" 2>/dev/null
-	done
+		for q in /sys/class/net/*/queues/rx-*; do
+			[ -e "$q/rps_cpus" ] || continue
+			dev=${q#/sys/class/net/}
+			dev=${dev%%/*}
+			[ "$dev" = "lo" ] && continue
+			if [ "$steering" = "0" ]; then
+				rmask=0
+			else
+				rmask="$(dev_rps_mask "$dev")"
+			fi
+			echo "$rmask" > "$q/rps_cpus" 2>/dev/null
+		done
+	) 9>/var/lock/grx500-rps.lock
 }
 
 apply_now() {

@@ -11,6 +11,7 @@
 
 #include <linux/completion.h>
 #include <linux/etherdevice.h>
+#include <linux/if_vlan.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/u64_stats_sync.h>
@@ -24,6 +25,11 @@
 #include <net/cfg80211.h>
 
 #include "wav500_regs.h"
+
+static inline bool wav500_skb_is_eapol(struct sk_buff *skb)
+{
+	return vlan_get_protocol(skb) == htons(ETH_P_PAE);
+}
 
 /* Data-path CHI ring depth.  The vendor host-ring driver runs its data
  * rings at 4096 entries; ours at 64 wraps thousands of times during a

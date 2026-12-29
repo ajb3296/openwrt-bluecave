@@ -191,8 +191,13 @@ static int gswip_pae_rtbl_read(struct gswip_priv *priv,
 	mutex_lock(&priv->pce_table_lock);
 
 	err = gswip_pae_rtbl_wait(priv);
-	if (err)
+	if (err) {
+		dev_err_ratelimited(priv->dev,
+				    "PAE rtbl read pre-wait timeout (tbl=%u idx=%u)\n",
+				    op->table, op->index);
+		regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL, 0);
 		goto out;
+	}
 
 	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, op->index);
 	regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL,
@@ -201,8 +206,13 @@ static int gswip_pae_rtbl_read(struct gswip_priv *priv,
 		     (op->table & GSWIP_PAE_RTBL_CTRL_ADDR_MASK));
 
 	err = gswip_pae_rtbl_wait(priv);
-	if (err)
+	if (err) {
+		dev_err_ratelimited(priv->dev,
+				    "PAE rtbl read timeout (tbl=%u idx=%u)\n",
+				    op->table, op->index);
+		regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL, 0);
 		goto out_clr;
+	}
 
 	for (i = 0; i < 6; i++) {
 		regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(i), &v);
@@ -233,8 +243,13 @@ static int gswip_pae_rtbl_write(struct gswip_priv *priv,
 	mutex_lock(&priv->pce_table_lock);
 
 	err = gswip_pae_rtbl_wait(priv);
-	if (err)
+	if (err) {
+		dev_err_ratelimited(priv->dev,
+				    "PAE rtbl write pre-wait timeout (tbl=%u idx=%u)\n",
+				    op->table, op->index);
+		regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL, 0);
 		goto out;
+	}
 
 	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, op->index);
 	for (i = 0; i < nkeys; i++)
@@ -250,6 +265,12 @@ static int gswip_pae_rtbl_write(struct gswip_priv *priv,
 	regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL, ctrl);
 
 	err = gswip_pae_rtbl_wait(priv);
+	if (err) {
+		dev_err_ratelimited(priv->dev,
+				    "PAE rtbl write timeout (tbl=%u idx=%u)\n",
+				    op->table, op->index);
+		regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL, 0);
+	}
 	regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
 
 out:
@@ -877,6 +898,8 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 
 	/* Walk existing collision chain for duplicates, reusable stub, and tail */
 	if (!pae->nodes[hval].in_free) {
+		bool chain_truncated = false;
+
 		cur = hval;
 		for (;;) {
 			struct gswip_pae_node *n = &pae->nodes[cur];
@@ -900,11 +923,13 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 			steps++;
 			if (n->chain_next < 0)
 				break;
-			cur = n->chain_next;
-			if (steps >= GSWIP_PAE_MAX_CHAIN)
+			if (steps >= GSWIP_PAE_MAX_CHAIN) {
+				chain_truncated = true;
 				break;
+			}
+			cur = n->chain_next;
 		}
-		if (stub < 0 && steps >= GSWIP_PAE_MAX_CHAIN) {
+		if (chain_truncated || (stub < 0 && steps >= GSWIP_PAE_MAX_CHAIN)) {
 			err = -ENOSPC;
 			goto err_unlock;
 		}

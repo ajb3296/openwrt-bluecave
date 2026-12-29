@@ -11,33 +11,38 @@ add|move) ;;
 esac
 [ "$INTERFACE" = lo ] && exit 0
 
-case "$INTERFACE" in
-	cbm0|cbm1)
-		[ -w "/sys/class/net/$INTERFACE/napi_defer_hard_irqs" ] && \
-			echo 1 > "/sys/class/net/$INTERFACE/napi_defer_hard_irqs" 2>/dev/null
-		[ -w "/sys/class/net/$INTERFACE/gro_flush_timeout" ] && \
-			echo 20000 > "/sys/class/net/$INTERFACE/gro_flush_timeout" 2>/dev/null
-		;;
-esac
+mkdir -p /var/lock 2>/dev/null
+(
+	flock -x 9 2>/dev/null || true
 
-if [ "$(uci -q get network.@globals[0].packet_steering)" = "0" ]; then
-	mask=0
-else
-	pdev="$(readlink -f "/sys/class/net/$INTERFACE/device" 2>/dev/null)"
-	case "$pdev" in
-		*/0001:01:00.0) mask=2 ;;
-		*/0000:01:00.0) mask=8 ;;
-		*)
-			case "$INTERFACE" in
-				phy1*|wlan1*) mask=2 ;;
-				phy0*|wlan0*) mask=8 ;;
-				*)            mask=8 ;;
-			esac
+	case "$INTERFACE" in
+		cbm0|cbm1)
+			[ -w "/sys/class/net/$INTERFACE/napi_defer_hard_irqs" ] && \
+				echo 1 > "/sys/class/net/$INTERFACE/napi_defer_hard_irqs" 2>/dev/null
+			[ -w "/sys/class/net/$INTERFACE/gro_flush_timeout" ] && \
+				echo 20000 > "/sys/class/net/$INTERFACE/gro_flush_timeout" 2>/dev/null
 			;;
 	esac
-fi
 
-for q in /sys/class/net/"$INTERFACE"/queues/rx-*; do
-	[ -e "$q/rps_cpus" ] || continue
-	echo "$mask" > "$q/rps_cpus" 2>/dev/null
-done
+	if [ "$(uci -q get network.@globals[0].packet_steering)" = "0" ]; then
+		mask=0
+	else
+		pdev="$(readlink -f "/sys/class/net/$INTERFACE/device" 2>/dev/null)"
+		case "$pdev" in
+			*/0001:01:00.0) mask=2 ;;
+			*/0000:01:00.0) mask=8 ;;
+			*)
+				case "$INTERFACE" in
+					phy1*|wlan1*) mask=2 ;;
+					phy0*|wlan0*) mask=8 ;;
+					*)            mask=8 ;;
+				esac
+				;;
+		esac
+	fi
+
+	for q in /sys/class/net/"$INTERFACE"/queues/rx-*; do
+		[ -e "$q/rps_cpus" ] || continue
+		echo "$mask" > "$q/rps_cpus" 2>/dev/null
+	done
+) 9>/var/lock/grx500-rps.lock

@@ -1,0 +1,163 @@
+From: Blue Cave OpenWrt Bringup Contributors
+Subject: [PATCH] grx500: harden PCIe MSI PIC, HDMA reset, CBM tx_timeout, and GSWIP bridge leave
+
+1. pcie-intel-gw.c: guard pcie->msi.pic under pcie->msi.lock in
+   msi_restore(), msi_mask(), msi_unmask(), and msi_compose_msg() so
+   callbacks concurrent with msi_exit() cannot dereference a NULL PIC
+   mapping.
+2. hdma.c: log a warning if dma_chan_off() times out before
+   ltq_dma_chan_reset(), and validate pctrl->chans bounds in
+   hdma_ig192_toe_dma3_reset().
+3. xrx500-cbm.c: register .ndo_tx_timeout to log FSQM free-segment state
+   and re-arm the restart/wakeup path if a TX queue stalls.
+4. lantiq_gswip_common.c: log errors from gswip_add_single_port_br() and
+   gswip_vlan_remove() in gswip_port_bridge_leave().
+
+--- a/drivers/pci/controller/dwc/pcie-intel-gw.c
++++ b/drivers/pci/controller/dwc/pcie-intel-gw.c
+@@ -545,10 +545,11 @@
+ 	unsigned long flags;
+ 	int i;
+ 
+-	if (!pcie->msi.pic)
+-		return;
+-
+ 	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
++	if (!pcie->msi.pic) {
++		raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
++		return;
++	}
+ 	writel((IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) && pcie->inbound_swap) ?
+ 	       XRX500_MSI_PIC_BIG_ENDIAN : XRX500_MSI_PIC_LITTLE_ENDIAN,
+ 	       pcie->msi.pic + XRX500_MSI_PIC_ENDIAN);
+@@ -717,6 +718,10 @@
+ 		return;
+ 
+ 	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
++	if (!pcie->msi.pic) {
++		raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
++		return;
++	}
+ 	val = readl(pcie->msi.pic + d->hwirq * 4);
+ 	val |= XRX500_MSI_PIC_INT_DISABLE;
+ 	pcie->msi.entries[d->hwirq] = val;
+@@ -736,6 +741,10 @@
+ 		return;
+ 
+ 	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
++	if (!pcie->msi.pic) {
++		raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
++		return;
++	}
+ 	val = readl(pcie->msi.pic + d->hwirq * 4);
+ 	val &= ~XRX500_MSI_PIC_INT_DISABLE;
+ 	pcie->msi.entries[d->hwirq] = val;
+@@ -769,6 +778,11 @@
+ 	msg->data = data_val;
+ 
+ 	raw_spin_lock_irqsave(&pcie->msi.lock, flags);
++	if (!pcie->msi.pic) {
++		raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
++		memset(msg, 0, sizeof(*msg));
++		return;
++	}
+ 	if (irqd_irq_masked(d) ||
+ 	    (readl(pcie->msi.pic + hwirq * 4) & XRX500_MSI_PIC_INT_DISABLE))
+ 		entry |= XRX500_MSI_PIC_INT_DISABLE;
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1502,11 +1502,16 @@
+ 	struct dmax_chan *pch = dma_chan_l2p(chan);
+ 	struct dma_ctrl *pctrl;
+ 
++	int off_ret;
++
+ 	if (WARN_ON(!pch))
+ 		return -EINVAL;
+ 	pctrl = dma_chan_get_controller(pch);
+ 
+-	dma_chan_off(pch);
++	off_ret = dma_chan_off(pch);
++	if (off_ret)
++		dev_warn(pctrl->dev, "%s chan %d off before reset failed: %d\n",
++			 pctrl->name, pch->nr, off_ret);
+ 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
+ 	ltq_dma_w32_mask(pctrl, 0, DMA_CCTRL_RST, DMA_CCTRL);
+@@ -2221,6 +2226,13 @@
+ 	pctrl->chans = MS(id, DMA_ID_CHNR);
+ 	pctrl->port_nrs = MS(id, DMA_ID_PRTNR);
+ 	pctrl->ver = MS(id, DMA_ID_REV);
++	if (!pctrl->chans || pctrl->chans > MAX_DMA_CHAN_PER_PORT) {
++		pr_err("hdma: TOE/DMA3 invalid channel count %d (DMA_ID=0x%08x)\n",
++		       pctrl->chans, id);
++		iounmap(pctrl->membase);
++		pctrl->membase = NULL;
++		return -EINVAL;
++	}
+ 	/* AVM hdma.c:4139: DMA3/DMA4 report one port more than they expose */
+ 	if (pctrl->port_nrs)
+ 		pctrl->port_nrs--;
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -3238,11 +3238,38 @@
+ 	.get_ethtool_stats	= xrx500_cbm_get_ethtool_stats,
+ };
+ 
++static void xrx500_cbm_tx_timeout(struct net_device *ndev, unsigned int txqueue)
++{
++	struct xrx500_cbm *priv = netdev_priv(ndev);
++	unsigned long flags;
++	u32 free_segs = xrx500_cbm_free_segs(priv);
++
++	if (net_ratelimit())
++		netdev_warn(ndev,
++			    "txq %u timeout: free_segs=%u stops=%lld wakes=%lld\n",
++			    txqueue, free_segs,
++			    (long long)atomic64_read(&priv->stats.stops),
++			    priv->stats.wakes);
++
++	spin_lock_irqsave(&priv->tx_stop_lock, flags);
++	if (!READ_ONCE(priv->closing)) {
++		if (free_segs >= XRX500_CBM_RESTART_WATERMARK) {
++			priv->stats.wakes++;
++			netif_tx_wake_all_queues(ndev);
++		} else {
++			mod_timer(&priv->restart,
++				  jiffies + XRX500_CBM_RESTART_DELAY);
++		}
++	}
++	spin_unlock_irqrestore(&priv->tx_stop_lock, flags);
++}
++
+ static const struct net_device_ops xrx500_cbm_netdev_ops = {
+ 	.ndo_open = xrx500_cbm_open,
+ 	.ndo_stop = xrx500_cbm_stop,
+ 	.ndo_start_xmit = xrx500_cbm_xmit,
+ 	.ndo_select_queue = xrx500_cbm_select_queue,
++	.ndo_tx_timeout = xrx500_cbm_tx_timeout,
+ 	.ndo_set_mac_address = eth_mac_addr,
+ 	.ndo_validate_addr = eth_validate_addr,
+ 	.ndo_setup_tc = xrx500_cbm_setup_tc,
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -1180,8 +1180,17 @@
+ 	/* Add the port back to the "single-port bridge", and remove it from
+ 	 * the VLAN-unaware PVID created for this bridge.
+ 	 */
+-	gswip_add_single_port_br(priv, port, true);
+-	gswip_vlan_remove(priv, br, port, GSWIP_VLAN_UNAWARE_PVID);
++	err = gswip_add_single_port_br(priv, port, true);
++	if (err)
++		dev_err(priv->dev,
++			"port %d failed to restore single-port bridge: %d\n",
++			port, err);
++
++	err = gswip_vlan_remove(priv, br, port, GSWIP_VLAN_UNAWARE_PVID);
++	if (err)
++		dev_err(priv->dev,
++			"port %d failed to remove bridge PVID %u: %d\n",
++			port, GSWIP_VLAN_UNAWARE_PVID, err);
+ 
+ 	/* Back to a domain of the port's own, and rid of the addresses it
+ 	 * learned in the bridge's. There is no way to refuse a leave, so a

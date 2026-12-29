@@ -900,6 +900,7 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 		}
 		priv->tx_ring.in_use_cnt = 0;
 		priv->tx_ring.alloc_hint = 0;
+		priv->bss_tx_ring.in_use_cnt = 0;
 		bitmap_zero(priv->tx_ring.in_use, WAV500_DP_RING_SIZE);
 		bitmap_zero(priv->bss_tx_ring.in_use, WAV500_BSS_RING_SIZE);
 	}
@@ -1380,7 +1381,6 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 {
 	struct wav500_dp_ring *ring = &priv->bss_rx_ring;
-	struct wav500_vif *vif = READ_ONCE(priv->primary_vif);
 	u32 pending = wav500_ring_get_hds(priv, ring);
 	u32 consumed = 0;
 	u32 budget = min_t(u32, pending, ring->count);
@@ -1437,7 +1437,7 @@ static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 				wav500_deliver_eth_frame(priv, bss_vap,
 							 (u8)eapol_sid,
 							 buf, len, false);
-			} else if (len > WAV500_BSS_RX_HDR_LEN && vif) {
+			} else if (len > WAV500_BSS_RX_HDR_LEN) {
 				size_t flen = len - WAV500_BSS_RX_HDR_LEN;
 				s8 rssi = (s8)buf[0x50];
 				int a, rssi_dbm;
@@ -1461,7 +1461,7 @@ static u32 wav500_drain_bss_rx(struct wav500_priv *priv)
 							    (WAV500_MGMT_LOG_N - 1)];
 					e->jiffies = get_jiffies_64();
 					e->fc = f[0] | ((u16)f[1] << 8);
-					e->vap = vif->vap_id;
+					e->vap = (u8)((w0 >> 8) & 0xf);
 					e->cat = 0;
 					e->act = 0;
 					if (((f[0] >> 4) & 0xf) == 13 &&
@@ -1609,6 +1609,8 @@ static u32 wav500_drain_bss_tx(struct wav500_priv *priv)
 			const u8 *fbuf = (const u8 *)ring->buf_pool +
 					 idx * ring->buf_stride;
 
+			if (ring->in_use_cnt)
+				WRITE_ONCE(ring->in_use_cnt, ring->in_use_cnt - 1);
 			ring->cookies[idx] = 0;
 			ring->tx_lens[idx] = 0;
 			if (cookie && vif && flen)
@@ -1700,13 +1702,16 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 						off, len);
 
 					if (zc_ret > 0) {
+						u32 new_dma = (new_pa +
+							XRX500_CBM_ZC_RX_OFFSET) & ~7U;
+
 						ring->rx_cbm_va[idx] = new_va;
 						ring->rx_cbm_pa[idx] = new_pa;
 						ring->rx_cbm_gen[idx] = new_gen;
-						ring->rx_dmas[idx] = (dma_addr_t)(new_pa +
-							XRX500_CBM_ZC_RX_OFFSET);
-						rhd.w[2] = cpu_to_le32(new_pa +
-							XRX500_CBM_ZC_RX_OFFSET);
+						ring->rx_dmas[idx] = (dma_addr_t)new_dma;
+						rhd.w[2] = cpu_to_le32(new_dma);
+						rhd.w[3] = cpu_to_le32(
+							le32_to_cpu(rhd.w[3]) & ~(7U << 23));
 					} else {
 						xrx500_cbm_zc_seg_free(new_pa, new_gen);
 						if (zc_ret == 0)
@@ -1869,14 +1874,16 @@ static u32 wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 			break;
 	}
 
-	/* Break the data-TX flow-control lost-wakeup (O(1) via in_use_cnt)
-	 * with wake hysteresis so we do not thrash stop/wake on single slots.
+	/* Break both data-TX and BSS-TX (EAPOL) flow-control lost-wakeup
+	 * (O(1) via in_use_cnt) with wake hysteresis so we do not thrash
+	 * stop/wake on single slots.
 	 */
 	wake_thresh = ring->count > WAV500_TX_WAKE_HEADROOM ?
 		      ring->count - WAV500_TX_WAKE_HEADROOM :
 		      ring->count - 1;
 	smp_mb();
-	if (READ_ONCE(ring->in_use_cnt) <= wake_thresh) {
+	if (READ_ONCE(ring->in_use_cnt) <= wake_thresh &&
+	    READ_ONCE(priv->bss_tx_ring.in_use_cnt) < priv->bss_tx_ring.count) {
 		int v;
 
 		for (v = 0; v < WAV500_MAX_VAPS; v++) {
@@ -2085,6 +2092,7 @@ static int wav500_bss_tx_submit(struct wav500_priv *priv, u8 vap_id,
 		return -EBUSY;
 	}
 	set_bit(slot, ring->in_use);
+	WRITE_ONCE(ring->in_use_cnt, ring->in_use_cnt + 1);
 	ring->cookies[slot] = cookie;
 	ring->tx_lens[slot] = (u16)len;
 	ring->tx_vaps[slot] = vap_id;
@@ -2160,8 +2168,10 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	if (skb_is_nonlinear(skb) && skb_linearize(skb))
 		return -ENOMEM;
 
-	/* Route 802.1X EAPOL frames over BSS_TX for reliable control delivery */
-	if (skb->protocol == htons(ETH_P_PAE)) {
+	/* Route 802.1X EAPOL frames (including VLAN-tagged) over BSS_TX for
+	 * reliable control delivery.
+	 */
+	if (wav500_skb_is_eapol(skb)) {
 		int eret = wav500_dma_tx_eapol(priv, vap_id, skb->data, skb->len);
 
 		if (!xmit_more)

@@ -6,25 +6,58 @@
 
 board_config_update
 
+bluecave_valid_mac() {
+	local mac="$1"
+
+	case "$mac" in
+	[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+		;;
+	*)
+		return 1
+		;;
+	esac
+
+	case "$mac" in
+	00:00:00:00:00:00|[fF][fF]:[fF][fF]:[fF][fF]:[fF][fF]:[fF][fF]:[fF][fF])
+		return 1
+		;;
+	?[13579bdfBDF]:*)
+		# Reject multicast MAC addresses (bit 0 of first octet set)
+		return 1
+		;;
+	esac
+
+	return 0
+}
+
 bluecave_get_mac() {
 	local tok mac
 
-	# U-Boot passes ethaddr=XX:XX:XX:XX:XX:XX on kernel cmdline (first match)
+	# U-Boot passes ethaddr=XX:XX:XX:XX:XX:XX on kernel cmdline (first valid match)
 	for tok in $(cat /proc/cmdline 2>/dev/null); do
 		case "$tok" in
-		ethaddr=[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
-			echo "${tok#ethaddr=}"
-			return 0
+		ethaddr=*)
+			mac="${tok#ethaddr=}"
+			if bluecave_valid_mac "$mac"; then
+				echo "$mac"
+				return 0
+			fi
 			;;
 		esac
 	done
 
 	# Fallback to U-Boot environment MTD partitions
 	mac=$(mtd_get_mac_ascii ubootconfigA ethaddr 2>/dev/null)
-	[ -n "$mac" ] && { echo "$mac"; return 0; }
+	if bluecave_valid_mac "$mac"; then
+		echo "$mac"
+		return 0
+	fi
 
 	mac=$(mtd_get_mac_ascii ubootconfigB ethaddr 2>/dev/null)
-	[ -n "$mac" ] && echo "$mac"
+	if bluecave_valid_mac "$mac"; then
+		echo "$mac"
+		return 0
+	fi
 }
 
 bluecave_setup_network() {

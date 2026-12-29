@@ -29,6 +29,7 @@
 static void wav500_scan_finish(struct wav500_priv *priv, bool aborted);
 static void wav500_cac_abort_ndev(struct wav500_priv *priv,
 				  const struct net_device *match_ndev,
+				  int match_link_id,
 				  bool notify);
 static void wav500_cac_abort(struct wav500_priv *priv, bool notify);
 static void wav500_csa_cancel(struct wav500_priv *priv);
@@ -224,18 +225,14 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 		u32 wake_thresh;
 
 		wav500_dma_tx_flush_db(priv);
-		if (skb->protocol == htons(ETH_P_PAE)) {
-			dev_core_stats_tx_dropped_inc(ndev);
-			dev_kfree_skb_any(skb);
-			return NETDEV_TX_OK;
-		}
 		wake_thresh = priv->tx_ring.count > WAV500_TX_WAKE_HEADROOM ?
 			      priv->tx_ring.count - WAV500_TX_WAKE_HEADROOM :
 			      priv->tx_ring.count - 1;
 
-		/* Ring full: pause queue and return NETDEV_TX_BUSY so the qdisc
-		 * requeues the skb instead of dropping TCP packets.  Barrier +
-		 * recheck prevents a lost wakeup with concurrent NAPI drain.
+		/* Ring full (data tx_ring or EAPOL bss_tx_ring): pause queue
+		 * and return NETDEV_TX_BUSY so the qdisc requeues the skb
+		 * instead of dropping TCP/EAPOL frames.  Barrier + recheck
+		 * prevents a lost wakeup with concurrent NAPI drain.
 		 * Do NOT call napi_schedule() here: TX completion MSI on the
 		 * radio's pinned IRQ CPU owns IRQ_MASK=0x20 + napi_schedule(),
 		 * and scheduling NAPI from an RPS TX CPU hijacks NAPI off the
@@ -243,7 +240,8 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 		 */
 		netif_stop_queue(ndev);
 		smp_mb();
-		if (READ_ONCE(priv->tx_ring.in_use_cnt) <= wake_thresh)
+		if (READ_ONCE(priv->tx_ring.in_use_cnt) <= wake_thresh &&
+		    READ_ONCE(priv->bss_tx_ring.in_use_cnt) < priv->bss_tx_ring.count)
 			netif_wake_queue(ndev);
 		return NETDEV_TX_BUSY;
 	}
@@ -777,7 +775,7 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	wav500_vif_clear_igtk(vif);
 	netif_carrier_off(dev);
 
-	wav500_cac_abort_ndev(priv, dev, true);
+	wav500_cac_abort_ndev(priv, dev, -1, true);
 	wav500_csa_cancel_vif(vif);
 
 	if (!wav500_any_ap_started(priv)) {
@@ -909,7 +907,7 @@ static int wav500_cfg_del_virtual_intf(struct wiphy *wiphy,
 		cancel_scan = true;
 	}
 	spin_unlock_bh(&priv->dp_lock);
-	wav500_cac_abort_ndev(priv, ndev, true);
+	wav500_cac_abort_ndev(priv, ndev, -1, true);
 	if (priv->csa_ndev == ndev)
 		priv->csa_ndev = NULL;
 	wav500_csa_cancel_vif(vif);
@@ -1007,9 +1005,11 @@ static int wav500_cfg_add_key(struct wiphy *wiphy, struct net_device *netdev,
 		    !params->key || params->key_len != 16)
 			return -EINVAL;
 		slot = key_index - 4;
-		if (params->seq && params->seq_len >= 6) {
+		if (params->seq_len) {
 			int i;
 
+			if (!params->seq || params->seq_len < 6)
+				return -EINVAL;
 			for (i = 0; i < 6; i++)
 				ipn |= (u64)params->seq[i] << (8 * i);
 		}
@@ -1728,8 +1728,10 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 		svif = (request->wdev && request->wdev->netdev) ?
 		       netdev_priv(request->wdev->netdev) :
 		       priv->primary_vif;
-		svap = svif ? svif->vap_id : 0;
-		mac = (svif && svif->ndev) ? svif->ndev->dev_addr : priv->mac_addr;
+		if (!svif)
+			return -ENODEV;
+		svap = svif->vap_id;
+		mac = svif->ndev ? svif->ndev->dev_addr : priv->mac_addr;
 
 		if (!priv->pre_activated) {
 			ret = wav500_umi_pre_activate(priv);
@@ -1744,13 +1746,13 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 				return ret;
 		}
 
-		if (!svif || !svif->vap_added) {
+		if (!svif->vap_added) {
 			ret = wav500_umi_vap_db_op(priv, svap, true);
 			if (ret)
 				return ret;
 			added_vap = true;
 		}
-		if (!svif || !svif->vap_activated) {
+		if (!svif->vap_activated) {
 			ret = wav500_umi_activate_ap(priv, svap, mac, "", 0, 100);
 			if (ret)
 				goto err_scan_rollback;
@@ -2222,6 +2224,9 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 	if (params->beacon_after.head_len > 1024 ||
 	    params->beacon_after.tail_len > 1024 - params->beacon_after.head_len)
 		return -EINVAL;
+	if (params->beacon_csa.head_len > 1024 ||
+	    params->beacon_csa.tail_len > 1024 - params->beacon_csa.head_len)
+		return -EINVAL;
 	if (vif->csa_pending)
 		return -EBUSY;
 	if (priv->csa_active) {
@@ -2302,18 +2307,6 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 					    params->beacon_csa.tail,
 					    params->beacon_csa.tail_len);
 		if (ret) {
-			if (vif->beacon_buf && vif->csa_prev_head &&
-			    vif->csa_prev_head_len + vif->csa_prev_tail_len <=
-			    vif->beacon_alloc_len) {
-				memcpy(vif->beacon_buf, vif->csa_prev_head,
-				       vif->csa_prev_head_len);
-				if (vif->csa_prev_tail && vif->csa_prev_tail_len)
-					memcpy((u8 *)vif->beacon_buf +
-					       vif->csa_prev_head_len,
-					       vif->csa_prev_tail,
-					       vif->csa_prev_tail_len);
-				wmb();
-			}
 			wav500_csa_free_vif_beacon(vif);
 			return ret;
 		}
@@ -2400,6 +2393,7 @@ static void wav500_cac_work(struct wiphy *wiphy, struct wiphy_work *work)
 
 static void wav500_cac_abort_ndev(struct wav500_priv *priv,
 				  const struct net_device *match_ndev,
+				  int match_link_id,
 				  bool notify)
 {
 	struct net_device *ndev = NULL;
@@ -2417,7 +2411,9 @@ static void wav500_cac_abort_ndev(struct wav500_priv *priv,
 	 */
 	spin_lock_irqsave(&priv->ind_lock, flags);
 	if (priv->radar_was_cac &&
-	    (!match_ndev || priv->radar_cac_ndev == match_ndev)) {
+	    (!match_ndev || priv->radar_cac_ndev == match_ndev) &&
+	    (match_link_id < 0 ||
+	     priv->radar_cac_link_id == (unsigned int)match_link_id)) {
 		if (priv->radar_chandef.chan) {
 			if (priv->radar_cac_ndev) {
 				was_active = true;
@@ -2438,13 +2434,17 @@ static void wav500_cac_abort_ndev(struct wav500_priv *priv,
 		priv->radar_is_radar = false;
 		priv->radar_pending = false;
 	} else if (match_ndev) {
-		if (priv->radar_cac_ndev == match_ndev)
+		if (priv->radar_cac_ndev == match_ndev &&
+		    (match_link_id < 0 ||
+		     priv->radar_cac_link_id == (unsigned int)match_link_id))
 			priv->radar_cac_ndev = NULL;
 	} else {
 		priv->radar_cac_ndev = NULL;
 	}
 	if (priv->cac_active &&
-	    (!match_ndev || priv->cac_ndev == match_ndev)) {
+	    (!match_ndev || priv->cac_ndev == match_ndev) &&
+	    (match_link_id < 0 ||
+	     priv->cac_link_id == (unsigned int)match_link_id)) {
 		was_active = true;
 		priv->cac_active = false;
 		ndev = priv->cac_ndev;
@@ -2472,7 +2472,7 @@ static void wav500_cac_abort_ndev(struct wav500_priv *priv,
 
 static void wav500_cac_abort(struct wav500_priv *priv, bool notify)
 {
-	wav500_cac_abort_ndev(priv, NULL, notify);
+	wav500_cac_abort_ndev(priv, NULL, -1, notify);
 }
 
 void wav500_radar_work(struct work_struct *w)
@@ -2553,7 +2553,7 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 	if (!chandef || !chandef->chan)
 		return -EINVAL;
 
-	if (priv->scanning || priv->csa_active)
+	if (priv->scanning || priv->csa_active || wav500_any_ap_started(priv))
 		return -EBUSY;
 
 	if (!priv->fw_ready) {
@@ -2760,14 +2760,22 @@ static void wav500_cfg_end_cac(struct wiphy *wiphy, struct net_device *dev,
 {
 	struct wav500_vif *vif = netdev_priv(dev);
 	struct wav500_priv *priv = vif->priv;
+	unsigned long flags;
+	bool cac_still_active;
 
 	/* cfg80211_stop_radar_detection() already notifies NL80211_RADAR_CAC_ABORTED */
-	wav500_cac_abort(priv, false);
+	wav500_cac_abort_ndev(priv, dev, (int)link_id, false);
 	if (dev->ieee80211_ptr &&
 	    link_id < ARRAY_SIZE(dev->ieee80211_ptr->links))
 		dev->ieee80211_ptr->links[link_id].cac_started = false;
-	if (!wav500_any_ap_started(priv) && !priv->scanning &&
-	    !READ_ONCE(priv->test_ap_active) && READ_ONCE(priv->radio_on)) {
+
+	spin_lock_irqsave(&priv->ind_lock, flags);
+	cac_still_active = priv->cac_active;
+	spin_unlock_irqrestore(&priv->ind_lock, flags);
+
+	if (!cac_still_active && !wav500_any_ap_started(priv) &&
+	    !priv->scanning && !READ_ONCE(priv->test_ap_active) &&
+	    READ_ONCE(priv->radio_on)) {
 		wav500_coc_stop(priv);
 		WRITE_ONCE(priv->radio_on, false);
 		priv->op_freq = 0;
