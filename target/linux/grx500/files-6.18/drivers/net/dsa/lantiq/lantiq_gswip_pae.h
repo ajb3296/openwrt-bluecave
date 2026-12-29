@@ -706,8 +706,15 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 		inv.index = new_slot;
 		inv.valid = false;
 		inv.key[5] = new_slot;
-		gswip_pae_rtbl_write(pae->priv, &inv, 6, 13);
-		gswip_pae_free_push_tail(pae, new_slot);
+		if (gswip_pae_rtbl_write(pae->priv, &inv, 6, 13)) {
+			new_n->quarantined = true;
+			pae->stat_quarantined++;
+			dev_warn_ratelimited(pae->priv->dev,
+					     "PAE relocate unwind clear slot %u failed (quarantining slot)\n",
+					     new_slot);
+		} else {
+			gswip_pae_free_push_tail(pae, new_slot);
+		}
 		return err;
 	}
 
@@ -759,10 +766,6 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 	inv.valid = false;
 	inv.key[5] = old_slot;
 	err = gswip_pae_rtbl_write(pae->priv, &inv, 6, 13);
-	if (err)
-		dev_warn_ratelimited(pae->priv->dev,
-				     "PAE relocate clear slot %u failed: %d\n",
-				     old_slot, err);
 
 	old_n->valid = false;
 	old_n->handle = -1;
@@ -771,8 +774,17 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 	old_n->hw_next = old_slot;
 	old_n->chain_prev = -1;
 	old_n->chain_next = -1;
-	gswip_pae_free_push_tail(pae, old_slot);
 	pae->stat_relocs++;
+	if (err) {
+		old_n->quarantined = true;
+		pae->stat_quarantined++;
+		dev_warn_ratelimited(pae->priv->dev,
+				     "PAE relocate clear slot %u failed: %d (quarantining slot)\n",
+				     old_slot, err);
+		return err;
+	}
+
+	gswip_pae_free_push_tail(pae, old_slot);
 	return 0;
 }
 
@@ -813,12 +825,13 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 	 * another bucket, relocate that foreign node first so bucket @hval
 	 * owns its true head slot and never grafts onto another bucket's chain.
 	 */
+	if (!pae->nodes[hval].in_free && pae->nodes[hval].quarantined) {
+		err = -EIO;
+		pae->stat_add_errs++;
+		goto err_unlock;
+	}
+
 	if (!pae->nodes[hval].in_free && pae->nodes[hval].hval != hval) {
-		if (pae->nodes[hval].quarantined) {
-			err = -EIO;
-			pae->stat_add_errs++;
-			goto err_unlock;
-		}
 		err = gswip_pae_relocate_slot(pae, hval);
 		if (err) {
 			pae->stat_add_errs++;
