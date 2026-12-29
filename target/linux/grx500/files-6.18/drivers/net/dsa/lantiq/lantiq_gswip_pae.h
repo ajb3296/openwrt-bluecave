@@ -69,6 +69,8 @@
 #define GSWIP_PFLAG_LSB_WOL			BIT(0)
 
 #define GSWIP_PAE_IP_NONE			0x7FF
+/* Index 0x7FF (2047) is reserved as GSWIP_PAE_IP_NONE sentinel */
+#define GSWIP_PAE_IP_USABLE			(GSWIP_PAE_IP_SIZE - 1)
 
 struct gswip_pae_ip_entry {
 	bool is_ipv6;
@@ -92,6 +94,7 @@ struct gswip_pae_mtu_entry {
 struct gswip_pae_node {
 	bool valid;
 	bool in_free;
+	bool quarantined;
 	s16 handle;
 	u16 hval;
 	u16 hw_next;
@@ -148,6 +151,7 @@ struct gswip_pae {
 	u64 stat_dels;
 	u64 stat_add_errs;
 	u64 stat_relocs;
+	u64 stat_quarantined;
 	u64 stat_hits;
 	u64 stat_bytes;
 
@@ -347,7 +351,7 @@ static int gswip_pae_ip_get_v4(struct gswip_pae *pae, u32 ip4)
 {
 	int i, free_idx = -1, err;
 
-	for (i = 0; i < GSWIP_PAE_IP_SIZE; ) {
+	for (i = 0; i < GSWIP_PAE_IP_USABLE; ) {
 		struct gswip_pae_ip_entry *e = &pae->ip_tbl[i];
 
 		if ((i & 3) == 0 && e->refcnt > 0 && e->is_ipv6) {
@@ -381,7 +385,7 @@ static int gswip_pae_ip_get_v6(struct gswip_pae *pae, const u16 ip6[8])
 {
 	int i, free_idx = -1, err;
 
-	for (i = 0; i < GSWIP_PAE_IP_SIZE; i += 4) {
+	for (i = 0; i + 3 < GSWIP_PAE_IP_USABLE; i += 4) {
 		struct gswip_pae_ip_entry *e = &pae->ip_tbl[i];
 
 		if (e->refcnt > 0 && e->is_ipv6 &&
@@ -413,7 +417,7 @@ static int gswip_pae_ip_get_v6(struct gswip_pae *pae, const u16 ip6[8])
 
 static void gswip_pae_ip_put(struct gswip_pae *pae, u16 idx)
 {
-	if (idx >= GSWIP_PAE_IP_SIZE || !pae->ip_tbl[idx].refcnt)
+	if (idx >= GSWIP_PAE_IP_USABLE || !pae->ip_tbl[idx].refcnt)
 		return;
 	if (--pae->ip_tbl[idx].refcnt == 0) {
 		memset(&pae->ip_tbl[idx], 0, sizeof(pae->ip_tbl[idx]));
@@ -810,6 +814,11 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 	 * owns its true head slot and never grafts onto another bucket's chain.
 	 */
 	if (!pae->nodes[hval].in_free && pae->nodes[hval].hval != hval) {
+		if (pae->nodes[hval].quarantined) {
+			err = -EIO;
+			pae->stat_add_errs++;
+			goto err_unlock;
+		}
 		err = gswip_pae_relocate_slot(pae, hval);
 		if (err) {
 			pae->stat_add_errs++;
@@ -827,7 +836,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 				err = -EEXIST;
 				goto err_unlock;
 			}
-			if (!n->valid && stub < 0)
+			if (!n->valid && !n->quarantined && stub < 0)
 				stub = cur;
 			tail = cur;
 			steps++;
@@ -964,10 +973,14 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		if (err) {
 			pae->nodes[tail].chain_next = -1;
 			pae->nodes[tail].hw_next = tail;
-			/* Invalidate newly written slot */
+			/* Invalidate newly written slot; quarantine if HW clear fails */
 			op.valid = false;
 			op.key[4] = 0;
-			gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+			if (gswip_pae_rtbl_write(pae->priv, &op, 6, 13)) {
+				pae->nodes[slot].quarantined = true;
+				pae->stat_quarantined++;
+				took_free = false;
+			}
 			goto err_slot;
 		}
 	}
@@ -1108,12 +1121,24 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 	op.valid = false;
 	op.key[5] = n->hw_next;
 	err = gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
-	if (err)
+	if (err) {
+		/*
+		 * HW may still hold a live session in this slot referencing its
+		 * IP/MAC/MTU sub-table entries and next pointer. Quarantine the
+		 * slot (leaving it off the free list and keeping its sub-table
+		 * refs pinned) so neither HW nor subsequent allocations corrupt
+		 * each other.
+		 */
 		dev_warn_ratelimited(pae->priv->dev,
-				     "PAE invalidate slot %u failed: %d\n",
+				     "PAE invalidate slot %u failed: %d (quarantining slot)\n",
 				     idx, err);
+		n->quarantined = true;
+		pae->stat_quarantined++;
+		mutex_unlock(&pae->lock);
+		return err;
+	}
 
-	/* Step 2: Release sub-table references */
+	/* Step 2: Release sub-table references (safe now that HW slot is invalid) */
 	gswip_pae_ip_put(pae, n->dst_ip_idx);
 	gswip_pae_ip_put(pae, n->src_ip_idx);
 	if (n->nat_ip_idx != GSWIP_PAE_IP_NONE)
@@ -1126,44 +1151,71 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 	if (idx != hval) {
 		s16 prev = n->chain_prev;
 		s16 next = n->chain_next;
+		bool unlink_ok = true;
 
 		if (prev >= 0) {
 			pae->nodes[prev].chain_next = next;
 			pae->nodes[prev].hw_next = (next >= 0) ? (u16)next : (u16)prev;
 			err = gswip_pae_hw_update_next(pae, prev);
-			if (err)
+			if (err) {
+				/*
+				 * HW prev still points to @idx; revert SW link
+				 * and quarantine @idx so HW chain A->idx->next
+				 * is never overwritten by a new flow.
+				 */
+				pae->nodes[prev].chain_next = idx;
+				pae->nodes[prev].hw_next = idx;
+				n->quarantined = true;
+				pae->stat_quarantined++;
+				unlink_ok = false;
 				dev_warn_ratelimited(pae->priv->dev,
-						     "PAE unlink prev %d failed: %d\n",
-						     prev, err);
+						     "PAE unlink prev %d failed: %d (quarantining slot %u)\n",
+						     prev, err, idx);
+			}
 		}
-		if (next >= 0)
-			pae->nodes[next].chain_prev = prev;
 
-		n->chain_prev = -1;
-		n->chain_next = -1;
-		n->hw_next = idx;
-		err = gswip_pae_hw_update_next(pae, idx);
-		if (err)
-			dev_warn_ratelimited(pae->priv->dev,
-					     "PAE reset next slot %u failed: %d\n",
-					     idx, err);
-		gswip_pae_free_push_tail(pae, idx);
+		if (unlink_ok) {
+			if (next >= 0)
+				pae->nodes[next].chain_prev = prev;
+
+			n->chain_prev = -1;
+			n->chain_next = -1;
+			n->hw_next = idx;
+			err = gswip_pae_hw_update_next(pae, idx);
+			if (err) {
+				n->quarantined = true;
+				pae->stat_quarantined++;
+				dev_warn_ratelimited(pae->priv->dev,
+						     "PAE reset next slot %u failed: %d (quarantining slot)\n",
+						     idx, err);
+			} else {
+				gswip_pae_free_push_tail(pae, idx);
+			}
+		}
 	}
 
-	/* Step 4: If entire bucket is now empty, reclaim head stub as well */
+	/*
+	 * Step 4: If entire bucket is now empty and no quarantined children
+	 * remain chained behind head @hval, reclaim the head stub as well.
+	 */
 	if (pae->bucket_valid_cnt[hval] == 0 && !pae->nodes[hval].in_free &&
-	    pae->nodes[hval].hval == hval) {
+	    !pae->nodes[hval].quarantined && pae->nodes[hval].hval == hval &&
+	    pae->nodes[hval].chain_next < 0) {
 		struct gswip_pae_node *hn = &pae->nodes[hval];
 
 		hn->chain_prev = -1;
 		hn->chain_next = -1;
 		hn->hw_next = hval;
 		err = gswip_pae_hw_update_next(pae, hval);
-		if (err)
+		if (err) {
+			hn->quarantined = true;
+			pae->stat_quarantined++;
 			dev_warn_ratelimited(pae->priv->dev,
-					     "PAE reset head %u failed: %d\n",
+					     "PAE reset head %u failed: %d (quarantining slot)\n",
 					     hval, err);
-		gswip_pae_free_push_tail(pae, hval);
+		} else {
+			gswip_pae_free_push_tail(pae, hval);
+		}
 	}
 
 	mutex_unlock(&pae->lock);
@@ -1442,6 +1494,7 @@ static int gswip_pae_dbg_stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "dels:        %llu\n", pae->stat_dels);
 	seq_printf(s, "add_errs:    %llu\n", pae->stat_add_errs);
 	seq_printf(s, "relocs:      %llu\n", pae->stat_relocs);
+	seq_printf(s, "quarantined: %llu\n", pae->stat_quarantined);
 	seq_printf(s, "hw_hits:     %llu\n", pae->stat_hits);
 	seq_printf(s, "hw_bytes:    %llu\n", pae->stat_bytes);
 	mutex_unlock(&pae->lock);
@@ -1546,100 +1599,6 @@ static int gswip_pae_hw_clear_all(struct gswip_pae *pae)
 	return 0;
 }
 
-static int gswip_xrx500_pae_init(struct gswip_priv *priv,
-				 struct gswip_pae **pae_out)
-{
-	struct gswip_pae *pae;
-	unsigned int i;
-	int err;
-
-	pae = devm_kzalloc(priv->dev, sizeof(*pae), GFP_KERNEL);
-	if (!pae)
-		return -ENOMEM;
-
-	pae->nodes = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
-				  sizeof(*pae->nodes), GFP_KERNEL);
-	pae->bucket_valid_cnt = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
-					     sizeof(*pae->bucket_valid_cnt),
-					     GFP_KERNEL);
-	pae->handle_to_slot = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
-					   sizeof(*pae->handle_to_slot),
-					   GFP_KERNEL);
-	pae->handle_free_next = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
-					     sizeof(*pae->handle_free_next),
-					     GFP_KERNEL);
-	pae->ip_tbl = devm_kcalloc(priv->dev, GSWIP_PAE_IP_SIZE,
-				   sizeof(*pae->ip_tbl), GFP_KERNEL);
-	pae->mac_tbl = devm_kcalloc(priv->dev, GSWIP_PAE_MAC_SIZE,
-				    sizeof(*pae->mac_tbl), GFP_KERNEL);
-	if (!pae->nodes || !pae->bucket_valid_cnt || !pae->handle_to_slot ||
-	    !pae->handle_free_next || !pae->ip_tbl || !pae->mac_tbl)
-		return -ENOMEM;
-
-	pae->priv = priv;
-	mutex_init(&pae->lock);
-
-	pae->free_head = 0;
-	pae->free_tail = GSWIP_PAE_SESS_SIZE - 1;
-	pae->free_cnt = GSWIP_PAE_SESS_SIZE;
-	pae->handle_free_head = 0;
-	for (i = 0; i < GSWIP_PAE_SESS_SIZE; i++) {
-		struct gswip_pae_node *n = &pae->nodes[i];
-
-		n->in_free = true;
-		n->handle = -1;
-		n->hval = i;
-		n->hw_next = i;
-		n->chain_prev = -1;
-		n->chain_next = -1;
-		n->free_prev = (i == 0) ? -1 : (s16)(i - 1);
-		n->free_next = (i == GSWIP_PAE_SESS_SIZE - 1) ? -1 : (s16)(i + 1);
-		pae->handle_to_slot[i] = -1;
-		pae->handle_free_next[i] =
-			(i == GSWIP_PAE_SESS_SIZE - 1) ? -1 : (s16)(i + 1);
-	}
-
-	/* Enable 32-bit byte counter mode for PAE routing sessions */
-	regmap_set_bits(priv->gswip, GSWIP_PCE_GCTRL_1,
-			GSWIP_PAE_PCE_GCTRL_1_RSCNTMD);
-
-	err = gswip_pae_hw_clear_all(pae);
-	if (err) {
-		dev_err(priv->dev, "PAE table clear failed: %d\n", err);
-		return err;
-	}
-
-	err = gswip_pae_program_pce_rules(priv);
-	if (err) {
-		dev_err(priv->dev, "PAE PCE rules init failed: %d\n", err);
-		return err;
-	}
-
-	pae->ready = true;
-	*pae_out = pae;
-
-	pae->dbg_dir = debugfs_create_dir("gswip_pae", NULL);
-	if (!IS_ERR_OR_NULL(pae->dbg_dir)) {
-		debugfs_create_file("stats", 0444, pae->dbg_dir, pae,
-				    &gswip_pae_dbg_stats_fops);
-		debugfs_create_file("sessions", 0444, pae->dbg_dir, pae,
-				    &gswip_pae_dbg_sessions_fops);
-	}
-
-	err = xrx500_cbm_register_pae_ops(&gswip_xrx500_pae_ops, pae);
-	if (err) {
-		dev_warn(priv->dev, "PAE ops registration failed: %d\n", err);
-		debugfs_remove_recursive(pae->dbg_dir);
-		pae->dbg_dir = NULL;
-		pae->ready = false;
-		*pae_out = NULL;
-		return err;
-	}
-
-	dev_info(priv->dev, "GSWIP-R PAE wired HW flow offload ready (4096 sessions)\n");
-	return 0;
-}
-
 static void gswip_pae_pce_flag_clear(struct gswip_priv *priv, u16 idx)
 {
 	int i;
@@ -1708,6 +1667,104 @@ static void gswip_pae_disable_pce_rules(struct gswip_priv *priv)
 	/* Disable 32-bit PAE routing session byte counter mode */
 	regmap_clear_bits(priv->gswip, GSWIP_PCE_GCTRL_1,
 			  GSWIP_PAE_PCE_GCTRL_1_RSCNTMD);
+}
+
+static int gswip_xrx500_pae_init(struct gswip_priv *priv,
+				 struct gswip_pae **pae_out)
+{
+	struct gswip_pae *pae;
+	unsigned int i;
+	int err;
+
+	pae = devm_kzalloc(priv->dev, sizeof(*pae), GFP_KERNEL);
+	if (!pae)
+		return -ENOMEM;
+
+	pae->nodes = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
+				  sizeof(*pae->nodes), GFP_KERNEL);
+	pae->bucket_valid_cnt = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
+					     sizeof(*pae->bucket_valid_cnt),
+					     GFP_KERNEL);
+	pae->handle_to_slot = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
+					   sizeof(*pae->handle_to_slot),
+					   GFP_KERNEL);
+	pae->handle_free_next = devm_kcalloc(priv->dev, GSWIP_PAE_SESS_SIZE,
+					     sizeof(*pae->handle_free_next),
+					     GFP_KERNEL);
+	pae->ip_tbl = devm_kcalloc(priv->dev, GSWIP_PAE_IP_SIZE,
+				   sizeof(*pae->ip_tbl), GFP_KERNEL);
+	pae->mac_tbl = devm_kcalloc(priv->dev, GSWIP_PAE_MAC_SIZE,
+				    sizeof(*pae->mac_tbl), GFP_KERNEL);
+	if (!pae->nodes || !pae->bucket_valid_cnt || !pae->handle_to_slot ||
+	    !pae->handle_free_next || !pae->ip_tbl || !pae->mac_tbl)
+		return -ENOMEM;
+
+	pae->priv = priv;
+	mutex_init(&pae->lock);
+
+	pae->free_head = 0;
+	pae->free_tail = GSWIP_PAE_SESS_SIZE - 1;
+	pae->free_cnt = GSWIP_PAE_SESS_SIZE;
+	pae->handle_free_head = 0;
+	for (i = 0; i < GSWIP_PAE_SESS_SIZE; i++) {
+		struct gswip_pae_node *n = &pae->nodes[i];
+
+		n->in_free = true;
+		n->handle = -1;
+		n->hval = i;
+		n->hw_next = i;
+		n->chain_prev = -1;
+		n->chain_next = -1;
+		n->free_prev = (i == 0) ? -1 : (s16)(i - 1);
+		n->free_next = (i == GSWIP_PAE_SESS_SIZE - 1) ? -1 : (s16)(i + 1);
+		pae->handle_to_slot[i] = -1;
+		pae->handle_free_next[i] =
+			(i == GSWIP_PAE_SESS_SIZE - 1) ? -1 : (s16)(i + 1);
+	}
+
+	/* Enable 32-bit byte counter mode for PAE routing sessions */
+	regmap_set_bits(priv->gswip, GSWIP_PCE_GCTRL_1,
+			GSWIP_PAE_PCE_GCTRL_1_RSCNTMD);
+
+	err = gswip_pae_hw_clear_all(pae);
+	if (err) {
+		dev_err(priv->dev, "PAE table clear failed: %d\n", err);
+		regmap_clear_bits(priv->gswip, GSWIP_PCE_GCTRL_1,
+				  GSWIP_PAE_PCE_GCTRL_1_RSCNTMD);
+		return err;
+	}
+
+	err = gswip_pae_program_pce_rules(priv);
+	if (err) {
+		dev_err(priv->dev, "PAE PCE rules init failed: %d\n", err);
+		gswip_pae_disable_pce_rules(priv);
+		return err;
+	}
+
+	pae->ready = true;
+	*pae_out = pae;
+
+	pae->dbg_dir = debugfs_create_dir("gswip_pae", NULL);
+	if (!IS_ERR_OR_NULL(pae->dbg_dir)) {
+		debugfs_create_file("stats", 0444, pae->dbg_dir, pae,
+				    &gswip_pae_dbg_stats_fops);
+		debugfs_create_file("sessions", 0444, pae->dbg_dir, pae,
+				    &gswip_pae_dbg_sessions_fops);
+	}
+
+	err = xrx500_cbm_register_pae_ops(&gswip_xrx500_pae_ops, pae);
+	if (err) {
+		dev_warn(priv->dev, "PAE ops registration failed: %d\n", err);
+		debugfs_remove_recursive(pae->dbg_dir);
+		pae->dbg_dir = NULL;
+		pae->ready = false;
+		*pae_out = NULL;
+		gswip_pae_disable_pce_rules(priv);
+		return err;
+	}
+
+	dev_info(priv->dev, "GSWIP-R PAE wired HW flow offload ready (4096 sessions)\n");
+	return 0;
 }
 
 static void gswip_xrx500_pae_fini(struct gswip_pae **pae_ptr)

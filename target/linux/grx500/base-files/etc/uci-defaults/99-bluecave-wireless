@@ -9,28 +9,50 @@
 # that untouched factory-default state so config-preserving sysupgrades
 # never overwrite user Wi-Fi settings.
 
+# Never re-run on config-preserving sysupgrades once first-boot defaults have
+# already been evaluated and persisted in /etc/config/wireless.
+[ "$(uci -q get wireless.bluecave_defaults.applied)" = "1" ] && exit 0
+
 if [ ! -s /etc/config/wireless ]; then
 	/sbin/wifi config
 	[ -s /etc/config/wireless ] || exit 0
 fi
 
+found_radio=0
 changed=0
 for r in radio0 radio1; do
 	band="$(uci -q get wireless.$r.band)"
 	[ -n "$band" ] || continue
+	found_radio=1
 
+	case "$band" in
+	2g) stock_chan="1" ;;
+	5g) stock_chan="36" ;;
+	*)  continue ;;
+	esac
+
+	cur_chan="$(uci -q get wireless.$r.channel)"
+	cur_country="$(uci -q get wireless.$r.country)"
 	cur_rdis="$(uci -q get wireless.$r.disabled)"
 	cur_idis="$(uci -q get wireless.default_$r.disabled)"
 	cur_ssid="$(uci -q get wireless.default_$r.ssid)"
 	cur_enc="$(uci -q get wireless.default_$r.encryption)"
+	cur_key="$(uci -q get wireless.default_$r.key)"
+	cur_mode="$(uci -q get wireless.default_$r.mode)"
 
-	# Skip radios already customized by the user (e.g. preserved config or
-	# explicitly disabled radio device): stock wifi config leaves
-	# wireless.$r.disabled unset and sets wireless.default_$r.disabled='1'.
+	# Skip radios with ANY user customization (e.g. preserved config from an
+	# older release before the marker existed, custom channel/country/key,
+	# or explicitly disabled radio device): stock mac80211.uc generates
+	# channel=1/36, empty country/key, unset radio.disabled, mode=ap,
+	# ssid=OpenWrt, encryption=none, and default_radio.disabled='1'.
+	[ "$cur_chan" = "$stock_chan" ] || continue
+	[ -z "$cur_country" ] || continue
 	[ -z "$cur_rdis" ] || continue
 	[ "$cur_idis" = "1" ] || continue
 	[ -z "$cur_ssid" ] || [ "$cur_ssid" = "OpenWrt" ] || continue
 	[ -z "$cur_enc" ] || [ "$cur_enc" = "none" ] || continue
+	[ -z "$cur_key" ] || continue
+	[ -z "$cur_mode" ] || [ "$cur_mode" = "ap" ] || continue
 
 	uci set wireless.$r.channel='auto'
 	uci set wireless.$r.disabled='0'
@@ -46,6 +68,12 @@ for r in radio0 radio1; do
 	uci set wireless.default_$r.disabled='0'
 	changed=1
 done
+
+if [ "$found_radio" = "1" ]; then
+	uci set wireless.bluecave_defaults='defaults'
+	uci set wireless.bluecave_defaults.applied='1'
+	changed=1
+fi
 
 [ "$changed" = "1" ] && uci commit wireless
 exit 0

@@ -382,7 +382,11 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 				synchronize_irq(priv->irq);
 			return ret;
 		}
-		wav500_load_cal(priv);
+		ret = wav500_load_cal(priv);
+		if (ret) {
+			dev_err(dev, "calibration load failed (%d), aborting FW boot\n", ret);
+			goto err_fw_init;
+		}
 		ret = wav500_umi_hw_dep_cfg(priv, priv->xtal_val ? priv->xtal_val : 0x8c);
 		if (ret) {
 			dev_err(dev, "HW_DEP_CFG failed (%d), aborting FW boot\n", ret);
@@ -396,7 +400,11 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 			dev_err(dev, "ProgModel load failed (%d), aborting FW boot\n", ret);
 			goto err_fw_init;
 		}
-		wav500_umi_send_rssi_cal(priv);
+		ret = wav500_umi_send_rssi_cal(priv);
+		if (ret) {
+			dev_err(dev, "RSSI calibration UMI failed (%d), aborting FW boot\n", ret);
+			goto err_fw_init;
+		}
 		if (load_psdb) {
 			ret = wav500_load_psdb(priv);
 			if (ret) {

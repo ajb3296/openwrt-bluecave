@@ -7,7 +7,9 @@ xRX500 datapath drivers:
   fails; unmap and clear pctrl->membase (and free pctrl->ports) on
   allocation failure in hdma_ig192_toe_dma3_reset(); roll back
   previously requested channels if ltq_request_dma() fails mid-loop in
-  hdma_port_enable().
+  hdma_port_enable(); propagate -ETIMEDOUT from dma_chan_off() /
+  ltq_dma_chan_off() and ltq_dma_chan_reset() instead of silently
+  reporting success when DMA_CCTRL_ON/RST fails to clear.
 - cbm.c: clear EQM RX channel descriptors on err_eqm unwind and stop/free
   opened EQM RX DMA channels in cbm_xrx500_remove().
 - xrx500-cbm.c: set *pa = 0 on the force_empty branch of
@@ -15,7 +17,7 @@ xRX500 datapath drivers:
 
 --- a/drivers/net/ethernet/lantiq/dma/hdma.c
 +++ b/drivers/net/ethernet/lantiq/dma/hdma.c
-@@ -942,6 +942,7 @@ static int dma_irq_chip_init(struct dma_
+@@ -942,6 +942,7 @@
  					  &dma_irq_domain_ops, pctrl);
  	if (!domain) {
  		dev_err(pctrl->dev, "Can't create legacy IRQ domain\n");
@@ -23,7 +25,54 @@ xRX500 datapath drivers:
  		return -ENODEV;
  	}
  
-@@ -2177,8 +2178,11 @@ int hdma_ig192_toe_dma3_reset(void)
+@@ -1393,7 +1394,7 @@
+  * (but does not fail) on timeout — silicon may take longer if a long
+  * descriptor is mid-burst.
+  */
+-static void dma_chan_off(struct dmax_chan *pch)
++static int dma_chan_off(struct dmax_chan *pch)
+ {
+ 	u32 reg = 0;
+ 	int i = 10000;
+@@ -1409,10 +1410,13 @@
+ 		i--;
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 
+-	if (i == 0 && (reg & DMA_CCTRL_ON))
++	if (i == 0 && (reg & DMA_CCTRL_ON)) {
+ 		dev_err(pctrl->dev, "%s chan %d off failed\n",
+ 			pctrl->name, pch->nr);
++		return -ETIMEDOUT;
++	}
+ 	pch->onoff = DMA_CH_OFF;
++	return 0;
+ }
+ 
+ int ltq_dma_chan_off(u32 chan)
+@@ -1421,8 +1425,7 @@
+ 
+ 	if (WARN_ON(!pch))
+ 		return -EINVAL;
+-	dma_chan_off(pch);
+-	return 0;
++	return dma_chan_off(pch);
+ }
+ 
+ /*
+@@ -1454,9 +1457,11 @@
+ 	while (i > 0 && ((reg = ltq_dma_r32(pctrl, DMA_CCTRL)) & DMA_CCTRL_RST))
+ 		i--;
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+-	if (i == 0 && (reg & DMA_CCTRL_RST))
++	if (i == 0 && (reg & DMA_CCTRL_RST)) {
+ 		dev_err(pctrl->dev, "%s chan %d reset failed\n",
+ 			pctrl->name, pch->nr);
++		return -ETIMEDOUT;
++	}
+ 	pch->rst = 1;
+ 	/* Re-arm CDBA / CDLEN with the cached descriptor ring base. */
+ 	if (pch->desc_phys && pch->desc_len) {
+@@ -2177,8 +2182,11 @@
  	if (pctrl->port_nrs) {
  		pctrl->ports = kcalloc(pctrl->port_nrs, sizeof(*pport),
  				       GFP_KERNEL);
@@ -36,7 +85,7 @@ xRX500 datapath drivers:
  		pport = &pctrl->ports[0];
  		pport->chan_nrs = pctrl->chans;
  		pport->pid = 0;
-@@ -2192,8 +2196,13 @@ int hdma_ig192_toe_dma3_reset(void)
+@@ -2192,8 +2200,13 @@
  		pport->flush_memcpy = 0;	/* AVM:4298 DMA3/DMA4 */
  		pport->chans = kcalloc(pport->chan_nrs, sizeof(*pch),
  				       GFP_KERNEL);
@@ -51,7 +100,7 @@ xRX500 datapath drivers:
  		for (i = 0; i < pport->chan_nrs; i++) {
  			pch = &pport->chans[i];
  			pch->nr = i;
-@@ -2248,6 +2257,10 @@ int hdma_port_enable(int port_id)
+@@ -2248,6 +2261,10 @@
  		if (ret) {
  			pr_err("hdma_port_enable(%d): ltq_request_dma(%s) failed: %d\n",
  			       port_id, e->label, ret);
@@ -64,7 +113,7 @@ xRX500 datapath drivers:
  
 --- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
 +++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
-@@ -671,6 +671,7 @@ int cbm_xrx500_probe(struct platform_dev
+@@ -671,6 +671,7 @@
  err_eqm:
  	while (--eqm_opened >= 0) {
  		ltq_dma_chan_off((u32)cbm_eqm_rx_chans[eqm_opened].chan);
@@ -72,7 +121,7 @@ xRX500 datapath drivers:
  		ltq_free_dma((u32)cbm_eqm_rx_chans[eqm_opened].chan);
  	}
  err_clk:
-@@ -694,8 +695,16 @@ err:
+@@ -694,8 +695,16 @@
   */
  static void cbm_xrx500_remove(struct platform_device *pdev)
  {
@@ -91,7 +140,7 @@ xRX500 datapath drivers:
  	g_cbm_buff.std_buf_base = NULL;
 --- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
 +++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
-@@ -1310,6 +1310,7 @@ static void *xrx500_cbm_seg_get(struct x
+@@ -1310,6 +1310,7 @@
  
  	if (atomic_add_unless(&priv->force_empty, -1, 0)) {
  		atomic64_inc(&priv->stats.pool_empty);

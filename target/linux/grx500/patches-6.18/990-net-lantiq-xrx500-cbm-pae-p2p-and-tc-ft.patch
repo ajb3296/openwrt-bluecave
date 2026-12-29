@@ -165,7 +165,7 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
  	napi_gro_receive(&rx->napi, skb);
  	return false;
  }
-@@ -2593,37 +2656,266 @@ static void xrx500_cbm_rx_release(struct
+@@ -2593,37 +2656,289 @@ static void xrx500_cbm_rx_release(struct
  	ltq_dma_chan_irq_sync(priv->rx_chan);
  }
  
@@ -346,7 +346,16 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +		goto err_p2p;
 +	ret = ltq_dma_chan_on(priv->rx_chan);
 +	if (ret) {
-+		ltq_dma_chan_off(priv->rx_relay);
++		int off_err = ltq_dma_chan_off(priv->rx_relay);
++
++		if (off_err)
++			off_err = ltq_dma_chan_reset(priv->rx_relay);
++		if (off_err) {
++			netdev_err(priv->ndev,
++				   "P2P relay stop failed (%d) during start unwind; retaining ring\n",
++				   off_err);
++			return ret;
++		}
 +		goto err_p2p;
 +	}
 +
@@ -367,11 +376,25 @@ Enable wired hardware flow offload on the xRX500 CBM conduit driver:
 +
 +static void xrx500_cbm_p2p_stop(struct xrx500_cbm *priv)
 +{
++	int err_rx, err_relay;
++
 +	if (!priv->p2p_active)
 +		return;
 +
-+	ltq_dma_chan_off(priv->rx_chan);
-+	ltq_dma_chan_off(priv->rx_relay);
++	err_rx = ltq_dma_chan_off(priv->rx_chan);
++	err_relay = ltq_dma_chan_off(priv->rx_relay);
++	if (err_rx)
++		err_rx = ltq_dma_chan_reset(priv->rx_chan);
++	if (err_relay)
++		err_relay = ltq_dma_chan_reset(priv->rx_relay);
++	if (err_rx || err_relay) {
++		netdev_err(priv->ndev,
++			   "P2P DMA stop timed out (rx=%d relay=%d); retaining ring to avoid DMA-after-free\n",
++			   err_rx, err_relay);
++		priv->p2p_active = false;
++		return;
++	}
++
 +	ltq_dma_chan_p2p_clear(priv->rx_relay);
 +	ltq_dma_chan_desc_clear(priv->rx_chan);
 +	synchronize_rcu();

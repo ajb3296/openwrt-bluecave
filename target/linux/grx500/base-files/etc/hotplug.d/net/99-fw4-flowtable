@@ -19,7 +19,10 @@ esac
 command -v nft >/dev/null 2>&1 || exit 0
 nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\"" && exit 0
 
-(
+# Spawn an independent sh process (not a POSIX subshell) so $$ expands to the
+# actual background worker PID rather than the short-lived parent hotplug PID.
+sh -c '
+	INTERFACE="$1"
 	if_lock="/var/run/fw4-flowtable-${INTERFACE}.lock"
 	rl_lock="/var/run/fw4-flowtable-reload.lock"
 	rl_held=0
@@ -42,7 +45,8 @@ nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\"" && exit 0
 	}
 
 	release_lock() {
-		rm -rf "$1" 2>/dev/null
+		local dir="$1"
+		[ "$(cat "$dir/pid" 2>/dev/null)" = "$$" ] && rm -rf "$dir" 2>/dev/null
 	}
 
 	acquire_lock "$if_lock" || exit 0
@@ -51,7 +55,7 @@ nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\"" && exit 0
 		release_lock "$if_lock"
 	}
 	trap cleanup EXIT
-	trap 'exit 1' INT TERM HUP
+	trap "exit 1" INT TERM HUP
 
 	i=0
 	while [ "$i" -lt 24 ]; do
@@ -74,4 +78,4 @@ nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\"" && exit 0
 	fi
 	release_lock "$rl_lock"
 	rl_held=0
-) >/dev/null 2>&1 &
+' _ "$INTERFACE" >/dev/null 2>&1 &

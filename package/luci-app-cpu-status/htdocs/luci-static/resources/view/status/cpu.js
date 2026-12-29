@@ -274,6 +274,7 @@ return view.extend({
 	pollData() {
 		poll.add(L.bind(function() {
 			return this.getCPUData().then(L.bind(function(datasets) {
+				this.buildCPUTabs(datasets);
 
 				for(let gi = 0; gi < this.graphPolls.length; gi++) {
 					let ctx = this.graphPolls[gi];
@@ -398,26 +399,23 @@ return view.extend({
 		}, this), this.pollInterval);
 	},
 
-	load() {
-		return Promise.all([
-			this.loadSVG(L.resource('svg/cpu.svg')),
-			this.getCPUData(),
-		]);
-	},
+	buildCPUTabs(cpus) {
+		if(!this.tabsEl || !this.svgTemplate || !cpus) {
+			return;
+		};
 
-	render(data) {
-		let svg  = data[0];
-		let cpus = data[1];
-		let map  = E('div', { 'class': 'cbi-map', 'id': 'map' });
-		let tabs = E('div');
-		map.append(tabs);
+		let known = new Set(this.graphPolls.map(ctx => ctx.cpu_num));
+		let newCPUs = Object.values(cpus).filter(c => c && !known.has(c.num));
+		if(newCPUs.length === 0) {
+			return;
+		};
 
-		for(let i of Object.values(cpus)) {
+		for(let i of newCPUs) {
 			let cpu_num  = i.num;
 			let cpu_name = (Number(i.name) >= 0 ) ? `${_('CPU')} ${i.name}` : _('Total');
-			let csvg     = svg.cloneNode(true);
+			let csvg     = this.svgTemplate.cloneNode(true);
 
-			tabs.append(E('div', { 'class': 'cbi-section', 'data-tab': cpu_num, 'data-tab-title': cpu_name }, [
+			this.tabsEl.append(E('div', { 'class': 'cbi-section', 'data-tab': cpu_num, 'data-tab-title': cpu_name }, [
 				csvg,
 				E('div', { 'class': 'right' }, E('small', { 'data-graph': 'scale' }, '-')),
 				E('br'),
@@ -498,7 +496,29 @@ return view.extend({
 			);
 		};
 
-		ui.tabs.initTabGroup(tabs.childNodes);
+		let tabNodes = Array.from(this.tabsEl.children).filter(el => el.hasAttribute('data-tab'));
+		if(tabNodes.length > 0) {
+			ui.tabs.initTabGroup(tabNodes);
+		};
+	},
+
+	load() {
+		return Promise.all([
+			this.loadSVG(L.resource('svg/cpu.svg')),
+			this.getCPUData(),
+		]);
+	},
+
+	render(data) {
+		let svg  = data[0];
+		let cpus = data[1];
+		let map  = E('div', { 'class': 'cbi-map', 'id': 'map' });
+		let tabs = E('div');
+		map.append(tabs);
+
+		this.svgTemplate = svg;
+		this.tabsEl      = tabs;
+		this.buildCPUTabs(cpus);
 		this.pollData();
 
 		return  E([], [

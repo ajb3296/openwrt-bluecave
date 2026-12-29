@@ -129,6 +129,10 @@ return baseclass.extend({
 
 	tempHot        : 95,
 
+	pollCount      : 0,
+
+	rescanInterval : 10,
+
 	tempOverheat   : 105,
 
 	sensorsData    : null,
@@ -428,10 +432,10 @@ return baseclass.extend({
 
 	load() {
 		this.restoreSettingsFromLocalStorage();
-		if(this.sensorsData) {
-			return (this.sensorsPath.length > 0) ?
-				L.resolveDefault(this.callTempData(this.sensorsPath), null) :
-					Promise.resolve(null);
+		this.pollCount++;
+		if(this.sensorsData && this.sensorsPath && this.sensorsPath.length > 0 &&
+		   (this.pollCount % this.rescanInterval) !== 0) {
+			return L.resolveDefault(this.callTempData(this.sensorsPath), null);
 		} else {
 			return L.resolveDefault(this.callSensors(), null);
 		};
@@ -439,11 +443,13 @@ return baseclass.extend({
 
 	render(data) {
 		if(data) {
-			if(!this.sensorsData) {
+			if(data.sensors) {
 				this.sensorsData = data.sensors;
 				this.sensorsPath = data.temp ? Object.keys(data.temp) : [];
 			};
-			this.tempData = data.temp;
+			if(data.temp) {
+				this.tempData = data.temp;
+			};
 		};
 
 		if(!this.sensorsData || !this.tempData) {

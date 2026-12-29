@@ -82,6 +82,16 @@ return view.extend({
 
 	graphPolls    : [],
 
+	pollCount     : 0,
+
+	rescanInterval: 10,
+
+	svgTemplate   : null,
+
+	mapEl         : null,
+
+	tabsEl        : null,
+
 	callSensors   : rpc.declare({
 		object: 'luci.temp-status',
 		method: 'getSensors',
@@ -163,6 +173,12 @@ return view.extend({
 										temp_hot,
 										temp_overheat,
 										tpoints,
+									};
+								} else {
+									let temp_array = this.tempSources[path].temp;
+									temp_array.push([ new Date().getTime(), (temp === undefined || temp === null) ? NaN : temp ]);
+									if(temp_array.length > this.tempBufferSize) {
+										temp_array.shift();
 									};
 								};
 							};
@@ -284,9 +300,135 @@ return view.extend({
 		});
 	},
 
+	buildSensorTabs(tsources) {
+		if(!this.mapEl || !this.svgTemplate || !tsources) {
+			return;
+		};
+
+		let known = new Set(this.graphPolls.map(ctx => ctx.tpath));
+		let newSources = Object.values(tsources).filter(
+			s => s && s.name && s.path && !known.has(s.path));
+
+		if(newSources.length === 0) {
+			return;
+		};
+
+		if(!this.tabsEl) {
+			this.mapEl.innerHTML = '';
+			this.tabsEl = E('div');
+			this.mapEl.append(this.tabsEl);
+		};
+
+		for(let i of newSources) {
+			let tsource_name     = i.name;
+			let tsource_path     = i.path;
+			let tsource_hot      = i.temp_hot;
+			let tsource_overheat = i.temp_overheat;
+			let tsource_tpoints  = i.tpoints;
+
+			let csvg            = this.svgTemplate.cloneNode(true);
+			let tpoints_section = null;
+
+			if(tsource_tpoints) {
+				tpoints_section   = E('div', { 'class': 'cbi-section-node' })
+				let tpoints_table = E('table', { 'class': 'table' });
+				tpoints_section.append(tpoints_table);
+
+				for(let tp of Object.values(tsource_tpoints)) {
+					tpoints_table.append(
+						E('tr', { 'class': 'tr' }, [
+							E('td', { 'class': 'td left' }, tp.type),
+							E('td', { 'class': 'td left' }, this.formatTemp(tp.temp) + ' °C' ),
+						])
+					);
+				};
+			};
+
+			this.tabsEl.append(E('div', { 'class': 'cbi-section', 'data-tab': tsource_path, 'data-tab-title': tsource_name }, [
+				csvg,
+				E('div', { 'class': 'right' }, E('small', { 'data-graph': 'scale' }, '-')),
+				E('br'),
+				E('table', { 'class': 'table', 'style': 'width:100%;table-layout:fixed' }, [
+					E('tr', { 'class': 'tr' }, [
+						E('td', { 'class': 'td right top' }, E('strong', { 'class': 'graph_legend temp' }, _('Temperature') + ':')),
+						E('td', { 'class': 'td', 'data-graph': 'temp_cur' }, '-'),
+
+						E('td', { 'class': 'td right top' }, E('strong', {}, _('Minimum:'))),
+						E('td', { 'class': 'td', 'data-graph': 'temp_min' }, '-'),
+
+						E('td', { 'class': 'td right top' }, E('strong', {}, _('Average:'))),
+						E('td', { 'class': 'td', 'data-graph': 'temp_avg' }, '-'),
+
+						E('td', { 'class': 'td right top' }, E('strong', {}, _('Peak:'))),
+						E('td', { 'class': 'td', 'data-graph': 'temp_peak' }, '-'),
+					]),
+					(!isNaN(tsource_hot) ?
+						E('tr', { 'class': 'tr' }, [
+							E('td', { 'class': 'td right top' }, E('strong', { 'class': 'graph_legend hot' }, _('Hot:'))),
+							E('td', { 'class': 'td', 'data-graph': 'temp_hot' }, tsource_hot + ' °C'),
+
+							E('td', { 'class': 'td right top' }),
+							E('td', { 'class': 'td right top' }),
+							E('td', { 'class': 'td right top' }),
+							E('td', { 'class': 'td right top' }),
+							E('td', { 'class': 'td right top' }),
+							E('td', { 'class': 'td right top' }),
+						]) : ''
+					),
+					(!isNaN(tsource_overheat) ?
+						E('tr', { 'class': 'tr' }, [
+							E('td', { 'class': 'td right top' }, E('strong', { 'class': 'graph_legend overheat' }, _('Overheat:'))),
+							E('td', { 'class': 'td', 'data-graph': 'temp_overheat' }, tsource_overheat + ' °C'),
+
+							E('td', { 'class': 'td right top' }),
+							E('td', { 'class': 'td right top' }),
+							E('td', { 'class': 'td right top' }),
+							E('td', { 'class': 'td right top' }),
+							E('td', { 'class': 'td right top' }),
+							E('td', { 'class': 'td right top' }),
+						]) : ''
+					),
+				]),
+				E('br'),
+				tpoints_section || '',
+				E('br'),
+			]));
+
+			this.updateGraph(
+				tsource_path,
+				csvg,
+				{ 't1': 120, 't2': 180, 'incr': 60 },
+				[ { 'line': 'temp_line' } ],
+				(svg, info) => {
+					let G = svg.firstElementChild, tab = svg.parentNode;
+
+					G.getElementById('label_25').firstChild.data = '%d °C'.format(info.label_25);
+					G.getElementById('label_50').firstChild.data = '%d °C'.format(info.label_50);
+					G.getElementById('label_75').firstChild.data = '%d °C'.format(info.label_75);
+
+					tab.querySelector('[data-graph="scale"]').firstChild.data = _('(%d minute window, %d second interval)').format(info.timeframe, info.interval);
+
+					dom.content(tab.querySelector('[data-graph="temp_cur"]'), (info.line_current[0] != null && !isNaN(info.line_current[0])) ? (info.line_current[0] + ' °C') : '-');
+					dom.content(tab.querySelector('[data-graph="temp_min"]'), !isNaN(info.line_min[0]) ? (info.line_min[0] + ' °C') : '-');
+					dom.content(tab.querySelector('[data-graph="temp_avg"]'), !isNaN(info.line_average[0]) ? (info.line_average[0] + ' °C') : '-');
+					dom.content(tab.querySelector('[data-graph="temp_peak"]'), !isNaN(info.line_peak[0]) ? (info.line_peak[0] + ' °C') : '-');
+				}
+			);
+		};
+
+		let tabNodes = Array.from(this.tabsEl.children).filter(el => el.hasAttribute('data-tab'));
+		if(tabNodes.length > 0) {
+			ui.tabs.initTabGroup(tabNodes);
+		};
+	},
+
 	pollData() {
 		poll.add(L.bind(function() {
-			return this.getTempData().then(L.bind(function(datasets) {
+			this.pollCount++;
+			let req = (this.sensorsPath.length === 0 || (this.pollCount % this.rescanInterval) === 0) ?
+				this.getSensorsData() : this.getTempData();
+			return req.then(L.bind(function(datasets) {
+				this.buildSensorTabs(datasets);
 				for(let gi = 0; gi < this.graphPolls.length; gi++) {
 					let ctx = this.graphPolls[gi];
 
@@ -372,13 +514,14 @@ return view.extend({
 						ctx.timestamp = last_timestamp;
 					};
 
-					let size = Math.floor(Math.log2(info.peak));
-					let div  = Math.pow(2, size - (size % 10));
-
-					if(y_peaks) {
+					if(isNaN(info.peak) || info.peak <= 0) {
+						info.peak = y_peaks ? y_peaks.t1 : 100;
+					} else if(y_peaks) {
 						info.peak = (info.peak > y_peaks.t2) ? y_peaks.t2 + y_peaks.incr :
 							((info.peak > y_peaks.t1) ? y_peaks.t1 + y_peaks.incr : y_peaks.t1);
 					} else {
+						let size  = Math.floor(Math.log2(info.peak));
+						let div   = Math.pow(2, size - (size % 10));
 						let mult  = info.peak / div;
 						    mult  = (mult < 5) ? 2 : ((mult < 50) ? 10 : ((mult < 500) ? 100 : 1000));
 						info.peak = info.peak + (mult * div) - (info.peak % (mult * div));
@@ -386,30 +529,69 @@ return view.extend({
 
 					data_scale = ctx.height / info.peak;
 
-					/* plot data */
+					/* plot data: break path on missing (NaN) samples while keeping 0 °C plotted */
 					for(let i = 0, di = 0; di < lines.length; di++) {
 						if(lines[di] == null) {
 							continue;
 						};
 
 						let el = ctx.svg.firstElementChild.getElementById(lines[di].line);
-						let pt = '0,' + ctx.height;
-						let y  = 0;
-
 						if(!el) {
 							continue;
 						};
 
-						for(let j = 0; j < values[i].length; j++) {
-							let x = j * ctx.step;
+						let vals = values[i];
+						let dParts = [];
+						let j = 0;
+						while(j < vals.length) {
+							if(vals[j] == null || isNaN(vals[j])) {
+								j++;
+								continue;
+							};
 
-							y  = ctx.height - Math.floor(values[i][j] * data_scale);
-							y  = isNaN(y) ? ctx.height + 1 : y;
-							pt += ` ${x},${y}`;
+							let start = j;
+							while(j < vals.length && vals[j] != null && !isNaN(vals[j])) {
+								j++;
+							};
+							let end = j - 1;
+							let xStart = start * ctx.step;
+							let seg = `M ${xStart},${ctx.height}`;
+							let lastY = ctx.height;
+
+							for(let k = start; k <= end; k++) {
+								let x = k * ctx.step;
+								let y = ctx.height - Math.floor(vals[k] * data_scale);
+								y = Math.max(0, Math.min(ctx.height, y));
+								seg += ` L ${x},${y}`;
+								lastY = y;
+							};
+
+							let xEnd = (end === vals.length - 1) ? ctx.width :
+								((start === end) ? Math.min(ctx.width, xStart + 1) : (end * ctx.step));
+							if(xEnd !== end * ctx.step) {
+								seg += ` L ${xEnd},${lastY}`;
+							};
+							seg += ` L ${xEnd},${ctx.height}`;
+							dParts.push(seg);
 						};
 
-						pt += ` ${ctx.width},${y} ${ctx.width},${ctx.height}`;
-						el.setAttribute('points', pt);
+						if(el.tagName && el.tagName.toLowerCase() === 'path') {
+							el.setAttribute('d', dParts.join(' '));
+						} else {
+							let pt = '0,' + ctx.height;
+							let y  = ctx.height;
+							for(let k = 0; k < vals.length; k++) {
+								let x = k * ctx.step;
+								if(vals[k] != null && !isNaN(vals[k])) {
+									y = Math.max(0, Math.min(ctx.height, ctx.height - Math.floor(vals[k] * data_scale)));
+								} else {
+									y = ctx.height + 1;
+								};
+								pt += ` ${x},${y}`;
+							};
+							pt += ` ${ctx.width},${y} ${ctx.width},${ctx.height}`;
+							el.setAttribute('points', pt);
+						};
 
 						i++;
 					};
@@ -454,6 +636,10 @@ return view.extend({
 		let tsources = data[1];
 		let map      = E('div', { 'class': 'cbi-map', 'id': 'map' });
 
+		this.svgTemplate = svg;
+		this.mapEl       = map;
+		this.tabsEl      = null;
+
 		if(!tsources || Object.keys(tsources).length == 0) {
 			map.append(E('div', { 'class': 'cbi-section' },
 				E('div', { 'class': 'cbi-section-node' },
@@ -463,113 +649,10 @@ return view.extend({
 				)
 			));
 		} else {
-			let tabs = E('div');
-			map.append(tabs);
-
-			for(let i of Object.values(tsources)) {
-				let tsource_name     = i.name;
-				let tsource_path     = i.path;
-				let tsource_hot      = i.temp_hot;
-				let tsource_overheat = i.temp_overheat;
-				let tsource_tpoints  = i.tpoints;
-
-				if(!tsource_name || !tsource_path) {
-					continue;
-				};
-
-				let csvg            = svg.cloneNode(true);
-				let tpoints_section = null;
-
-				if(tsource_tpoints) {
-					tpoints_section   = E('div', { 'class': 'cbi-section-node' })
-					let tpoints_table = E('table', { 'class': 'table' });
-					tpoints_section.append(tpoints_table);
-
-					for(let i of Object.values(tsource_tpoints)) {
-						tpoints_table.append(
-							E('tr', { 'class': 'tr' }, [
-								E('td', { 'class': 'td left' }, i.type),
-								E('td', { 'class': 'td left' }, this.formatTemp(i.temp) + ' °C' ),
-							])
-						);
-					};
-				};
-
-				tabs.append(E('div', { 'class': 'cbi-section', 'data-tab': tsource_path, 'data-tab-title': tsource_name }, [
-					csvg,
-					E('div', { 'class': 'right' }, E('small', { 'data-graph': 'scale' }, '-')),
-					E('br'),
-					E('table', { 'class': 'table', 'style': 'width:100%;table-layout:fixed' }, [
-						E('tr', { 'class': 'tr' }, [
-							E('td', { 'class': 'td right top' }, E('strong', { 'class': 'graph_legend temp' }, _('Temperature') + ':')),
-							E('td', { 'class': 'td', 'data-graph': 'temp_cur' }, '-'),
-
-							E('td', { 'class': 'td right top' }, E('strong', {}, _('Minimum:'))),
-							E('td', { 'class': 'td', 'data-graph': 'temp_min' }, '-'),
-
-							E('td', { 'class': 'td right top' }, E('strong', {}, _('Average:'))),
-							E('td', { 'class': 'td', 'data-graph': 'temp_avg' }, '-'),
-
-							E('td', { 'class': 'td right top' }, E('strong', {}, _('Peak:'))),
-							E('td', { 'class': 'td', 'data-graph': 'temp_peak' }, '-'),
-						]),
-						(!isNaN(tsource_hot) ?
-							E('tr', { 'class': 'tr' }, [
-								E('td', { 'class': 'td right top' }, E('strong', { 'class': 'graph_legend hot' }, _('Hot:'))),
-								E('td', { 'class': 'td', 'data-graph': 'temp_hot' }, tsource_hot + ' °C'),
-
-								E('td', { 'class': 'td right top' }),
-								E('td', { 'class': 'td right top' }),
-								E('td', { 'class': 'td right top' }),
-								E('td', { 'class': 'td right top' }),
-								E('td', { 'class': 'td right top' }),
-								E('td', { 'class': 'td right top' }),
-							]) : ''
-						),
-						(!isNaN(tsource_overheat) ?
-							E('tr', { 'class': 'tr' }, [
-								E('td', { 'class': 'td right top' }, E('strong', { 'class': 'graph_legend overheat' }, _('Overheat:'))),
-								E('td', { 'class': 'td', 'data-graph': 'temp_overheat' }, tsource_overheat + ' °C'),
-
-								E('td', { 'class': 'td right top' }),
-								E('td', { 'class': 'td right top' }),
-								E('td', { 'class': 'td right top' }),
-								E('td', { 'class': 'td right top' }),
-								E('td', { 'class': 'td right top' }),
-								E('td', { 'class': 'td right top' }),
-							]) : ''
-						),
-					]),
-					E('br'),
-					tpoints_section || '',
-					E('br'),
-				]));
-
-				this.updateGraph(
-					tsource_path,
-					csvg,
-					{ 't1': 120, 't2': 180, 'incr': 60 },
-					[ { 'line': 'temp_line' } ],
-					(svg, info) => {
-						let G = svg.firstElementChild, tab = svg.parentNode;
-
-						G.getElementById('label_25').firstChild.data = '%d °C'.format(info.label_25);
-						G.getElementById('label_50').firstChild.data = '%d °C'.format(info.label_50);
-						G.getElementById('label_75').firstChild.data = '%d °C'.format(info.label_75);
-
-						tab.querySelector('[data-graph="scale"]').firstChild.data = _('(%d minute window, %d second interval)').format(info.timeframe, info.interval);
-
-						dom.content(tab.querySelector('[data-graph="temp_cur"]'), (info.line_current[0] != null && !isNaN(info.line_current[0])) ? (info.line_current[0] + ' °C') : '-');
-						dom.content(tab.querySelector('[data-graph="temp_min"]'), !isNaN(info.line_min[0]) ? (info.line_min[0] + ' °C') : '-');
-						dom.content(tab.querySelector('[data-graph="temp_avg"]'), !isNaN(info.line_average[0]) ? (info.line_average[0] + ' °C') : '-');
-						dom.content(tab.querySelector('[data-graph="temp_peak"]'), !isNaN(info.line_peak[0]) ? (info.line_peak[0] + ' °C') : '-');
-					}
-				);
-			};
-
-			ui.tabs.initTabGroup(tabs.childNodes);
-			this.pollData();
+			this.buildSensorTabs(tsources);
 		};
+
+		this.pollData();
 
 		return  E([], [
 			E('h2', _('Temperature')),

@@ -70,29 +70,42 @@ You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUS
    ```sh
    mkdir -p /tmp/owrt && tar -xf /tmp/sysupgrade.bin -C /tmp/owrt
    ```
-3. Check the currently active bank (`grep -o 'active_bank=[AB]' /proc/cmdline`) and verify `fw_setenv` is available.
-   - Below assumes `active_bank=A` (flashing OpenWrt to inactive **Bank B**; if `active_bank=B`, swap `kernelB`/`rootfsB` → `kernelA`/`rootfsA` and use `update_chk=3` instead of `1`):
+3. Verify the extracted image, active bank, and `fw_setenv`/`fw_printenv` **before** deleting any UBI volumes.
+   - The script below assumes `active_bank=A` (flashing OpenWrt to inactive **Bank B**; if `active_bank=B`, swap `kernelB`/`rootfsB` → `kernelA`/`rootfsA`, change the guard to `active_bank=B`, and use `update_chk=3` instead of `1`):
    ```sh
+   set -e
+   KFILE=/tmp/owrt/sysupgrade-asus_blue-cave/kernel
+   RFILE=/tmp/owrt/sysupgrade-asus_blue-cave/root
+
+   # Pre-flight checks (abort before modifying UBI)
+   [ -s "$KFILE" ] && [ -s "$RFILE" ]
+   grep -qw 'active_bank=A' /proc/cmdline
+   command -v fw_setenv >/dev/null 2>&1 && command -v fw_printenv >/dev/null 2>&1
+   fw_printenv update_chk >/dev/null
+
    # Free inactive Bank B volumes (leaves Bank A stock firmware untouched)
    ubirmvol /dev/ubi0 -N rootfsB 2>/dev/null || true
    ubirmvol /dev/ubi0 -N rootfs 2>/dev/null || true
    ubirmvol /dev/ubi0 -N rootfs_data 2>/dev/null || true
    ubirmvol /dev/ubi0 -N kernelB 2>/dev/null || true
 
-   KFILE=/tmp/owrt/sysupgrade-asus_blue-cave/kernel
-   RFILE=/tmp/owrt/sysupgrade-asus_blue-cave/root
+   KSIZE=$(wc -c < "$KFILE")
+   RSIZE=$(wc -c < "$RFILE")
+   LEB=$(cat /sys/class/ubi/ubi0/eraseblock_size)
+   AVAIL=$(cat /sys/class/ubi/ubi0/avail_eraseblocks)
+   NEED=$(( (KSIZE + LEB - 1) / LEB + (RSIZE + LEB - 1) / LEB + 18 ))
+   [ "$AVAIL" -ge "$NEED" ] || { echo "Not enough UBI space ($AVAIL < $NEED LEBs)"; exit 1; }
 
-   ubimkvol /dev/ubi0 -N kernelB -s "$(wc -c < "$KFILE")"
+   ubimkvol /dev/ubi0 -N kernelB -s "$KSIZE"
    KDEV=$(grep -l '^kernelB$' /sys/class/ubi/ubi0_*/name | sed 's|.*/\(ubi0_[0-9]*\)/name|\1|')
-   ubiupdatevol "/dev/$KDEV" "$KFILE"
+   [ -n "$KDEV" ] && ubiupdatevol "/dev/$KDEV" "$KFILE"
 
-   ubimkvol /dev/ubi0 -N rootfsB -s "$(wc -c < "$RFILE")"
+   ubimkvol /dev/ubi0 -N rootfsB -s "$RSIZE"
    RDEV=$(grep -l '^rootfsB$' /sys/class/ubi/ubi0_*/name | sed 's|.*/\(ubi0_[0-9]*\)/name|\1|')
-   ubiupdatevol "/dev/$RDEV" "$RFILE"
+   [ -n "$RDEV" ] && ubiupdatevol "/dev/$RDEV" "$RFILE"
 
    # Reserve ~20 MiB (160 LEBs) free so future A/B bank upgrades never need to
    # delete rootfs_data; otherwise use -m to allocate all remaining LEBs.
-   LEB=$(cat /sys/class/ubi/ubi0/eraseblock_size)
    AVAIL=$(cat /sys/class/ubi/ubi0/avail_eraseblocks)
    if [ "$AVAIL" -gt 224 ]; then
        ubimkvol /dev/ubi0 -N rootfs_data -s "$(( (AVAIL - 160) * LEB ))"
@@ -100,10 +113,12 @@ You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUS
        ubimkvol /dev/ubi0 -N rootfs_data -m
    fi
    ```
-4. Set U-Boot `loadaddr=0x82000000` (required because the uncompressed Linux 6.18 kernel exceeds the 8 MiB gap from stock `0x80800000`) and arm a **one-shot trial boot** of Bank B:
+4. Set U-Boot `loadaddr=0x82000000` (required because the uncompressed Linux 6.18 kernel exceeds the 8 MiB gap from stock `0x80800000`), arm a **one-shot trial boot** of Bank B, and verify the saved values before rebooting:
    ```sh
-   fw_setenv loadaddr 0x82000000
-   fw_setenv update_chk 1
+   fw_setenv loadaddr 0x82000000 && \
+   fw_setenv update_chk 1 && \
+   [ "$(fw_printenv -n loadaddr)" = "0x82000000" ] && \
+   [ "$(fw_printenv -n update_chk)" = "1" ] && \
    reboot
    ```
    > **Safety note**: `update_chk=1` tries Bank B once and automatically resets to Bank A on failure. If your stock ASUSWRT lacks `fw_setenv`, use **Option B (UART + TFTP)** below to set `loadaddr=0x82000000`.

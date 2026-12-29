@@ -384,19 +384,29 @@ static int wav500_apply_chan_tpc(struct wav500_priv *priv, u32 freq,
 	ret = wav500_umi_set_tpc_config(priv, pwr_dbm);
 	if (ret)
 		return ret;
-	return wav500_umi_set_tpc_gen5(priv, ch);
+	ret = wav500_umi_set_tpc_gen5(priv, ch);
+	if (ret)
+		priv->cur_txpower_dbm = 0;
+	return ret;
 }
 
-static void wav500_restore_chan_tpc(struct wav500_priv *priv, u32 prev_freq)
+static int wav500_restore_chan_tpc(struct wav500_priv *priv, u32 prev_freq)
 {
 	struct ieee80211_channel *ch_obj;
-	int pwr_dbm;
+	int pwr_dbm, ret;
 
 	if (!prev_freq || !priv->fw_ready || !READ_ONCE(priv->radio_on))
-		return;
+		return 0;
 	ch_obj = ieee80211_get_channel(priv->wiphy, prev_freq);
 	pwr_dbm = (ch_obj && ch_obj->max_power > 0) ? ch_obj->max_power : 20;
-	wav500_apply_chan_tpc(priv, prev_freq, pwr_dbm);
+	ret = wav500_apply_chan_tpc(priv, prev_freq, pwr_dbm);
+	if (ret) {
+		dev_err(&priv->pdev->dev,
+			"failed to restore TPC for %uMHz (%ddBm): %d; invalidating cur_txpower_dbm\n",
+			prev_freq, pwr_dbm, ret);
+		priv->cur_txpower_dbm = 0;
+	}
+	return ret;
 }
 
 static void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
@@ -635,6 +645,7 @@ err_rollback:
 		priv->op_freq = 0;
 		priv->op_width = 0;
 		priv->op_cf1 = 0;
+		priv->cur_txpower_dbm = 0;
 		if (priv->fw_ready) {
 			if (priv->radar_enabled)
 				wav500_umi_enable_radar(priv, false);
@@ -642,8 +653,10 @@ err_rollback:
 		}
 	} else if ((changed_chan || changed_tpc) && prev_op_freq &&
 		   priv->fw_ready && READ_ONCE(priv->radio_on)) {
-		if (changed_tpc)
-			wav500_restore_chan_tpc(priv, prev_op_freq);
+		if (changed_tpc && wav500_restore_chan_tpc(priv, prev_op_freq))
+			dev_warn(&priv->pdev->dev,
+				 "rollback: TPC restore for %uMHz failed\n",
+				 prev_op_freq);
 		if (changed_chan) {
 			if (wav500_umi_set_chan(priv, prev_op_freq,
 						prev_op_width,
@@ -1993,8 +2006,11 @@ err_csa_rollback:
 		bool chan_ok = !changed_chan;
 
 		if (changed_tpc && prev_op_freq && priv->fw_ready &&
-		    READ_ONCE(priv->radio_on))
-			wav500_restore_chan_tpc(priv, prev_op_freq);
+		    READ_ONCE(priv->radio_on) &&
+		    wav500_restore_chan_tpc(priv, prev_op_freq))
+			dev_warn(&priv->pdev->dev,
+				 "csa rollback: TPC restore for %uMHz failed\n",
+				 prev_op_freq);
 		if (changed_chan && prev_op_freq && priv->fw_ready &&
 		    READ_ONCE(priv->radio_on)) {
 			if (wav500_umi_set_chan(priv, prev_op_freq,
@@ -2538,6 +2554,7 @@ err_cac_rollback:
 		priv->op_freq = 0;
 		priv->op_width = 0;
 		priv->op_cf1 = 0;
+		priv->cur_txpower_dbm = 0;
 		if (priv->fw_ready) {
 			if (priv->radar_enabled)
 				wav500_umi_enable_radar(priv, false);
@@ -2545,8 +2562,10 @@ err_cac_rollback:
 		}
 	} else if ((changed_chan || changed_tpc) && prev_op_freq &&
 		   priv->fw_ready && READ_ONCE(priv->radio_on)) {
-		if (changed_tpc)
-			wav500_restore_chan_tpc(priv, prev_op_freq);
+		if (changed_tpc && wav500_restore_chan_tpc(priv, prev_op_freq))
+			dev_warn(&priv->pdev->dev,
+				 "rollback: TPC restore for %uMHz failed\n",
+				 prev_op_freq);
 		if (changed_chan) {
 			if (wav500_umi_set_chan(priv, prev_op_freq,
 						prev_op_width,

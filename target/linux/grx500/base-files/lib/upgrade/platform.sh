@@ -40,15 +40,32 @@ platform_check_image() {
 	case "$board" in
 	asus,blue-cave)
 		local cmd="$(identify_if_gzip "$1")cat"
-		local control_length
+		local board_dir="sysupgrade-$(echo "$board" | tr ',' '_')"
+		local control_length kernel_length rootfs_length rootfs_type
 
-		control_length="$( ($cmd < "$1" | tar xOf - "sysupgrade-${board//,/_}/CONTROL" | wc -c) 2>/dev/null )"
+		control_length="$( ($cmd < "$1" | tar xOf - "$board_dir/CONTROL" | wc -c) 2>/dev/null )"
 		[ -n "$control_length" ] && [ "$control_length" != "0" ] || {
 			echo "invalid sysupgrade tar archive"
 			return 1
 		}
 		nand_verify_if_gzip_file "$1" "$cmd" || return 1
 		nand_verify_tar_file "$1" "$cmd" || return 1
+
+		kernel_length="$( ($cmd < "$1" | tar xOf - "$board_dir/kernel" | wc -c) 2>/dev/null )"
+		[ -n "$kernel_length" ] && [ "$kernel_length" != "0" ] || {
+			echo "sysupgrade archive missing kernel image"
+			return 1
+		}
+		rootfs_length="$( ($cmd < "$1" | tar xOf - "$board_dir/root" | wc -c) 2>/dev/null )"
+		[ -n "$rootfs_length" ] && [ "$rootfs_length" != "0" ] || {
+			echo "sysupgrade archive missing rootfs image"
+			return 1
+		}
+		rootfs_type="$(identify_tar "$1" "$cmd" "$board_dir/root")"
+		if [ "$rootfs_type" = "ubifs" ]; then
+			echo "unsupported ubifs rootfs in sysupgrade archive"
+			return 1
+		fi
 		return 0
 		;;
 	*)
@@ -96,55 +113,87 @@ bluecave_create_rootfs_data() {
 	ubimkvol "/dev/$ubidev" -N rootfs_data -m
 }
 
+bluecave_vol_lebs() {
+	local ubidev="$1"
+	local name="$2"
+	local vol lebs
+
+	vol="$(nand_find_volume "$ubidev" "$name")"
+	[ -n "$vol" ] || { echo 0; return 0; }
+	lebs="$(cat "/sys/class/ubi/$vol/reserved_ebs" 2>/dev/null)"
+	echo "${lebs:-0}"
+}
+
 bluecave_prepare_ubi() {
 	local ubidev="$1"
 	local rootfs_length="$2"
 	local kernel_length="$3"
-	local leb_size avail_lebs need_lebs min_data_lebs data_vol data_lebs rootfsa_vol rootfsa_bytes
-
-	bluecave_rm_vol "$ubidev" "$CI_KERNPART" || return 1
-	bluecave_rm_vol "$ubidev" "$CI_ROOTPART" || return 1
-
-	# Safe one-time migration from legacy single-"rootfs" layout without ever
-	# deleting the currently mounted bank's rootfs:
-	# - Bank A -> B: if legacy "rootfs" is present and dead stock "rootfsA"
-	#   (>16 MiB) occupies the UBI pool, reclaim "rootfsA" so B fits cleanly.
-	# - Bank B -> A: once Bank B uses "rootfsB", reclaim legacy "rootfs".
-	if [ "$CI_ROOTPART" = "rootfsB" ] &&
-	   [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
-		rootfsa_vol="$(nand_find_volume "$ubidev" rootfsA)"
-		if [ -n "$rootfsa_vol" ]; then
-			rootfsa_bytes="$(cat "/sys/class/ubi/$rootfsa_vol/data_bytes" 2>/dev/null)"
-			if [ -n "$rootfsa_bytes" ] && [ "$rootfsa_bytes" -gt 16777216 ]; then
-				bluecave_rm_vol "$ubidev" rootfsA || return 1
-			fi
-		fi
-	elif [ "$CI_ROOTPART" = "rootfsA" ] &&
-	     [ -n "$(nand_find_volume "$ubidev" rootfsB)" ]; then
-		bluecave_rm_vol "$ubidev" rootfs || return 1
-	fi
+	local leb_size avail_lebs need_lebs min_data_lebs
+	local reclaim_lebs data_lebs legacy_rootfsa=0 legacy_rootfs=0
+	local rootfsa_vol rootfsa_bytes
 
 	leb_size="$(cat "/sys/class/ubi/$ubidev/eraseblock_size" 2>/dev/null)"
 	avail_lebs="$(cat "/sys/class/ubi/$ubidev/avail_eraseblocks" 2>/dev/null)"
-	[ -n "$leb_size" ] && [ -n "$avail_lebs" ] || return 1
+	[ -n "$leb_size" ] && [ "$leb_size" -gt 0 ] && [ -n "$avail_lebs" ] || return 1
 
 	need_lebs=$(( (kernel_length + leb_size - 1) / leb_size + \
 		      (rootfs_length + leb_size - 1) / leb_size + 2 ))
 	# Reserve at least 16 LEBs (~2 MiB) so a usable UBIFS rootfs_data
 	# volume can always be created after flashing.
 	min_data_lebs=16
-	if [ "$avail_lebs" -lt "$((need_lebs + min_data_lebs))" ]; then
-		data_vol="$(nand_find_volume "$ubidev" rootfs_data)"
-		if [ -z "$data_vol" ]; then
-			echo "Not enough UBI space (${avail_lebs} < ${need_lebs}+${min_data_lebs} LEBs)"
+
+	# Account for inactive-bank volumes (and any one-time legacy layout
+	# volume) that will be reclaimed BEFORE modifying anything on UBI, so
+	# an oversized image never deletes the existing standby bank.
+	reclaim_lebs=$(( $(bluecave_vol_lebs "$ubidev" "$CI_KERNPART") + \
+			 $(bluecave_vol_lebs "$ubidev" "$CI_ROOTPART") ))
+	if [ "$CI_ROOTPART" = "rootfsB" ] &&
+	   [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
+		rootfsa_vol="$(nand_find_volume "$ubidev" rootfsA)"
+		if [ -n "$rootfsa_vol" ]; then
+			rootfsa_bytes="$(cat "/sys/class/ubi/$rootfsa_vol/data_bytes" 2>/dev/null)"
+			if [ -n "$rootfsa_bytes" ] && [ "$rootfsa_bytes" -gt 16777216 ]; then
+				legacy_rootfsa=1
+				reclaim_lebs=$((reclaim_lebs + $(bluecave_vol_lebs "$ubidev" rootfsA)))
+			fi
+		fi
+	elif [ "$CI_ROOTPART" = "rootfsA" ] &&
+	     [ -n "$(nand_find_volume "$ubidev" rootfsB)" ] &&
+	     [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
+		legacy_rootfs=1
+		reclaim_lebs=$((reclaim_lebs + $(bluecave_vol_lebs "$ubidev" rootfs)))
+	fi
+	data_lebs="$(bluecave_vol_lebs "$ubidev" rootfs_data)"
+
+	if [ "$((avail_lebs + reclaim_lebs + data_lebs))" -lt "$((need_lebs + min_data_lebs))" ]; then
+		echo "Not enough UBI space (${avail_lebs}+${reclaim_lebs}+${data_lebs} < ${need_lebs}+${min_data_lebs} LEBs)"
+		return 1
+	fi
+
+	# Now safe to replace the inactive bank volumes.
+	vols_touched=1
+	bluecave_rm_vol "$ubidev" "$CI_KERNPART" || return 1
+	bluecave_rm_vol "$ubidev" "$CI_ROOTPART" || return 1
+	if [ "$legacy_rootfsa" = "1" ]; then
+		bluecave_rm_vol "$ubidev" rootfsA || return 1
+	elif [ "$legacy_rootfs" = "1" ]; then
+		bluecave_rm_vol "$ubidev" rootfs || return 1
+	fi
+
+	avail_lebs="$(cat "/sys/class/ubi/$ubidev/avail_eraseblocks" 2>/dev/null)"
+	[ -n "$avail_lebs" ] || return 1
+
+	# Only reclaim rootfs_data BEFORE fw_setenv if the new kernel+rootfs
+	# cannot physically fit alongside the existing rootfs_data (e.g. legacy
+	# -m rootfs_data layout). When avail_lebs >= need_lebs, keep rootfs_data
+	# intact until after fw_setenv succeeds; bluecave_reset_rootfs_data()
+	# will recreate it from avail_lebs + data_lebs - need_lebs >= min_data_lebs.
+	if [ "$avail_lebs" -lt "$need_lebs" ]; then
+		if [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
+			echo "Not enough free UBI space (${avail_lebs} < ${need_lebs} LEBs)"
 			return 1
 		fi
-		data_lebs="$(cat "/sys/class/ubi/$data_vol/reserved_ebs" 2>/dev/null)"
-		[ -n "$data_lebs" ] || data_lebs=0
-		if [ "$((avail_lebs + data_lebs))" -lt "$((need_lebs + min_data_lebs))" ]; then
-			echo "Not enough UBI space even after reclaiming rootfs_data (${avail_lebs}+${data_lebs} < ${need_lebs}+${min_data_lebs} LEBs)"
-			return 1
-		fi
+		echo "Reclaiming oversized rootfs_data before flashing (${avail_lebs} < ${need_lebs} LEBs)"
 		ubirmvol "/dev/$ubidev" -N rootfs_data || return 1
 	fi
 
@@ -239,24 +288,30 @@ platform_do_upgrade() {
 		# Write kernel + rootfs to the INACTIVE bank first, arm stock U-Boot
 		# update_chk BEFORE wiping shared rootfs_data so a fw_setenv failure
 		# never discards the active bank's overlay, then recreate rootfs_data
-		# and restore config. If reset/restore fails, revert update_chk back
-		# to the active bank and recover rootfs_data.
-		local next_chk old_chk
+		# and restore config. Refuse to touch the inactive bank unless the
+		# currently running bank is already committed in U-Boot (A->0, B->2),
+		# so a trial-booted system can never overwrite U-Boot's fallback bank.
+		local next_chk expected_chk old_chk cur_chk
 		old_chk="$(fw_printenv -n update_chk 2>/dev/null)"
 		if [ "$bank" = "B" ]; then
 			CI_KERNPART="kernelA"
 			CI_ROOTPART="rootfsA"
+			expected_chk=2
 			next_chk=3
-			[ -n "$old_chk" ] || old_chk=2
 		else
 			CI_KERNPART="kernelB"
 			CI_ROOTPART="rootfsB"
+			expected_chk=0
 			next_chk=1
-			[ -n "$old_chk" ] || old_chk=0
+		fi
+
+		if [ "$old_chk" != "$expected_chk" ]; then
+			echo "Active bank $bank is not committed in U-Boot (update_chk='${old_chk}', expected '${expected_chk}'); aborting upgrade to protect fallback bank"
+			nand_do_upgrade_failed
 		fi
 
 		local ubidev="$(nand_find_ubi "$CI_UBIPART")"
-		local bank_armed=0 reset_done=0
+		local bank_armed=0 reset_done=0 vols_touched=0 revert_ok=1
 		if bluecave_upgrade_tar "$1" "$cmd" &&
 		   fw_setenv update_chk "$next_chk"; then
 			bank_armed=1
@@ -270,15 +325,25 @@ platform_do_upgrade() {
 			fi
 		fi
 
-		# Upgrade failed: revert bank switch if already armed, drop any
-		# partial inactive volumes, and ensure rootfs_data exists with
-		# config restored for the active bank.
+		# Upgrade failed: revert bank switch if already armed, and ONLY
+		# remove the newly written inactive volumes if we modified them
+		# AND verified that U-Boot update_chk points back to the active
+		# bank (never delete volumes of a selectable boot target).
 		if [ "$bank_armed" = "1" ]; then
-			fw_setenv update_chk "$old_chk"
+			revert_ok=0
+			if fw_setenv update_chk "$expected_chk"; then
+				cur_chk="$(fw_printenv -n update_chk 2>/dev/null)"
+				[ "$cur_chk" = "$expected_chk" ] && revert_ok=1
+			fi
+			if [ "$revert_ok" != "1" ]; then
+				echo "CRITICAL: failed to revert update_chk to ${expected_chk}; keeping ${CI_KERNPART}/${CI_ROOTPART} intact"
+			fi
 		fi
 		if [ -n "$ubidev" ]; then
-			bluecave_rm_vol "$ubidev" "$CI_KERNPART"
-			bluecave_rm_vol "$ubidev" "$CI_ROOTPART"
+			if [ "$vols_touched" = "1" ] && [ "$revert_ok" = "1" ]; then
+				bluecave_rm_vol "$ubidev" "$CI_KERNPART"
+				bluecave_rm_vol "$ubidev" "$CI_ROOTPART"
+			fi
 			if [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
 				bluecave_create_rootfs_data "$ubidev" && \
 					nand_do_restore_config

@@ -509,6 +509,14 @@ static int xrx500_pae_ft_stats_locked(struct flow_cls_offload *f)
 
 	if (st.hit || st.bytes) {
 		f->stats.bytes += st.bytes;
+		/*
+		 * Silicon constraint (GSWIP-R PAE): each routing session has a
+		 * single 32-bit hardware counter selected by PCE_GCTRL_1.RSCNTMD
+		 * (1 = byte mode, 0 = packet mode); the silicon cannot count
+		 * bytes and packets simultaneously. With byte mode active,
+		 * estimate packets from exact hardware byte delta so flowtable
+		 * aging and accounting see non-zero packet activity.
+		 */
 		f->stats.pkts += st.bytes ? max_t(u64, 1, div_u64(st.bytes + 1399, 1400)) : 1;
 		f->stats.lastused = jiffies;
 	}
