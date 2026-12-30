@@ -366,10 +366,14 @@ return view.extend({
 				tpoints_section.append(tpoints_table);
 
 				for(let tp of Object.values(tsource_tpoints)) {
+					let t = this.formatTemp(tp.temp);
+					if(isNaN(t)) {
+						continue;
+					};
 					tpoints_table.append(
 						E('tr', { 'class': 'tr' }, [
 							E('td', { 'class': 'td left' }, [ tp.type ]),
-							E('td', { 'class': 'td left' }, this.formatTemp(tp.temp) + ' °C' ),
+							E('td', { 'class': 'td left' }, t + ' °C' ),
 						])
 					);
 				};

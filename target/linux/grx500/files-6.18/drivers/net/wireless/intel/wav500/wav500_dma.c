@@ -1206,6 +1206,18 @@ int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
 /* Return 1 if delivered via CBM zero-copy, 0 to fall back to copy path,
  * or negative errno if the frame was already accounted/dropped.
  */
+static inline __be16 wav500_eth_inner_proto(const u8 *data, size_t len)
+{
+	__be16 proto = get_unaligned((const __be16 *)(data + 2 * ETH_ALEN));
+	size_t off = 2 * ETH_ALEN;
+
+	while (eth_type_vlan(proto) && len >= off + 6) {
+		off += 4;
+		proto = get_unaligned((const __be16 *)(data + off));
+	}
+	return proto;
+}
+
 static int wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 				     u8 hw_vap_id, u8 hw_sid,
 				     void *seg_va, u32 seg_pa, u16 seg_gen,
@@ -1224,7 +1236,7 @@ static int wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 	    SKB_WITH_OVERHEAD(XRX500_CBM_ZC_SEG_SIZE))
 		return 0;
 
-	proto = get_unaligned((const __be16 *)(data + 2 * ETH_ALEN));
+	proto = wav500_eth_inner_proto(data, len);
 	vap_id = wav500_sta_touch_rx(priv, hw_vap_id, hw_sid, (u32)len, proto,
 				     &authorized);
 	vif = wav500_vif_by_vap_strict(priv, hw_vap_id);
@@ -1274,7 +1286,7 @@ static int wav500_deliver_eth_zc(struct wav500_priv *priv,
 	if (len <= WAV500_RX_HDR_COPY || len > WAV500_RX_BUF_SIZE)
 		return 0;
 
-	proto = get_unaligned((const __be16 *)(data + 2 * ETH_ALEN));
+	proto = wav500_eth_inner_proto(data, len);
 	vap_id = wav500_sta_touch_rx(priv, hw_vap_id, hw_sid, (u32)len, proto,
 				     &authorized);
 	vif = wav500_vif_by_vap_strict(priv, hw_vap_id);
@@ -1347,7 +1359,7 @@ static void wav500_deliver_eth_frame(struct wav500_priv *priv,
 	if (len < ETH_HLEN || len > WAV500_RX_BUF_SIZE)
 		return;
 
-	proto = get_unaligned((const __be16 *)(data + 2 * ETH_ALEN));
+	proto = wav500_eth_inner_proto(data, len);
 	vap_id = wav500_sta_touch_rx(priv, hw_vap_id, hw_sid, (u32)len, proto,
 				     &authorized);
 	vif = wav500_vif_by_vap_strict(priv, hw_vap_id);

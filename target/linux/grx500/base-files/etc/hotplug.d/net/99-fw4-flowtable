@@ -51,6 +51,6 @@ sh -c '
 	done
 
 	if ! nft list flowtables 2>/dev/null | grep -Fq "\"$INTERFACE\""; then
-		/etc/init.d/firewall reload >/dev/null 2>&1
+		/etc/init.d/firewall reload 8>&- 9>&- >/dev/null 2>&1
 	fi
 ' _ "$INTERFACE" </dev/null >/dev/null 2>&1 &

@@ -265,7 +265,8 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 
 		netif_stop_queue(ndev);
 		smp_mb();
-		if (READ_ONCE(priv->tx_ring.in_use_cnt) <= wake_thresh)
+		if (READ_ONCE(priv->tx_ring.in_use_cnt) <= wake_thresh &&
+		    READ_ONCE(priv->bss_tx_ring.in_use_cnt) < priv->bss_tx_ring.count)
 			netif_wake_queue(ndev);
 	}
 	return NETDEV_TX_OK;

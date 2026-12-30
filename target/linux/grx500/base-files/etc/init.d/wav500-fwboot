@@ -45,7 +45,7 @@ extract_caldata() {
 		for f in cal_wlan0.bin cal_wlan1.bin; do
 			cal_valid "/lib/firmware/wav500/$f" && continue
 			src="$(find "$tmp" -type f -name "$f" 2>/dev/null | head -n 1)"
-			if [ -n "$src" ] && [ -s "$src" ]; then
+			if [ -n "$src" ] && cal_valid "$src"; then
 				if ! (cp "$src" "/lib/firmware/wav500/${f}.tmp.$$" && \
 				      chmod 0644 "/lib/firmware/wav500/${f}.tmp.$$" && \
 				      mv "/lib/firmware/wav500/${f}.tmp.$$" "/lib/firmware/wav500/$f"); then
@@ -53,7 +53,7 @@ extract_caldata() {
 				fi
 				rm -f "/lib/firmware/wav500/${f}.tmp.$$"
 			else
-				logger -t wav500-fwboot "caldata $f not found in /dev/${mtd}ro"
+				logger -t wav500-fwboot "caldata $f missing or truncated in /dev/${mtd}ro"
 			fi
 		done
 

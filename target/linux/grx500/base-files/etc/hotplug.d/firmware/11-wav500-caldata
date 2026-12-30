@@ -35,7 +35,8 @@ if [ -n "$inner" ] && [ -s "$inner" ]; then
 fi
 
 src="$(find "$tmp" -type f -name "$cal_file" 2>/dev/null | head -n 1)"
-if [ -n "$src" ] && [ -s "$src" ]; then
+if [ -n "$src" ] &&
+   [ "$(wc -c < "$src" 2>/dev/null || echo 0)" -ge 128 ]; then
 	cp "$src" "/lib/firmware/${FIRMWARE}.tmp.$$" && \
 	chmod 0644 "/lib/firmware/${FIRMWARE}.tmp.$$" && \
 	mv "/lib/firmware/${FIRMWARE}.tmp.$$" "/lib/firmware/$FIRMWARE"
@@ -43,7 +44,7 @@ if [ -n "$src" ] && [ -s "$src" ]; then
 	rm -f "/lib/firmware/${FIRMWARE}.tmp.$$"
 	[ "$rc" -eq 0 ] || logger -t wav500-caldata "failed to install $FIRMWARE (rc=$rc)"
 else
-	logger -t wav500-caldata "missing $cal_file in calibration partition /dev/${mtd}ro"
+	logger -t wav500-caldata "missing or truncated $cal_file in calibration partition /dev/${mtd}ro"
 	rc=1
 fi
 
