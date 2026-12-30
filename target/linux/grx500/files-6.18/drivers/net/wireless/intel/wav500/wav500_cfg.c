@@ -480,6 +480,16 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	bool changed_chan = false;
 	bool radar_detected = false;
 
+	u16 req_bcn = settings->beacon_interval ?: 100;
+	u16 req_dtim = settings->dtim_period ?: 2;
+
+	if (vif->vap_activated && !vif->ap_started &&
+	    (vif->activated_bcn_int != req_bcn ||
+	     vif->activated_dtim != req_dtim)) {
+		ret = wav500_umi_teardown_vap(priv, vif->vap_id);
+		if (ret)
+			return ret;
+	}
 	if (!vif->vap_added) {
 		ret = wav500_umi_vap_db_op(priv, vif->vap_id, true);
 		if (ret)
@@ -489,7 +499,7 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	if (!vif->vap_activated) {
 		ret = wav500_umi_activate_ap(priv, vif->vap_id, dev->dev_addr,
 					     settings->ssid, settings->ssid_len,
-					     settings->beacon_interval ?: 100);
+					     req_bcn, req_dtim);
 		if (ret)
 			goto err_rollback;
 		activated_vap = true;
@@ -1481,7 +1491,7 @@ static int wav500_cfg_dump_station(struct wiphy *wiphy, struct net_device *dev,
 static int wav500_cfg_set_wiphy_params(struct wiphy *wiphy, int radio_idx,
 				       u32 changed)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 static void wav500_cfg_update_mgmt_frame_reg(struct wiphy *wiphy,
@@ -1600,6 +1610,8 @@ static int wav500_cfg_dump_survey(struct wiphy *wiphy, struct net_device *dev,
 	return 0;
 }
 
+static void wav500_halt_ap_vif(struct wav500_priv *priv, struct wav500_vif *vif);
+
 static void wav500_scan_finish(struct wav500_priv *priv, bool aborted)
 {
 	struct cfg80211_scan_request *req;
@@ -1627,12 +1639,29 @@ static void wav500_scan_finish(struct wav500_priv *priv, bool aborted)
 
 	if ((wav500_any_ap_started(priv) || READ_ONCE(priv->test_ap_active)) &&
 	    priv->op_freq && READ_ONCE(priv->radio_on) && priv->fw_ready) {
-		if (wav500_umi_set_chan(priv, priv->op_freq, priv->op_width,
-					priv->op_cf1)) {
-			priv->op_freq = 0;
-			priv->op_width = 0;
-			priv->op_cf1 = 0;
+		int ret = wav500_umi_set_chan(priv, priv->op_freq,
+					      priv->op_width, priv->op_cf1);
+
+		if (ret) {
+			msleep(20);
+			ret = wav500_umi_set_chan(priv, priv->op_freq,
+						  priv->op_width,
+						  priv->op_cf1);
+		}
+		if (ret) {
+			int v;
+
+			dev_err(&priv->pdev->dev,
+				"scan: failed to return to op_freq=%uMHz (%d); aborting scan and halting active APs\n",
+				priv->op_freq, ret);
+			info.aborted = true;
 			WRITE_ONCE(priv->scan_offchan, false);
+			for (v = 0; v < WAV500_MAX_VAPS; v++) {
+				struct wav500_vif *vif = priv->vifs[v];
+
+				if (vif && vif->ap_started)
+					wav500_halt_ap_vif(priv, vif);
+			}
 		}
 	} else {
 		if (!wav500_any_ap_started(priv) && !priv->cac_active &&
@@ -1766,7 +1795,7 @@ static int wav500_cfg_scan(struct wiphy *wiphy,
 			added_vap = true;
 		}
 		if (!svif->vap_activated) {
-			ret = wav500_umi_activate_ap(priv, svap, mac, "", 0, 100);
+			ret = wav500_umi_activate_ap(priv, svap, mac, "", 0, 100, 2);
 			if (ret)
 				goto err_scan_rollback;
 			activated_vap = true;
@@ -1949,6 +1978,47 @@ static void wav500_halt_ap_vif(struct wav500_priv *priv, struct wav500_vif *vif)
 		dev_warn(&priv->pdev->dev,
 			 "csa halt: VAP %u firmware teardown incomplete: %d\n",
 			 vif->vap_id, td_ret);
+
+	/* Notify cfg80211 asynchronously so kernel AP state matches firmware
+	 * and subsequent start_ap() does not fail with -EALREADY.
+	 */
+	cfg80211_stop_iface(priv->wiphy, &vif->wdev, GFP_KERNEL);
+}
+
+static void wav500_csa_rollback_armed_vifs(struct wav500_priv *priv)
+{
+	int v;
+
+	if (priv->fw_ready && READ_ONCE(priv->radio_on)) {
+		for (v = 0; v < WAV500_MAX_VAPS; v++) {
+			struct wav500_vif *ovif = priv->vifs[v];
+			int r;
+
+			if (!ovif || !ovif->csa_pending || !ovif->ap_started ||
+			    !ovif->csa_prev_head || !ovif->csa_prev_head_len)
+				continue;
+			r = wav500_umi_set_beacon(priv, ovif->vap_id,
+						  ovif->csa_prev_head,
+						  ovif->csa_prev_head_len,
+						  ovif->csa_prev_tail,
+						  ovif->csa_prev_tail_len);
+			if (r) {
+				msleep(20);
+				r = wav500_umi_set_beacon(priv, ovif->vap_id,
+							  ovif->csa_prev_head,
+							  ovif->csa_prev_head_len,
+							  ovif->csa_prev_tail,
+							  ovif->csa_prev_tail_len);
+			}
+			if (r) {
+				dev_err(&priv->pdev->dev,
+					"csa abort: vap=%u restore pre-CSA beacon failed (%d); halting VAP\n",
+					ovif->vap_id, r);
+				wav500_halt_ap_vif(priv, ovif);
+			}
+		}
+	}
+	wav500_csa_cancel(priv);
 }
 
 static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
@@ -1975,6 +2045,20 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 		priv->csa_ndev = NULL;
 		wav500_csa_free_beacon(priv);
 		return;
+	}
+
+	/* Ensure every active AP VAP on this radio armed CSA before switching
+	 * the shared radio channel; otherwise abort and restore all beacons.
+	 */
+	for (v = 0; v < WAV500_MAX_VAPS; v++) {
+		struct wav500_vif *vif = priv->vifs[v];
+
+		if (vif && vif->ap_started && !vif->csa_pending) {
+			dev_err(&priv->pdev->dev,
+				"csa: active vap=%u did not arm CSA; rolling back\n",
+				vif->vap_id);
+			goto err_csa_rollback;
+		}
 	}
 
 	freq = chandef.chan->center_freq;
@@ -2257,8 +2341,11 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 	    vif->beacon_tail_len <= vif->beacon_alloc_len - vif->beacon_head_len) {
 		prev_head = kmemdup(vif->beacon_buf, vif->beacon_head_len,
 				    GFP_KERNEL);
-		if (!prev_head)
+		if (!prev_head) {
+			if (join_existing)
+				wav500_csa_rollback_armed_vifs(priv);
 			return -ENOMEM;
+		}
 		prev_head_len = vif->beacon_head_len;
 		if (vif->beacon_tail_len) {
 			prev_tail = kmemdup((u8 *)vif->beacon_buf +
@@ -2266,6 +2353,8 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 					    vif->beacon_tail_len, GFP_KERNEL);
 			if (!prev_tail) {
 				kfree(prev_head);
+				if (join_existing)
+					wav500_csa_rollback_armed_vifs(priv);
 				return -ENOMEM;
 			}
 			prev_tail_len = vif->beacon_tail_len;
@@ -2278,6 +2367,8 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 		if (!after_head) {
 			kfree(prev_head);
 			kfree(prev_tail);
+			if (join_existing)
+				wav500_csa_rollback_armed_vifs(priv);
 			return -ENOMEM;
 		}
 		after_head_len = params->beacon_after.head_len;
@@ -2290,6 +2381,8 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 			kfree(prev_head);
 			kfree(prev_tail);
 			kfree(after_head);
+			if (join_existing)
+				wav500_csa_rollback_armed_vifs(priv);
 			return -ENOMEM;
 		}
 		after_tail_len = params->beacon_after.tail_len;
@@ -2321,6 +2414,8 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 					    params->beacon_csa.tail_len);
 		if (ret) {
 			wav500_csa_free_vif_beacon(vif);
+			if (join_existing)
+				wav500_csa_rollback_armed_vifs(priv);
 			return ret;
 		}
 	}
@@ -2659,7 +2754,7 @@ static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
 		}
 		if (!vif->vap_activated) {
 			ret = wav500_umi_activate_ap(priv, vif->vap_id,
-						     dev->dev_addr, "", 0, 100);
+						     dev->dev_addr, "", 0, 100, 2);
 			if (ret)
 				goto err_cac_rollback;
 			activated_vap = true;

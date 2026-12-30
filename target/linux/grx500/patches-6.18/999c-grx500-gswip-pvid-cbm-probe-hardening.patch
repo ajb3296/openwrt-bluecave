@@ -1,0 +1,299 @@
+From: ASUS Blue Cave OpenWrt <dev@bluecave.local>
+Subject: [PATCH] net: dsa: lantiq_gswip: track per-port PVID; cbm/hdma: propagate TX init errors
+
+1. GSWIP common (`lantiq_gswip.h`, `lantiq_gswip_common.c`):
+   `gswip_port_commit_pvid()` previously queried `br_vlan_get_pvid(br, &pvid)`,
+   which returns the bridge device's own PVID rather than the individual port's
+   PVID. Because Linux notifies switchdev before committing port VLAN state,
+   track each port's PVID and valid bit directly from `gswip_vlan_add()` /
+   `gswip_vlan_remove()` and clear it on `gswip_port_bridge_leave()`.
+   `gswip_port_commit_pvid()` then selects each port's own Active VLAN slot
+   when VLAN filtering is enabled, or falls back to `GSWIP_VLAN_UNAWARE_PVID`
+   when VLAN filtering is disabled.
+
+2. HDMA & CBM (`lantiq_dmax.h`, `hdma.c`, `cbm.c`):
+   - Add `hdma_port_disable()` so previously enabled CBM dequeue ports can be
+     cleanly torn down on probe failure or driver remove.
+   - Propagate `hdma_port_enable()` errors in `cbm_xrx500_probe()` instead of
+     only logging a warning and continuing to populate conduit netdevs with an
+     uninitialized TX DMA path.
+   - Guard `ltq_dma_chan_desc_clear()` and `ltq_free_dma()` in `cbm.c` error
+     and remove paths so channels are only freed once stopped or reset.
+
+Signed-off-by: ASUS Blue Cave OpenWrt <dev@bluecave.local>
+---
+--- a/drivers/net/dsa/lantiq/lantiq_gswip.h
++++ b/drivers/net/dsa/lantiq/lantiq_gswip.h
+@@ -380,6 +380,8 @@ struct gswip_priv {
+ 	struct device *dev;
+ 	struct regmap *rcu_regmap;
+ 	struct gswip_vlan vlans[64];
++	u16 port_pvid[GSWIP_MAX_PORTS];
++	u32 port_pvid_valid;
+ 	int num_gphy_fw;
+ 	struct gswip_gphy_fw *gphy_fw;
+ 	struct mutex pce_table_lock;
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -690,21 +690,29 @@ static void gswip_port_commit_pvid(struc
+ 
+ 	if (br) {
+ 		u16 pvid = GSWIP_VLAN_UNAWARE_PVID;
++		bool have_pvid = true;
+ 
+-		if (br_vlan_enabled(br))
+-			br_vlan_get_pvid(br, &pvid);
++		if (br_vlan_enabled(br)) {
++			if (port >= 0 && port < GSWIP_MAX_PORTS &&
++			    (priv->port_pvid_valid & BIT(port)))
++				pvid = priv->port_pvid[port];
++			else
++				have_pvid = false;
++		}
+ 
+ 		/* VLAN-aware bridge ports with no PVID will use Active VLAN
+ 		 * index 0. The expectation is that this drops all untagged and
+ 		 * VID-0 tagged ingress traffic.
+ 		 */
+ 		idx = 0;
+-		for (int i = gswip_vlan_bridge_start(priv);
+-		     i < ARRAY_SIZE(priv->vlans); i++) {
+-			if (priv->vlans[i].bridge == br &&
+-			    priv->vlans[i].vid == pvid) {
+-				idx = i;
+-				break;
++		if (have_pvid) {
++			for (int i = gswip_vlan_bridge_start(priv);
++			     i < ARRAY_SIZE(priv->vlans); i++) {
++				if (priv->vlans[i].bridge == br &&
++				    priv->vlans[i].vid == pvid) {
++					idx = i;
++					break;
++				}
+ 			}
+ 		}
+ 	} else {
+@@ -1083,6 +1090,15 @@ static int gswip_vlan_add(struct gswip_p
+ 		return err;
+ 	}
+ 
++	if (vlan_aware && port >= 0 && port < GSWIP_MAX_PORTS) {
++		if (pvid) {
++			priv->port_pvid[port] = vid;
++			priv->port_pvid_valid |= BIT(port);
++		} else if ((priv->port_pvid_valid & BIT(port)) &&
++			   priv->port_pvid[port] == vid) {
++			priv->port_pvid_valid &= ~BIT(port);
++		}
++	}
+ 	gswip_port_commit_pvid(priv, port);
+ 
+ 	return 0;
+@@ -1139,6 +1155,10 @@ static int gswip_vlan_remove(struct gswi
+ 		}
+ 	}
+ 
++	if (vid != GSWIP_VLAN_UNAWARE_PVID && port >= 0 &&
++	    port < GSWIP_MAX_PORTS && (priv->port_pvid_valid & BIT(port)) &&
++	    priv->port_pvid[port] == vid)
++		priv->port_pvid_valid &= ~BIT(port);
+ 	gswip_port_commit_pvid(priv, port);
+ 
+ 	return 0;
+@@ -1198,6 +1218,11 @@ static void gswip_port_bridge_leave(stru
+ 	struct gswip_priv *priv = ds->priv;
+ 	int err;
+ 
++	if (port >= 0 && port < GSWIP_MAX_PORTS) {
++		priv->port_pvid_valid &= ~BIT(port);
++		priv->port_pvid[port] = 0;
++	}
++
+ 	/* Add the port back to the "single-port bridge", and remove it from
+ 	 * the VLAN-unaware PVID created for this bridge.
+ 	 */
+--- a/drivers/net/ethernet/lantiq/dma/lantiq_dmax.h
++++ b/drivers/net/ethernet/lantiq/dma/lantiq_dmax.h
+@@ -315,6 +315,7 @@ int ltq_dma_ctrl_id_by_phys(phys_addr_t
+  * Opens the per-controller channel set CBM EQM port_id is wired to.
+  */
+ int hdma_port_enable(int port_id);
++void hdma_port_disable(int port_id);
+ 
+ int hdma_ig192_toe_dma3_reset(void);
+ 
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -2203,6 +2203,13 @@ static void hdma_deq_set_armed(int port_
+ 	set_bit(port_id - HDMA_CBM_DEQ_FIRST, g_hdma_deq_armed);
+ }
+ 
++static void hdma_deq_clear_armed(int port_id)
++{
++	if (port_id < HDMA_CBM_DEQ_FIRST || port_id > HDMA_CBM_DEQ_LAST)
++		return;
++	clear_bit(port_id - HDMA_CBM_DEQ_FIRST, g_hdma_deq_armed);
++}
++
+ extern int init_cbm_dqm_dma_port(int dqp);
+ 
+ /*
+@@ -2441,3 +2448,30 @@ err_release:
+ 	}
+ 	return ret;
+ }
++
++void hdma_port_disable(int port_id)
++{
++	const struct port7_chan_desc *tbl;
++	size_t n, i;
++
++	if (!hdma_deq_armed(port_id))
++		return;
++
++	tbl = hdma_port_chan_tbl(port_id, &n);
++	if (!tbl)
++		return;
++
++	for (i = n; i > 0; i--) {
++		const struct port7_chan_desc *e = &tbl[i - 1];
++		u32 c = _DMA_C(e->cid, e->pid, e->nid);
++
++		if (ltq_dma_chan_off(c) && ltq_dma_chan_reset(c)) {
++			pr_err("hdma_port_disable(%d): chan %s failed to stop; skipping free\n",
++			       port_id, e->label);
++			continue;
++		}
++		ltq_dma_chan_desc_free(c);
++		ltq_free_dma(c);
++	}
++	hdma_deq_clear_armed(port_id);
++}
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
+@@ -316,6 +316,7 @@ static int cbm_dt_dp_ports(u32 *out, int
+ }
+ 
+ extern int hdma_port_enable(int port_id);
++extern void hdma_port_disable(int port_id);
+ extern int hdma_ig192_toe_dma3_reset(void); /* TOE/DMA3 reset parity */
+ 
+ static DEFINE_SPINLOCK(cbm_qidt_lock);
+@@ -653,25 +654,43 @@ static int cbm_xrx500_probe(struct platf
+ 	{
+ 		u32 dp_ports[8];
+ 		int n = cbm_dt_dp_ports(dp_ports, ARRAY_SIZE(dp_ports));
+-		int i;
++		int i, j;
+ 
+ 		for (i = 0; i < n; i++) {
+ 			struct cbm_dp_egress_res res;
+ 			int hret;
+ 
+-			if (cbm_dp_egress_res_get(dp_ports[i], &res))
+-				continue;
++			hret = cbm_dp_egress_res_get(dp_ports[i], &res);
++			if (hret) {
++				dev_err(dev, "cbm: egress res lookup failed for dp %u: %d\n",
++					dp_ports[i], hret);
++				ret = hret;
++				goto err_deq;
++			}
+ 
+ 			hret = hdma_port_enable((int)res.deq_port);
+-			if (hret)
+-				dev_warn(dev, "cbm: probe-time hdma_port_enable(%u) = %d\n",
+-					 res.deq_port, hret);
+-			else
+-				pr_info("cbm: DMA%uTX ch%u opened at probe-end for deq %u (AVM order)\n",
+-					res.dma_ctrl, res.dma_chan, res.deq_port);
++			if (hret) {
++				dev_err(dev, "cbm: probe-time hdma_port_enable(%u) failed: %d\n",
++					res.deq_port, hret);
++				ret = hret;
++				goto err_deq;
++			}
++			pr_info("cbm: DMA%uTX ch%u opened at probe-end for deq %u (AVM order)\n",
++				res.dma_ctrl, res.dma_chan, res.deq_port);
+ 		}
++		goto eqm_setup;
++
++err_deq:
++		for (j = i - 1; j >= 0; j--) {
++			struct cbm_dp_egress_res res;
++
++			if (!cbm_dp_egress_res_get(dp_ports[j], &res))
++				hdma_port_disable((int)res.deq_port);
++		}
++		goto err;
+ 	}
+ 
++eqm_setup:
+ 	for (eqm_opened = 0; eqm_opened < ARRAY_SIZE(cbm_eqm_rx_chans); eqm_opened++) {
+ 		ret = cbm_eqm_rx_chan_open(cbm_eqm_rx_chans[eqm_opened].chan,
+ 					   cbm_eqm_rx_chans[eqm_opened].port,
+@@ -698,9 +705,27 @@ static int cbm_xrx500_probe(struct platf
+ 
+ err_eqm:
+ 	while (--eqm_opened >= 0) {
+-		ltq_dma_chan_off((u32)cbm_eqm_rx_chans[eqm_opened].chan);
+-		ltq_dma_chan_desc_clear((u32)cbm_eqm_rx_chans[eqm_opened].chan);
+-		ltq_free_dma((u32)cbm_eqm_rx_chans[eqm_opened].chan);
++		u32 chan = (u32)cbm_eqm_rx_chans[eqm_opened].chan;
++
++		if (ltq_dma_chan_off(chan) && ltq_dma_chan_reset(chan)) {
++			dev_err(dev, "cbm: EQM RX chan 0x%x failed to stop; skipping free\n",
++				chan);
++			continue;
++		}
++		ltq_dma_chan_desc_clear(chan);
++		ltq_free_dma(chan);
++	}
++	{
++		u32 dp_ports[8];
++		int n = cbm_dt_dp_ports(dp_ports, ARRAY_SIZE(dp_ports));
++		int j;
++
++		for (j = n - 1; j >= 0; j--) {
++			struct cbm_dp_egress_res res;
++
++			if (!cbm_dp_egress_res_get(dp_ports[j], &res))
++				hdma_port_disable((int)res.deq_port);
++		}
+ 	}
+ err:
+ 	cbm_clk = NULL;
+@@ -718,14 +738,28 @@ err:
+  */
+ static void cbm_xrx500_remove(struct platform_device *pdev)
+ {
++	u32 dp_ports[8];
++	int n = cbm_dt_dp_ports(dp_ports, ARRAY_SIZE(dp_ports));
+ 	int i;
+ 
+-	(void)pdev;
+-
+ 	for (i = ARRAY_SIZE(cbm_eqm_rx_chans) - 1; i >= 0; i--) {
+-		ltq_dma_chan_off((u32)cbm_eqm_rx_chans[i].chan);
+-		ltq_dma_chan_desc_clear((u32)cbm_eqm_rx_chans[i].chan);
+-		ltq_free_dma((u32)cbm_eqm_rx_chans[i].chan);
++		u32 chan = (u32)cbm_eqm_rx_chans[i].chan;
++
++		if (ltq_dma_chan_off(chan) && ltq_dma_chan_reset(chan)) {
++			dev_err(&pdev->dev,
++				"cbm: EQM RX chan 0x%x failed to stop; skipping free\n",
++				chan);
++			continue;
++		}
++		ltq_dma_chan_desc_clear(chan);
++		ltq_free_dma(chan);
++	}
++
++	for (i = n - 1; i >= 0; i--) {
++		struct cbm_dp_egress_res res;
++
++		if (!cbm_dp_egress_res_get(dp_ports[i], &res))
++			hdma_port_disable((int)res.deq_port);
+ 	}
+ 
+ 	g_cbm_buff.jbo_buf_base = NULL;

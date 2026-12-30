@@ -159,6 +159,8 @@ struct wav500_vif {
 	u8 vap_id;
 	bool vap_added;
 	bool vap_activated;
+	u16 activated_bcn_int;
+	u16 activated_dtim;
 	bool beacon_set;
 	bool wmm_set;
 	bool ap_started;
@@ -436,7 +438,7 @@ int wav500_umi_set_chan(struct wav500_priv *priv, u32 freq, u8 width,
 			u32 center_freq);
 int wav500_umi_activate_ap(struct wav500_priv *priv, u8 vap_id,
 			   const u8 *bssid, const u8 *ssid, size_t ssid_len,
-			   u16 beacon_int);
+			   u16 beacon_int, u16 dtim_period);
 int wav500_umi_set_bss(struct wav500_priv *priv, u8 vap_id);
 int wav500_umi_set_tpc_default(struct wav500_priv *priv);
 int wav500_umi_set_beacon(struct wav500_priv *priv, u8 vap_id,

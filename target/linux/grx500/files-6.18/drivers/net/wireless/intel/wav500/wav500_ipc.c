@@ -1741,21 +1741,23 @@ int wav500_umi_enable_radar(struct wav500_priv *priv, bool enable)
 
 int wav500_umi_activate_ap(struct wav500_priv *priv, u8 vap_id,
 			   const u8 *bssid, const u8 *ssid, size_t ssid_len,
-			   u16 beacon_int)
+			   u16 beacon_int, u16 dtim_period)
 {
 	struct device *dev = &priv->pdev->dev;
 	static const u8 basic_5g[] = { 0x0c, 0x18, 0x30 };       /* 6, 12, 24 Mbps */
 	static const u8 basic_2g[] = { 0x02, 0x04, 0x0b, 0x16 }; /* 1, 2, 5.5, 11 Mbps */
 	const u8 *rates = priv->is_5ghz ? basic_5g : basic_2g;
 	size_t rlen = priv->is_5ghz ? sizeof(basic_5g) : sizeof(basic_2g);
+	u16 bcn = beacon_int ? beacon_int : 100;
+	u16 dtim = dtim_period ? dtim_period : 2;
 	u8 req[64] = { };
 	u8 rsp[64] = { };
 	u16 st;
 	int ret;
 
 	memcpy(&req[0], bssid, ETH_ALEN);
-	put_unaligned_le16(beacon_int ? beacon_int : 100, &req[6]); /* beacon_period */
-	put_unaligned_le16(2, &req[8]);                             /* dtim_period */
+	put_unaligned_le16(bcn, &req[6]);                           /* beacon_period */
+	put_unaligned_le16(dtim, &req[8]);                          /* dtim_period */
 	req[10] = vap_id;
 	req[11] = 0; /* AP mode */
 	/* 0x0c..0x2b: basic rates in 500kbps units (no 0x80 bit), 0x2c: count */
@@ -1770,10 +1772,13 @@ int wav500_umi_activate_ap(struct wav500_priv *priv, u8 vap_id,
 	}
 
 	st = rsp[6] | ((u16)rsp[7] << 8);
-	dev_info(dev, "UMI ACTIVATE_AP(vap=%u bssid=%pM rates=%zu) cfm: bcn_int=%u\n",
-		 vap_id, bssid, rlen, st);
-	if (vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id])
+	dev_info(dev, "UMI ACTIVATE_AP(vap=%u bssid=%pM rates=%zu dtim=%u) cfm: bcn_int=%u\n",
+		 vap_id, bssid, rlen, dtim, st);
+	if (vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id]) {
 		priv->vifs[vap_id]->vap_activated = true;
+		priv->vifs[vap_id]->activated_bcn_int = bcn;
+		priv->vifs[vap_id]->activated_dtim = dtim;
+	}
 	return 0;
 }
 
@@ -2370,7 +2375,7 @@ int wav500_start_test_ap(struct wav500_priv *priv, int mode)
 	if (ret)
 		return ret;
 	added_vap = true;
-	ret = wav500_umi_activate_ap(priv, 0, priv->mac_addr, ssid, slen, 100);
+	ret = wav500_umi_activate_ap(priv, 0, priv->mac_addr, ssid, slen, 100, 2);
 	if (ret)
 		goto err_rollback;
 	activated_vap = true;

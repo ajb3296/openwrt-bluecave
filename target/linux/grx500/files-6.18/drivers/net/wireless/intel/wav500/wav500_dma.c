@@ -1649,9 +1649,9 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 	u32 consumed = 0, returned = 0;
 	/* Read hardware get_hds before touching ring->hds: the BAR0 MMIO read
 	 * acts as a PCIe posted-write flush and bounds consumption to HDs
-	 * whose full 32 bytes (w[0..7], including w[4]=idx in the upper 16B)
-	 * have landed in DRAM, preventing a partial-DMA tear when polling
-	 * w[3].OWN_BIT directly.
+	 * whose full 20 bytes (5 words, w[0..4], including w[4]=idx at bytes
+	 * 16..19) have landed in DRAM, preventing a partial-DMA tear when
+	 * polling w[3].OWN_BIT directly.
 	 */
 	u32 pending = ring->get_hds_off ? wav500_ring_get_hds(priv, ring) :
 		      (budget > 0 ? (u32)budget : 0);
@@ -2016,16 +2016,21 @@ static void wav500_clear_stuck_dp_irqs(struct wav500_priv *priv,
 		wav500_ring_clear_int(priv, rx, rx_gh);
 
 	spin_lock_bh(&priv->dp_lock);
+	/* BSS TX completions are signaled via get_hds only (OWN_BIT stays 0),
+	 * so always drain valid in-flight completions before clearing drifted
+	 * excess get_hds counters.
+	 */
 	btx_gh = wav500_ring_get_hds(priv, btx);
-	if (btx_gh && btx->hds &&
-	    !(le32_to_cpu(READ_ONCE(btx->hds[btx->read_idx].w[3])) & WAV500_HD_OWN_BIT))
-		wav500_ring_clear_int(priv, btx, btx_gh);
+	if (btx_gh)
+		wav500_drain_bss_tx(priv);
 
 	brx_gh = wav500_ring_get_hds(priv, brx);
 	if (brx_gh && brx->hds &&
 	    !(le32_to_cpu(READ_ONCE(brx->hds[brx->read_idx].w[3])) & WAV500_HD_OWN_BIT))
 		wav500_ring_clear_int(priv, brx, brx_gh);
 	spin_unlock_bh(&priv->dp_lock);
+	if (btx_gh)
+		wav500_maybe_wake_queues(priv);
 
 	*out_tx_gh = tx_gh;
 	*out_rx_gh = rx_gh;
