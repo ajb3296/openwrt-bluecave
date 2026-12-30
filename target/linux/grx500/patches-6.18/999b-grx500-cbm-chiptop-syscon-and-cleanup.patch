@@ -1,0 +1,76 @@
+From: BlueCave Bringup <bluecave@openwrt.local>
+Subject: [PATCH] net: lantiq: cbm: use chiptop syscon regmap for IFMUX RMW and drop unused tx lock
+
+- Access chiptop (0x16080000) in cbm_hw_init() via
+  syscon_regmap_lookup_by_compatible("intel,grx500-chiptop") and
+  regmap_write()/regmap_update_bits() so IFMUX_CFG (0x120) RMWs are
+  serialized with phy-intel-grx500-pcie.c under the shared syscon regmap
+  lock (with ioremap fallback for legacy DTBs).
+- Remove unused static __maybe_unused DEFINE_SPINLOCK(xrx500_cbm_tx_lock)
+  from xrx500-cbm.c.
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
+@@ -25,6 +25,8 @@
+ #include <linux/interrupt.h>
+ #include <linux/bits.h>
+ #include <linux/cpumask.h>
++#include <linux/mfd/syscon.h>
++#include <linux/regmap.h>
+ #include <asm/io.h>
+ #include <asm/page.h>
+ 
+@@ -160,17 +162,27 @@
+ 	 * cleared as the vendor's own chiptop setup does.
+ 	 */
+ 	{
+-		void __iomem *ct = ioremap(0x16080000, 0x200);
++		struct regmap *chiptop;
+ 
+-		if (ct) {
+-			u32 pre;
+-
+-			__raw_writel(0x0000c221, ct + 0x4C);
+-			pre = __raw_readl(ct + 0x120);
+-			__raw_writel(pre & ~(BIT(22) | BIT(18)), ct + 0x120);
+-			iounmap(ct);
++		chiptop = syscon_regmap_lookup_by_compatible("intel,grx500-chiptop");
++		if (!IS_ERR(chiptop)) {
++			regmap_write(chiptop, 0x4C, 0x0000c221);
++			regmap_update_bits(chiptop, 0x120,
++					   BIT(22) | BIT(18), 0);
++			pr_info("cbm: chiptop parity applied via syscon (ipt_endian, ifmux)\n");
++		} else {
++			void __iomem *ct = ioremap(0x16080000, 0x200);
++
++			if (ct) {
++				u32 pre;
++
++				__raw_writel(0x0000c221, ct + 0x4C);
++				pre = __raw_readl(ct + 0x120);
++				__raw_writel(pre & ~(BIT(22) | BIT(18)), ct + 0x120);
++				iounmap(ct);
++			}
++			pr_info("cbm: chiptop parity applied (ipt_endian, ifmux)\n");
+ 		}
+-		pr_info("cbm: chiptop parity applied (ipt_endian, ifmux)\n");
+ 	}
+ 
+ 	(void)pdev;
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -701,12 +701,10 @@
+ };
+ 
+ /*
+- * The enqueue manager's descriptor windows and the traffic manager's
+- * indirect-table staging window are one piece of hardware each, shared by
+- * every conduit the buffer manager serves, so the locks that serialise them
+- * belong to the driver rather than to a conduit.
++ * The traffic manager's indirect-table staging window is a single shared
++ * hardware block across every conduit the buffer manager serves, so the lock
++ * that serialises it belongs to the driver rather than to a conduit.
+  */
+-static __maybe_unused DEFINE_SPINLOCK(xrx500_cbm_tx_lock);
+ static DEFINE_SPINLOCK(xrx500_cbm_tmu_lock);
+ 
+ /* Zero-copy external RX pool (shared across cbm0/cbm1) */
