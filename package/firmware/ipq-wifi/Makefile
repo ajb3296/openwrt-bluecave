@@ -6,9 +6,9 @@ PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL=$(PROJECT_GIT)/project/firmware/qca-wireless.git
-PKG_SOURCE_DATE:=2026-12-23
-PKG_SOURCE_VERSION:=80eebd66f1b910c5ea72a9e29f8dd9b259779b73
-PKG_MIRROR_HASH:=2a8b96438f8d4fd433b9f468dd4563ddf316a143eb37c7e6532ecf569e04bb25
+PKG_SOURCE_DATE:=2026-12-29
+PKG_SOURCE_VERSION:=f59b9a5300f49995a6402d153c20470220210f79
+PKG_MIRROR_HASH:=fa820a0401a6479293ad4cbe530602932f4785ae8a68850040d293f9668af7ad
 PKG_FLAGS:=nonshared
 
 include $(INCLUDE_DIR)/package.mk
@@ -55,6 +55,7 @@ ALLWIFIBOARDS:= \
 	huawei_ap4050dn \
 	ignitenet_ss-w2-ac2600 \
 	iodata_wn-dax3000gr \
+	iodata_wn-dax5400qr \
 	jdcloud_re-cs-02 \
 	jdcloud_re-ss-01 \
 	jiorouter_ax6000-jidu6111 \
@@ -149,7 +150,8 @@ ALLWIFIBOARDS:= \
 	zyxel_nbg7815 \
 	zyxel_nwa110ax \
 	zyxel_nwa210ax \
-	zyxel_scr50axe
+	zyxel_scr50axe \
+	zyxel_wsq50
 
 ALLWIFIPACKAGES:=$(foreach BOARD,$(ALLWIFIBOARDS),ipq-wifi-$(BOARD))
 
@@ -282,6 +284,7 @@ $(eval $(call generate-ipq-wifi-package,glinet_gl-x2000,GL.iNet GL-X2000))
 $(eval $(call generate-ipq-wifi-package,huawei_ap4050dn,Huawei AP4050DN))
 $(eval $(call generate-ipq-wifi-package,ignitenet_ss-w2-ac2600,Ignitenet SS-W2-AC2600))
 $(eval $(call generate-ipq-wifi-package,iodata_wn-dax3000gr,I-O DATA WN-DAX3000GR))
+$(eval $(call generate-ipq-wifi-package,iodata_wn-dax5400qr,I-O DATA WN-DAX5400QR))
 $(eval $(call generate-ipq-wifi-package,jdcloud_re-cs-02,JDCloud RE-CS-02))
 $(eval $(call generate-ipq-wifi-package,jdcloud_re-ss-01,JDCloud RE-SS-01))
 $(eval $(call generate-ipq-wifi-package,jiorouter_ax6000-jidu6111,JioRouter AX6000 JIDU6111))
@@ -377,5 +380,6 @@ $(eval $(call generate-ipq-wifi-package,zyxel_nbg7815,Zyxel NBG7815))
 $(eval $(call generate-ipq-wifi-package,zyxel_nwa110ax,Zyxel NWA110AX))
 $(eval $(call generate-ipq-wifi-package,zyxel_nwa210ax,Zyxel NWA210AX))
 $(eval $(call generate-ipq-wifi-package,zyxel_scr50axe,Zyxel SCR50AXE))
+$(eval $(call generate-ipq-wifi-package,zyxel_wsq50,Zyxel WSQ50))
 
 $(foreach PACKAGE,$(ALLWIFIPACKAGES),$(eval $(call BuildPackage,$(PACKAGE))))
