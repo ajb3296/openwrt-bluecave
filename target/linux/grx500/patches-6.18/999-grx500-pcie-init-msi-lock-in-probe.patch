@@ -1,0 +1,26 @@
+From: BlueCave Bringup <bluecave@openwrt.local>
+Subject: [PATCH] PCI: intel-gw: initialize pcie->msi.lock in probe before host_setup
+
+dw_pcie_host_init() invokes intel_pcie_host_setup() -> intel_pcie_xrx500_msi_restore()
+before intel_pcie_xrx500_msi_init(). Initializing pcie->msi.lock inside msi_init()
+left it uninitialized on the first msi_restore() lock acquisition, triggering
+Lockdep ("INFO: trying to register non-static key"). Initialize pcie->msi.lock
+in intel_pcie_probe() alongside pcie->dbi_lock.
+--- a/drivers/pci/controller/dwc/pcie-intel-gw.c
++++ b/drivers/pci/controller/dwc/pcie-intel-gw.c
+@@ -918,7 +918,6 @@
+ 	}
+ 
+ 	pcie->msi.phy_base = msi_res->start;
+-	raw_spin_lock_init(&pcie->msi.lock);
+ 
+ 	for (i = 0; i < XRX500_MSI_PIC_TABLE_SZ; i++)
+ 		pcie->msi.entries[i] = XRX500_MSI_PIC_INT_DISABLE;
+@@ -1025,6 +1024,7 @@
+ 		return -ENOMEM;
+ 
+ 	raw_spin_lock_init(&pcie->dbi_lock);
++	raw_spin_lock_init(&pcie->msi.lock);
+ 
+ 	pcie->soc = device_get_match_data(dev);
+ 	if (!pcie->soc)
