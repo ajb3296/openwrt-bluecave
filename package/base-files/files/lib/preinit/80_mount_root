@@ -40,7 +40,13 @@ do_mount_root() {
 		echo "- config restore -"
 		cp /etc/passwd /etc/group /etc/shadow /etc/profile /tmp
 		cd /
-		[ -f /sysupgrade.tgz ] && tar xzf /sysupgrade.tgz
+		if [ -f /sysupgrade.tgz ]; then
+			if ! tar xzf /sysupgrade.tgz; then
+				echo "- config restore failed; preserving /etc/sysupgrade.tgz.failed -"
+				cp -f /sysupgrade.tgz /etc/sysupgrade.tgz.failed 2>/dev/null || true
+				: > /tmp/bluecave_restore_failed
+			fi
+		fi
 		[ -f /tmp/sysupgrade.tar ] && tar xf /tmp/sysupgrade.tar
 		missing_lines /tmp/passwd /etc/passwd >> /etc/passwd
 		missing_lines /tmp/group /etc/group >> /etc/group

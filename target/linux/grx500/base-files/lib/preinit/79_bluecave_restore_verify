@@ -10,7 +10,10 @@ bluecave_verify_restore_archive() {
 	if ! gzip -t /sysupgrade.tgz 2>/dev/null ||
 	   ! tar tzf /sysupgrade.tgz >/dev/null 2>&1; then
 		echo "bluecave: /sysupgrade.tgz failed integrity verification; preserving backup and deferring bank commit"
-		cp -f /sysupgrade.tgz /etc/sysupgrade.tgz.failed 2>/dev/null || true
+		mv -f /sysupgrade.tgz /etc/sysupgrade.tgz.failed 2>/dev/null || {
+			cp -f /sysupgrade.tgz /etc/sysupgrade.tgz.failed 2>/dev/null || true
+			rm -f /sysupgrade.tgz
+		}
 		: > /tmp/bluecave_restore_failed
 		sync
 	fi

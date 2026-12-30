@@ -698,6 +698,9 @@ static void gswip_pae_handle_free(struct gswip_pae *pae, s16 h)
 static void gswip_pae_pin_subtables(struct gswip_pae *pae,
 				    const struct gswip_pae_node *n)
 {
+	/* Each session references at most 3 IP / 2 MAC / 1 MTU entries */
+	static_assert(GSWIP_PAE_SESS_SIZE * 3 < U16_MAX);
+
 	if (n->dst_ip_idx < GSWIP_PAE_IP_USABLE &&
 	    pae->ip_tbl[n->dst_ip_idx].refcnt > 0 &&
 	    pae->ip_tbl[n->dst_ip_idx].refcnt < U16_MAX)
@@ -1342,6 +1345,20 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 				qn->src_mac_idx = src_mac_idx;
 				qn->dst_mac_idx = dst_mac_idx;
 				qn->mtu_idx = mtu_idx;
+				qn->ext_id = ext_id;
+				qn->is_ipv6 = flow->is_ipv6;
+				qn->l4proto = flow->l4proto;
+				if (!flow->is_ipv6) {
+					qn->src_ip.ip4 = flow->src_ip.ip4;
+					qn->dst_ip.ip4 = flow->dst_ip.ip4;
+				} else {
+					memcpy(qn->src_ip.ip6, flow->src_ip.ip6,
+					       sizeof(qn->src_ip.ip6));
+					memcpy(qn->dst_ip.ip6, flow->dst_ip.ip6,
+					       sizeof(qn->dst_ip.ip6));
+				}
+				qn->src_port = flow->src_port;
+				qn->dst_port = flow->dst_port;
 				qn->sub_pinned = true;
 				qn->quarantined = true;
 				qn->hw_stale_live = true;

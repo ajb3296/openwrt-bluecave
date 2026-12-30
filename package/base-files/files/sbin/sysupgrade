@@ -449,7 +449,8 @@ if [ -n "$CONF_IMAGE" ]; then
 			exit 1
 		fi
 	else
-		if [ ! -f "$CONF_IMAGE" ] || [ ! "$CONF_IMAGE" -ef "$CONF_TAR" ]; then
+		if [ ! -f "$CONF_IMAGE" ] ||
+		   [ "$(readlink -f "$CONF_IMAGE" 2>/dev/null)" != "$(readlink -f "$CONF_TAR" 2>/dev/null)" ]; then
 			get_image "$CONF_IMAGE" "cat" > "$CONF_TAR" || {
 				echo "Failed to copy config archive: $CONF_IMAGE" >&2
 				exit 1

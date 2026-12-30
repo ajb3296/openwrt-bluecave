@@ -378,9 +378,22 @@ platform_do_upgrade() {
 			bank_armed=1
 			if bluecave_reset_rootfs_data "$ubidev"; then
 				reset_done=1
+				local had_backup=0
+				[ -f /tmp/sysupgrade.tgz ] && had_backup=1
 				local attempt=1
 				while [ "$attempt" -le 2 ]; do
-					if nand_do_restore_config; then
+					if [ "$had_backup" = "1" ] && [ ! -f /tmp/sysupgrade.tgz ]; then
+						# Previous attempt moved /tmp/sysupgrade.tgz into
+						# /tmp/new_root but failed umount; finish unmounting
+						# instead of calling nand_do_restore_config (which
+						# would falsely return 0 when /tmp/sysupgrade.tgz is absent).
+						sync
+						if umount /tmp/new_root 2>/dev/null; then
+							rmdir /tmp/new_root 2>/dev/null || true
+							restore_ok=1
+							break
+						fi
+					elif nand_do_restore_config; then
 						restore_ok=1
 						break
 					fi
@@ -424,6 +437,9 @@ platform_do_upgrade() {
 			elif [ "$reset_done" = "1" ] && [ "$restore_ok" != "1" ] && [ -f /tmp/sysupgrade.tgz ]; then
 				echo "Attempting final config restore into recreated rootfs_data before reboot"
 				nand_do_restore_config && sync
+			elif [ "$reset_done" = "1" ] && [ "$restore_ok" != "1" ]; then
+				sync
+				umount /tmp/new_root 2>/dev/null || true
 			fi
 		fi
 		nand_do_upgrade_failed
