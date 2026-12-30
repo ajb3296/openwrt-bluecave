@@ -41,14 +41,21 @@ for r in radio0 radio1; do
 	cur_key="$(uci -q get wireless.default_$r.key)"
 	cur_mode="$(uci -q get wireless.default_$r.mode)"
 	cur_net="$(uci -q get wireless.default_$r.network)"
+	cur_iso="$(uci -q get wireless.default_$r.isolate)"
+	cur_ht="$(uci -q get wireless.$r.htmode)"
 	iface_cnt="$(uci -q show wireless | grep -c "^wireless\.[^.]*\.device='$r'\$")"
 
 	# Skip radios with ANY user customization (e.g. preserved config from an
-	# older release before the marker existed, custom channel/country/key,
-	# non-lan network, additional wifi-iface on the same radio, or explicitly
-	# disabled radio device): stock mac80211.uc generates a single default
-	# wifi-iface with channel=1/36, empty country/key, unset radio.disabled,
-	# network=lan, mode=ap, ssid=OpenWrt, encryption=none, disabled='1'.
+	# older release before the marker existed, custom channel/country/key/
+	# isolate/htmode, non-lan network, additional wifi-iface on the same
+	# radio, or explicitly disabled radio device): stock mac80211.uc
+	# generates a single default wifi-iface with channel=1/36, empty
+	# country/key/isolate, unset radio.disabled, network=lan, mode=ap,
+	# ssid=OpenWrt, encryption=none, disabled='1', and htmode HT20/VHT80.
+	if [ -f /etc/dropbear/dropbear_ed25519_host_key ] ||
+	   [ -f /etc/dropbear/dropbear_rsa_host_key ]; then
+		continue
+	fi
 	[ "$iface_cnt" = "1" ] || continue
 	[ "$cur_chan" = "$stock_chan" ] || continue
 	[ -z "$cur_country" ] || continue
@@ -59,6 +66,11 @@ for r in radio0 radio1; do
 	[ -z "$cur_key" ] || continue
 	[ -z "$cur_mode" ] || [ "$cur_mode" = "ap" ] || continue
 	[ -z "$cur_net" ] || [ "$cur_net" = "lan" ] || continue
+	[ -z "$cur_iso" ] || continue
+	case "$band:$cur_ht" in
+	2g:HT20|2g:|5g:VHT80|5g:) ;;
+	*) continue ;;
+	esac
 
 	uci set wireless.$r.channel='auto'
 

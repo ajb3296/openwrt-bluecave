@@ -461,6 +461,8 @@ return baseclass.extend({
 
 	render(data) {
 		if(data) {
+			this.lastSuccessTime = new Date();
+			this.pollError = false;
 			if(data.sensors) {
 				this.sensorsData = data.sensors;
 				this.sensorsPath = data.temp ? Object.keys(data.temp) : [];
@@ -468,15 +470,29 @@ return baseclass.extend({
 			if(data.temp) {
 				this.tempData = data.temp;
 			};
+		} else {
+			this.pollError = true;
+			this.tempData = {};
 		};
 
-		if(!this.sensorsData || !this.tempData) {
+		if(!this.sensorsData) {
+			if(this.pollError) {
+				return E('div', { 'class': 'cbi-section' },
+					E('em', {}, _('Temperature data unavailable')));
+			};
 			return;
 		};
 
 		this.makeViewContent();
 
+		let statusNotice = this.pollError ? E('div', {
+			'class': 'alert-message warning',
+			'style': 'margin-bottom:0.5em',
+		}, _('Temperature update failed (last OK: %s)').format(
+			this.lastSuccessTime ? this.lastSuccessTime.toLocaleTimeString() : '-')) : '';
+
 		return E('div', { 'class': 'cbi-section' }, [
+			statusNotice,
 			E('div', { 'id': 'temp-status-buttons-wrapper' }, [
 				E('span', {
 					'class': 'temp-status-button',

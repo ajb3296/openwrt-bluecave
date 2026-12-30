@@ -156,11 +156,12 @@ You can install OpenWrt onto the **inactive** NAND bank directly from stock ASUS
    bootm 0x82000000
    ```
 2. Upload `openwrt-grx500--asus_blue-cave-squashfs-sysupgrade.bin` to `/tmp/sysupgrade.bin` on the router (`192.168.1.1`).
-3. Free the inactive stock rootfs volume so `sysupgrade` has enough UBI space (assuming `active_bank=A`; if `B`, remove `rootfsA` instead), and update U-Boot `loadaddr` and `bootcmd`:
+3. Update U-Boot `loadaddr` and `bootcmd` and verify the saved values (abort if `fw_setenv` fails; do **not** manually delete standby UBI volumes beforehand — `sysupgrade` validates the image, U-Boot environment, and available UBI space before touching the inactive bank):
    ```sh
-   ubirmvol /dev/ubi0 -N rootfsB 2>/dev/null || true
-   fw_setenv loadaddr 0x82000000
-   fw_setenv bootcmd "run flash_flash"
+   fw_setenv loadaddr 0x82000000 && \
+   fw_setenv bootcmd "run flash_flash" && \
+   [ "$(fw_printenv -n loadaddr)" = "0x82000000" ] && \
+   [ "$(fw_printenv -n bootcmd)" = "run flash_flash" ]
    ```
 4. Flash to the inactive NAND bank:
    ```sh

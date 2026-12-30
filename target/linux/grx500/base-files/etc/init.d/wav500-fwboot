@@ -7,8 +7,10 @@ cal_valid() {
 	local f="$1" sz
 	[ -s "$f" ] || return 1
 	sz="$(wc -c < "$f" 2>/dev/null)"
-	# Valid Gen5b CIS calibration blobs are > 128 bytes (header is 0x29 bytes)
-	[ -n "$sz" ] && [ "$sz" -ge 128 ]
+	# Valid Gen5b CIS calibration blobs are >= 128 bytes (header is 0x29 bytes)
+	# and must contain non-zero calibration header/data (reject all-zero caches).
+	[ -n "$sz" ] && [ "$sz" -ge 128 ] || return 1
+	hexdump -n 128 -v -e '1/1 "%02x"' "$f" 2>/dev/null | grep -q '[^0]'
 }
 
 extract_caldata() {

@@ -117,10 +117,12 @@ return view.extend({
 
 	getSensorsData() {
 		return L.resolveDefault(this.callSensors(), null).then(data => {
+			let now = new Date().getTime();
 			if(data) {
-				let now  = new Date().getTime();
 				let seen = new Set();
 
+				this.lastSuccessTime = now;
+				this.pollError = false;
 				this.sensorsData = data.sensors;
 				let tempData     = data.temp || {};
 				if(this.sensorsData) {
@@ -216,6 +218,15 @@ return view.extend({
 					...Object.keys(tempData),
 					...Object.keys(this.tempSources),
 				]));
+			} else {
+				this.pollError = true;
+				for(let path of Object.keys(this.tempSources)) {
+					let temp_array = this.tempSources[path].temp;
+					temp_array.push([ now, NaN ]);
+					if(temp_array.length > this.tempBufferSize) {
+						temp_array.shift();
+					};
+				};
 			};
 			return this.tempSources;
 		});
@@ -223,20 +234,29 @@ return view.extend({
 
 	getTempData() {
 		return L.resolveDefault(this.callTempData(this.sensorsPath), null).then(data => {
-			if(data) {
+			let now = new Date().getTime();
+			if(data && this.sensorsData && data.temp) {
 				let tempData = data.temp;
-				if(this.sensorsData && tempData) {
-					for(let [path, temp] of Object.entries(tempData)) {
-						if(path in this.tempSources) {
-							if(temp !== undefined && temp !== null) {
-								temp = this.formatTemp(temp);
-							};
-							let temp_array = this.tempSources[path].temp;
-							temp_array.push([ new Date().getTime(), (temp === undefined || temp === null) ? NaN : temp ]);
-							if(temp_array.length > this.tempBufferSize) {
-								temp_array.shift();
-							};
-						};
+				this.lastSuccessTime = now;
+				this.pollError = false;
+				for(let path of Object.keys(this.tempSources)) {
+					let temp = tempData[path];
+					if(temp !== undefined && temp !== null) {
+						temp = this.formatTemp(temp);
+					};
+					let temp_array = this.tempSources[path].temp;
+					temp_array.push([ now, (temp === undefined || temp === null) ? NaN : temp ]);
+					if(temp_array.length > this.tempBufferSize) {
+						temp_array.shift();
+					};
+				};
+			} else {
+				this.pollError = true;
+				for(let path of Object.keys(this.tempSources)) {
+					let temp_array = this.tempSources[path].temp;
+					temp_array.push([ now, NaN ]);
+					if(temp_array.length > this.tempBufferSize) {
+						temp_array.shift();
 					};
 				};
 			};
@@ -358,24 +378,30 @@ return view.extend({
 			let tsource_tpoints  = i.tpoints;
 
 			let csvg            = this.svgTemplate.cloneNode(true);
-			let tpoints_section = null;
+			let tpoints_table   = E('table', { 'class': 'table', 'data-graph': 'tpoints_table' });
+			let tpoints_section = E('div', {
+				'class': 'cbi-section-node',
+				'data-graph': 'tpoints_section',
+				'style': 'display:none',
+			}, [ tpoints_table ]);
 
 			if(tsource_tpoints) {
-				tpoints_section   = E('div', { 'class': 'cbi-section-node' })
-				let tpoints_table = E('table', { 'class': 'table' });
-				tpoints_section.append(tpoints_table);
-
+				let hasRows = false;
 				for(let tp of Object.values(tsource_tpoints)) {
 					let t = this.formatTemp(tp.temp);
 					if(isNaN(t)) {
 						continue;
 					};
+					hasRows = true;
 					tpoints_table.append(
 						E('tr', { 'class': 'tr' }, [
 							E('td', { 'class': 'td left' }, [ tp.type ]),
 							E('td', { 'class': 'td left' }, t + ' °C' ),
 						])
 					);
+				};
+				if(hasRows) {
+					tpoints_section.style.display = '';
 				};
 			};
 
@@ -446,7 +472,12 @@ return view.extend({
 					G.getElementById('label_50').firstChild.data = '%d °C'.format(info.label_50);
 					G.getElementById('label_75').firstChild.data = '%d °C'.format(info.label_75);
 
-					tab.querySelector('[data-graph="scale"]').firstChild.data = _('(%d minute window, %d second interval)').format(info.timeframe, info.interval);
+					let scaleText = _('(%d minute window, %d second interval)').format(info.timeframe, info.interval);
+					if(this.pollError) {
+						let lastStr = this.lastSuccessTime ? new Date(this.lastSuccessTime).toLocaleTimeString() : '-';
+						scaleText += ` — ${_('Update error')} (${_('last OK')}: ${lastStr})`;
+					};
+					tab.querySelector('[data-graph="scale"]').firstChild.data = scaleText;
 
 					dom.content(tab.querySelector('[data-graph="temp_cur"]'), (info.line_current[0] != null && !isNaN(info.line_current[0])) ? (info.line_current[0] + ' °C') : '-');
 					dom.content(tab.querySelector('[data-graph="temp_min"]'), !isNaN(info.line_min[0]) ? (info.line_min[0] + ' °C') : '-');
@@ -467,6 +498,25 @@ return view.extend({
 					};
 					if(ohRow) {
 						ohRow.style.display = isNaN(info.temp_overheat) ? 'none' : '';
+					};
+					let tpSec = tab.querySelector('[data-graph="tpoints_section"]');
+					let tpTbl = tab.querySelector('[data-graph="tpoints_table"]');
+					if(tpSec && tpTbl) {
+						let rows = [];
+						if(info.tpoints) {
+							for(let tp of Object.values(info.tpoints)) {
+								let t = this.formatTemp(tp.temp);
+								if(isNaN(t)) {
+									continue;
+								};
+								rows.push(E('tr', { 'class': 'tr' }, [
+									E('td', { 'class': 'td left' }, [ tp.type ]),
+									E('td', { 'class': 'td left' }, t + ' °C' ),
+								]));
+							};
+						};
+						dom.content(tpTbl, rows);
+						tpSec.style.display = rows.length ? '' : 'none';
 					};
 				}
 			);
@@ -683,6 +733,7 @@ return view.extend({
 
 					info.temp_hot      = temp_hot;
 					info.temp_overheat = temp_overheat;
+					info.tpoints       = datasets[ctx.tpath].tpoints;
 					info.label_25 = 0.25 * info.peak;
 					info.label_50 = 0.50 * info.peak;
 					info.label_75 = 0.75 * info.peak;

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Verify /sysupgrade.tgz integrity before 80_mount_root extracts it so a
+# corrupted backup is preserved (/etc/sysupgrade.tgz.failed) and
+# S99bluecave-bank-commit defers committing the trial bank instead of
+# silently committing over a broken config restore.
+
+bluecave_verify_restore_archive() {
+	[ -f /sysupgrade.tgz ] || return 0
+
+	if ! gzip -t /sysupgrade.tgz 2>/dev/null ||
+	   ! tar tzf /sysupgrade.tgz >/dev/null 2>&1; then
+		echo "bluecave: /sysupgrade.tgz failed integrity verification; preserving backup and deferring bank commit"
+		cp -f /sysupgrade.tgz /etc/sysupgrade.tgz.failed 2>/dev/null || true
+		: > /tmp/bluecave_restore_failed
+		sync
+	fi
+}
+
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_mount_root bluecave_verify_restore_archive

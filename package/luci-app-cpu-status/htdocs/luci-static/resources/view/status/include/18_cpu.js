@@ -317,7 +317,14 @@ return baseclass.extend({
 	},
 
 	render(cpuData) {
-		if(!cpuData) return;
+		if(!cpuData) {
+			this.lastStatArray = null;
+			let msg = this.lastSuccessTime ?
+				_('CPU status update failed (last OK: %s)').format(this.lastSuccessTime.toLocaleTimeString()) :
+				_('CPU status unavailable');
+			return E('div', { 'class': 'alert-message warning' }, msg);
+		};
+		this.lastSuccessTime = new Date();
 
 		let cpuStatArray = this.parseProcData(cpuData);
 

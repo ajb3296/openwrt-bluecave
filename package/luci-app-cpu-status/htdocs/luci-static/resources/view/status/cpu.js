@@ -145,7 +145,10 @@ return view.extend({
 
 	getCPUData(cpu_data) {
 		return L.resolveDefault(fs.read('/proc/stat'), null).then(cpu_data => {
+			let now = new Date().getTime();
 			if(cpu_data) {
+				this.lastSuccessTime = now;
+				this.pollError = false;
 				let cpu_stat_array = this.parseProcData(cpu_data);
 
 				// For single-core CPU
@@ -172,7 +175,7 @@ return view.extend({
 
 					let load_array = this.CPUDevices[num].load;
 					load_array.push([
-						new Date().getTime(),
+						now,
 						(total !== undefined && total !== null) ? total : NaN,
 						(user  !== undefined && user  !== null) ? user  : NaN,
 						(sys   !== undefined && sys   !== null) ? sys   : NaN,
@@ -182,7 +185,18 @@ return view.extend({
 						load_array.shift();
 					};
 				};
-
+			} else {
+				this.pollError = true;
+				this.lastStatArray = null;
+				for(let dev of Object.values(this.CPUDevices)) {
+					if(!dev || !dev.load) {
+						continue;
+					};
+					dev.load.push([ now, NaN, NaN, NaN, NaN ]);
+					if(dev.load.length > this.dataBufferSize) {
+						dev.load.shift();
+					};
+				};
 			};
 			return this.CPUDevices;
 		});
@@ -357,31 +371,67 @@ return view.extend({
 
 					data_scale = ctx.height / peak;
 
-					/* plot data */
+					/* plot data: break path on missing (NaN) samples while keeping 0% plotted */
 					for(let i = 0, di = 0; di < lines.length; di++) {
 						if(lines[di] == null) {
 							continue;
 						};
 
 						let el = ctx.svg.firstElementChild.getElementById(lines[di].line);
-						let pt = '0,' + ctx.height;
-						let y  = ctx.height;
-
 						if(!el) {
 							i++;
 							continue;
 						};
 
-						for(let j = 0; j < values[i].length; j++) {
-							let x = j * ctx.step;
+						let vals = values[i];
+						let dParts = [];
+						let j = 0;
+						while(j < vals.length) {
+							if(vals[j] == null || isNaN(vals[j])) {
+								j++;
+								continue;
+							};
 
-							y  = ctx.height - Math.floor(values[i][j] * data_scale);
-							y  = isNaN(y) ? ctx.height + 1 : Math.max(0, Math.min(ctx.height, y));
-							pt += ` ${x},${y}`;
+							let start = j;
+							while(j < vals.length && vals[j] != null && !isNaN(vals[j])) {
+								j++;
+							};
+							let end = j - 1;
+							let xStart = start * ctx.step;
+							let seg = `M ${xStart},${ctx.height}`;
+							let lastY = ctx.height;
+
+							for(let k = start; k <= end; k++) {
+								let x = k * ctx.step;
+								let y = ctx.height - Math.floor(vals[k] * data_scale);
+								y = Math.max(0, Math.min(ctx.height, y));
+								seg += ` L ${x},${y}`;
+								lastY = y;
+							};
+
+							let xEnd = (end === vals.length - 1) ? ctx.width :
+								((start === end) ? Math.min(ctx.width, xStart + 1) : (end * ctx.step));
+							if(xEnd !== end * ctx.step) {
+								seg += ` L ${xEnd},${lastY}`;
+							};
+							seg += ` L ${xEnd},${ctx.height}`;
+							dParts.push(seg);
 						};
 
-						pt += ` ${ctx.width},${y} ${ctx.width},${ctx.height}`;
-						el.setAttribute('points', pt);
+						if(el.tagName && el.tagName.toLowerCase() === 'path') {
+							el.setAttribute('d', dParts.join(' '));
+						} else {
+							let pt = '0,' + ctx.height;
+							let y  = ctx.height;
+							for(let k = 0; k < vals.length; k++) {
+								let x = k * ctx.step;
+								y = ctx.height - Math.floor(vals[k] * data_scale);
+								y = isNaN(y) ? ctx.height + 1 : Math.max(0, Math.min(ctx.height, y));
+								pt += ` ${x},${y}`;
+							};
+							pt += ` ${ctx.width},${y} ${ctx.width},${ctx.height}`;
+							el.setAttribute('points', pt);
+						};
 
 						i++;
 					};
@@ -472,7 +522,12 @@ return view.extend({
 					G.getElementById('label_50').firstChild.data = '%d %%'.format(info.label_50);
 					G.getElementById('label_75').firstChild.data = '%d %%'.format(info.label_75);
 
-					tab.querySelector('[data-graph="scale"]').firstChild.data = _('(%d minute window, %d second interval)').format(info.timeframe, info.interval);
+					let scaleText = _('(%d minute window, %d second interval)').format(info.timeframe, info.interval);
+					if(this.pollError) {
+						let lastStr = this.lastSuccessTime ? new Date(this.lastSuccessTime).toLocaleTimeString() : '-';
+						scaleText += ` — ${_('Update error')} (${_('last OK')}: ${lastStr})`;
+					};
+					tab.querySelector('[data-graph="scale"]').firstChild.data = scaleText;
 
 					let fmt = v => (v != null && !isNaN(v)) ? (v + ' %') : '-';
 

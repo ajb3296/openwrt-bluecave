@@ -8,7 +8,13 @@ uci -q get firewall.@defaults[0] >/dev/null || exit 0
 
 uci set firewall.bluecave_defaults=bluecave_defaults
 uci set firewall.bluecave_defaults.applied='1'
-if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ]; then
+
+# Only enable offloading automatically on a fresh install: if SSH host keys
+# already exist (restored from a pre-v2.0 backup where LuCI saved "None" by
+# deleting flow_offloading/flow_offloading_hw), preserve the user's choice.
+if [ ! -f /etc/dropbear/dropbear_ed25519_host_key ] &&
+   [ ! -f /etc/dropbear/dropbear_rsa_host_key ] &&
+   [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ]; then
 	uci set firewall.@defaults[0].flow_offloading='1'
 	if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" ]; then
 		uci set firewall.@defaults[0].flow_offloading_hw='1'

@@ -54,7 +54,7 @@ while [ -n "$1" ]; do
 		-r|--restore-backup) CONF_RESTORE="$2" NEED_IMAGE=1; shift;;
 		-l|--list-backup) CONF_BACKUP_LIST=1;;
 		-f) CONF_IMAGE="$2"; shift;;
-		-s) USE_CURR_PART=1;;
+		-s) export USE_CURR_PART=1;;
 		-F|--force) export FORCE=1;;
 		-T|--test) TEST=1;;
 		-h|--help) HELP=1; break;;
@@ -442,7 +442,24 @@ if [ -n "$CONF_IMAGE" ]; then
 			exit 1
 		;;
 	esac
-	get_image "$CONF_IMAGE" "cat" > "$CONF_TAR"
+	if [ $TEST -eq 1 ]; then
+		if ! get_image "$CONF_IMAGE" "cat" | gzip -t 2>/dev/null ||
+		   ! get_image "$CONF_IMAGE" "cat" | tar tzf - >/dev/null 2>&1; then
+			echo "Invalid or corrupted config archive: $CONF_IMAGE" >&2
+			exit 1
+		fi
+	else
+		if [ ! -f "$CONF_IMAGE" ] || [ ! "$CONF_IMAGE" -ef "$CONF_TAR" ]; then
+			get_image "$CONF_IMAGE" "cat" > "$CONF_TAR" || {
+				echo "Failed to copy config archive: $CONF_IMAGE" >&2
+				exit 1
+			}
+		fi
+		if ! gzip -t "$CONF_TAR" 2>/dev/null || ! tar tzf "$CONF_TAR" >/dev/null 2>&1; then
+			echo "Invalid or corrupted config archive: $CONF_IMAGE" >&2
+			exit 1
+		fi
+	fi
 	export SAVE_CONFIG=1
 elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
 	[ $TEST -eq 1 ] || create_backup_archive "$CONF_TAR" || exit

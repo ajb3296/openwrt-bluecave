@@ -72,16 +72,23 @@ dev_rps_mask() {
 apply() {
 	mkdir -p /var/lock 2>/dev/null
 	(
-		local q dev steering rmask
+		local q dev steering flows rmask sock_flows
 		flock -x 9 2>/dev/null || true
 		pin_irqs
 		tune_cbm_napi
 		steering="$(uci -q get network.@globals[0].packet_steering)"
+		flows="$(uci -q get network.@globals[0].steering_flows)"
+		case "$flows" in
+			''|*[!0-9]*) flows=0 ;;
+		esac
 		if [ "$steering" = "0" ]; then
 			echo 0 > /proc/sys/net/core/rps_default_mask 2>/dev/null
+		elif [ "$steering" = "2" ]; then
+			echo f > /proc/sys/net/core/rps_default_mask 2>/dev/null
 		else
 			echo 8 > /proc/sys/net/core/rps_default_mask 2>/dev/null
 		fi
+		sock_flows=0
 		for q in /sys/class/net/*/queues/rx-*; do
 			[ -e "$q/rps_cpus" ] || continue
 			dev=${q#/sys/class/net/}
@@ -89,11 +96,23 @@ apply() {
 			[ "$dev" = "lo" ] && continue
 			if [ "$steering" = "0" ]; then
 				rmask=0
+			elif [ "$steering" = "2" ]; then
+				rmask=f
 			else
 				rmask="$(dev_rps_mask "$dev")"
 			fi
 			echo "$rmask" > "$q/rps_cpus" 2>/dev/null
+			if [ -e "$q/rps_flow_cnt" ]; then
+				if [ "$steering" = "0" ] || [ "$flows" -le 0 ]; then
+					echo 0 > "$q/rps_flow_cnt" 2>/dev/null
+				else
+					echo "$flows" > "$q/rps_flow_cnt" 2>/dev/null
+					sock_flows=$((sock_flows + flows))
+				fi
+			fi
 		done
+		[ -w /proc/sys/net/core/rps_sock_flow_entries ] && \
+			echo "$sock_flows" > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null
 	) 9>/var/lock/grx500-rps.lock
 }
 

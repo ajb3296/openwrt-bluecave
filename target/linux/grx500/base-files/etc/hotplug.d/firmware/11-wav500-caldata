@@ -10,10 +10,17 @@ wav500/cal_wlan0.bin|wav500/cal_wlan1.bin)
 	;;
 esac
 
-# Match wav500_ipc.c minimum calibration size (>= 128 bytes) so truncated
-# files are re-extracted instead of permanently skipped.
-if [ -f "/lib/firmware/$FIRMWARE" ] &&
-   [ "$(wc -c < "/lib/firmware/$FIRMWARE" 2>/dev/null || echo 0)" -ge 128 ]; then
+cal_valid() {
+	local f="$1" sz
+	[ -s "$f" ] || return 1
+	sz="$(wc -c < "$f" 2>/dev/null)"
+	[ -n "$sz" ] && [ "$sz" -ge 128 ] || return 1
+	hexdump -n 128 -v -e '1/1 "%02x"' "$f" 2>/dev/null | grep -q '[^0]'
+}
+
+# Match wav500_ipc.c minimum calibration size (>= 128 bytes) and reject
+# all-zero corrupt caches so factory caldata is re-extracted automatically.
+if cal_valid "/lib/firmware/$FIRMWARE"; then
 	exit 0
 fi
 
@@ -35,8 +42,7 @@ if [ -n "$inner" ] && [ -s "$inner" ]; then
 fi
 
 src="$(find "$tmp" -type f -name "$cal_file" 2>/dev/null | head -n 1)"
-if [ -n "$src" ] &&
-   [ "$(wc -c < "$src" 2>/dev/null || echo 0)" -ge 128 ]; then
+if [ -n "$src" ] && cal_valid "$src"; then
 	cp "$src" "/lib/firmware/${FIRMWARE}.tmp.$$" && \
 	chmod 0644 "/lib/firmware/${FIRMWARE}.tmp.$$" && \
 	mv "/lib/firmware/${FIRMWARE}.tmp.$$" "/lib/firmware/$FIRMWARE"

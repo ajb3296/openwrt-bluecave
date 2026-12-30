@@ -22,6 +22,9 @@ DEFAULT_PACKAGES += \
 	kmod-nls-utf8 \
 	luci-app-cpu-status \
 	luci-app-temp-status \
+	odhcpd-ipv6only \
+	ppp \
+	ppp-mod-pppoe \
 	uboot-envtools \
 	wifi-scripts \
 	wireless-regdb \

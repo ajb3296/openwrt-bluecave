@@ -62,6 +62,11 @@ platform_check_image() {
 		local board_dir="$(bluecave_board_dir "$board")"
 		local control_length kernel_length rootfs_length rootfs_type
 
+		if [ "${USE_CURR_PART:-0}" = "1" ] || [ -n "$UPGRADE_OPT_USE_CURR_PART" ]; then
+			echo "Unsupported option -s (use_curr_part): ASUS Blue Cave always flashes the inactive A/B bank"
+			return 1
+		fi
+
 		control_length="$( ($cmd < "$1" | tar xOf - "$board_dir/CONTROL" | wc -c) 2>/dev/null )"
 		[ -n "$control_length" ] && [ "$control_length" != "0" ] || {
 			echo "invalid sysupgrade tar archive"
@@ -310,15 +315,19 @@ platform_do_upgrade() {
 
 		CI_UBIPART="system_sw"
 
+		if [ -n "$UPGRADE_OPT_USE_CURR_PART" ]; then
+			echo "Unsupported option -s (use_curr_part): ASUS Blue Cave always flashes the inactive A/B bank to protect the running firmware"
+			nand_do_upgrade_failed
+		fi
+
 		if ! nand_verify_if_gzip_file "$1" "$cmd" ||
 		   ! nand_verify_tar_file "$1" "$cmd"; then
 			nand_do_upgrade_failed
 		fi
 
 		if [ -f /tmp/sysupgrade.tgz ]; then
-			local bak_cmd="$(identify_if_gzip /tmp/sysupgrade.tgz)cat"
-			if ! nand_verify_if_gzip_file /tmp/sysupgrade.tgz "$bak_cmd" ||
-			   ! nand_verify_tar_file /tmp/sysupgrade.tgz "$bak_cmd"; then
+			if ! gzip -t /tmp/sysupgrade.tgz 2>/dev/null ||
+			   ! tar tzf /tmp/sysupgrade.tgz >/dev/null 2>&1; then
 				echo "Corrupt sysupgrade configuration backup (/tmp/sysupgrade.tgz); aborting upgrade"
 				nand_do_upgrade_failed
 			fi
@@ -362,13 +371,24 @@ platform_do_upgrade() {
 		fi
 
 		local ubidev="$(nand_find_ubi "$CI_UBIPART")"
-		local bank_armed=0 vols_touched=0 revert_ok=1
+		local bank_armed=0 vols_touched=0 revert_ok=1 reset_done=0 restore_ok=0
 		if bluecave_upgrade_tar "$1" "$cmd" &&
 		   fw_setenv update_chk "$next_chk" &&
 		   [ "$(fw_printenv -n update_chk 2>/dev/null)" = "$next_chk" ]; then
 			bank_armed=1
 			if bluecave_reset_rootfs_data "$ubidev"; then
-				if nand_do_restore_config && sync; then
+				reset_done=1
+				local attempt=1
+				while [ "$attempt" -le 2 ]; do
+					if nand_do_restore_config; then
+						restore_ok=1
+						break
+					fi
+					echo "WARNING: config restore attempt ${attempt} failed; retrying..."
+					sleep 1
+					attempt=$((attempt + 1))
+				done
+				if [ "$restore_ok" = "1" ] && sync; then
 					echo "sysupgrade successful"
 					umount -a
 					reboot -f
@@ -400,7 +420,10 @@ platform_do_upgrade() {
 			fi
 			if [ -z "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
 				bluecave_create_rootfs_data "$ubidev" && \
-					nand_do_restore_config
+					nand_do_restore_config && sync
+			elif [ "$reset_done" = "1" ] && [ "$restore_ok" != "1" ] && [ -f /tmp/sysupgrade.tgz ]; then
+				echo "Attempting final config restore into recreated rootfs_data before reboot"
+				nand_do_restore_config && sync
 			fi
 		fi
 		nand_do_upgrade_failed
