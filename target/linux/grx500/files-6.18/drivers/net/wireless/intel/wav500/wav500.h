@@ -386,10 +386,11 @@ struct wav500_priv {
 	u16 man_pending_msg_id;
 	u16 man_next_slot;
 #define WAV500_MAN_REQ_MAX_SLOTS 1024
+#define WAV500_MAN_SLOT_MAX_INFLIGHT 4
 #define WAV500_MAN_SLOT_QUARANTINE_MS 30000U
 	DECLARE_BITMAP(man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
 	u16 man_slot_inflight[WAV500_MAN_REQ_MAX_SLOTS];
-	u16 man_slot_msg_id[WAV500_MAN_REQ_MAX_SLOTS];
+	u16 man_slot_msg_ids[WAV500_MAN_REQ_MAX_SLOTS][WAV500_MAN_SLOT_MAX_INFLIGHT];
 	unsigned long man_slot_quarantine_until[WAV500_MAN_REQ_MAX_SLOTS];
 	int man_err;
 	u8 man_cfm_buf[WAV500_MAN_REQ_PAYLOAD_MAX];

@@ -1683,6 +1683,14 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 		hw_sid = w0 & 0xff;
 		hw_vap_id = (w0 >> 8) & 0xf;
 
+		if (unlikely(!ring->rx_cbm && idx < ring->buf_count &&
+			     test_bit(idx, ring->rx_def_bm))) {
+			dev_warn_ratelimited(dev,
+					     "RX duplicate HD for deferred idx=%u; dropping\n",
+					     idx);
+			continue;
+		}
+
 		if (ring->rx_cbm && idx < ring->buf_count && hw_sid != 0x80 &&
 		    len >= ETH_HLEN && off + len <= ring->buf_stride &&
 		    ring->rx_cbm_va[idx]) {
@@ -1827,7 +1835,6 @@ static u32 wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 	dma_addr_t done_dmas[64];
 	u16 done_lens[64];
 	u32 total_consumed = 0;
-	u32 wake_thresh;
 	unsigned long flags;
 	bool done = false;
 
@@ -1888,6 +1895,14 @@ static u32 wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 			break;
 	}
 
+	return total_consumed;
+}
+
+static void wav500_maybe_wake_queues(struct wav500_priv *priv)
+{
+	struct wav500_dp_ring *ring = &priv->tx_ring;
+	u32 wake_thresh;
+
 	/* Break both data-TX and BSS-TX (EAPOL) flow-control lost-wakeup
 	 * (O(1) via in_use_cnt) with wake hysteresis so we do not thrash
 	 * stop/wake on single slots.
@@ -1909,7 +1924,6 @@ static u32 wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 				netif_wake_queue(vif->ndev);
 		}
 	}
-	return total_consumed;
 }
 
 static bool wav500_dp_rings_have_work(struct wav500_priv *priv)
@@ -2002,6 +2016,7 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	spin_unlock_bh(&priv->dp_lock);
 
 	tx_work = wav500_drain_data_tx(priv, budget);
+	wav500_maybe_wake_queues(priv);
 	rx_work = wav500_drain_data_rx(priv, budget);
 	total_work = bss_rx_work + bss_tx_work + tx_work + (u32)rx_work;
 

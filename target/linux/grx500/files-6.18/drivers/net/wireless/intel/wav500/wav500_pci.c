@@ -309,8 +309,8 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		bitmap_zero(priv->man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
 		memset(priv->man_slot_inflight, 0,
 		       sizeof(priv->man_slot_inflight));
-		memset(priv->man_slot_msg_id, 0,
-		       sizeof(priv->man_slot_msg_id));
+		memset(priv->man_slot_msg_ids, 0,
+		       sizeof(priv->man_slot_msg_ids));
 		memset(priv->man_slot_quarantine_until, 0,
 		       sizeof(priv->man_slot_quarantine_until));
 		spin_unlock_irqrestore(&priv->ind_lock, iflags);
@@ -521,15 +521,18 @@ static ssize_t fw_boot_store(struct device *dev, struct device_attribute *attr,
 	 * faults in the calibration loader (observed MIPS do_ade livelock even
 	 * when the netdev is down). Require a full reboot once booted.
 	 */
+	wiphy_lock(priv->wiphy);
 	mutex_lock(&priv->fw_boot_lock);
 	if (priv->fw_ready || priv->fw_booted_once) {
 		dev_err(dev,
 			"fw_boot: refusing runtime re-boot while firmware has already booted; reboot the device instead\n");
 		mutex_unlock(&priv->fw_boot_lock);
+		wiphy_unlock(priv->wiphy);
 		return -EBUSY;
 	}
 	ret = wav500_boot_firmware(priv, val != 2);
 	mutex_unlock(&priv->fw_boot_lock);
+	wiphy_unlock(priv->wiphy);
 	return ret ? ret : count;
 }
 

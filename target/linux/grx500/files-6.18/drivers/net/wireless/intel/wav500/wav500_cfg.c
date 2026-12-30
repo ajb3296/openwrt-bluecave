@@ -835,7 +835,7 @@ wav500_cfg_add_virtual_intf(struct wiphy *wiphy, const char *name,
 
 	if (READ_ONCE(priv->removing))
 		return ERR_PTR(-ENODEV);
-	if (type != NL80211_IFTYPE_AP && type != NL80211_IFTYPE_STATION)
+	if (type != NL80211_IFTYPE_AP)
 		return ERR_PTR(-EOPNOTSUPP);
 
 	for (vap_id = 0; vap_id < WAV500_MAX_VAPS; vap_id++) {

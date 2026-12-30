@@ -1,0 +1,373 @@
+From: BlueCave Bringup <bluecave@openwrt.local>
+Subject: [PATCH] grx500: harden HDMA ch_lock, TMU port enable atomicity, and GSWIP-R VLAN filtering
+
+- Serialize ltq_dma_chan_{off,open,close,desc_alloc,desc_free}() under
+  pch->ch_lock so software channel state (onoff, desc_base/phys,
+  desc_configured) stays consistent with DMA_CCTRL/DMA_CDBA.
+- Combine EPMT update and CFGCMD commit in tmu_egress_port_enable() under a
+  single tmu_lock section and log poll timeouts in TMU setup helpers.
+- Reject bridge VLAN filtering on GSWIP-R (no_vlan_filtering = true) where
+  PCE_GCTRL_0_VLAN is required by the PAE routing engine.
+- Preserve priv->vlans[idx].bridge when gswip_vlan_active_remove() fails HW
+  table write, and serialize gswip_pce_load_microcode() under pce_table_lock.
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1483,10 +1483,14 @@
+ int ltq_dma_chan_off(u32 chan)
+ {
+ 	struct dmax_chan *pch = dma_chan_l2p(chan);
++	int ret;
+ 
+ 	if (WARN_ON(!pch))
+ 		return -EINVAL;
+-	return dma_chan_off(pch);
++	mutex_lock(&pch->ch_lock);
++	ret = dma_chan_off(pch);
++	mutex_unlock(&pch->ch_lock);
++	return ret;
+ }
+ 
+ /*
+@@ -1635,9 +1639,15 @@
+ {
+ 	struct dmax_chan *pch = dma_chan_l2p(chan);
+ 
+-	if (WARN_ON(!pch || !pch->desc_configured))
++	if (WARN_ON(!pch))
++		return -EINVAL;
++	mutex_lock(&pch->ch_lock);
++	if (WARN_ON(!pch->desc_configured)) {
++		mutex_unlock(&pch->ch_lock);
+ 		return -EINVAL;
++	}
+ 	dma_chan_open(pch);
++	mutex_unlock(&pch->ch_lock);
+ 	return 0;
+ }
+ 
+@@ -1659,7 +1669,9 @@
+ 
+ 	if (WARN_ON(!pch))
+ 		return -EINVAL;
++	mutex_lock(&pch->ch_lock);
+ 	dma_chan_close(pch);
++	mutex_unlock(&pch->ch_lock);
+ 	return 0;
+ }
+ 
+@@ -1725,18 +1737,22 @@
+ 		return -EINVAL;
+ 	}
+ 
++	mutex_lock(&pch->ch_lock);
+ 	if (pch->desc_base) {
+ 		dev_err(pctrl->dev,
+ 			"%s chan %d desc already allocated\n",
+ 			pch->device_id ? pch->device_id : "(unnamed)",
+ 			pch->nr);
++		mutex_unlock(&pch->ch_lock);
+ 		return -EINVAL;
+ 	}
+ 
+ 	bytes = (size_t)desc_num * pctrl->desc_size;
+ 	vaddr = dma_alloc_coherent(pctrl->dev, bytes, &phys, GFP_KERNEL);
+-	if (!vaddr)
++	if (!vaddr) {
++		mutex_unlock(&pch->ch_lock);
+ 		return -ENOMEM;
++	}
+ 
+ 	if (phys < PHYS_OFFSET || phys >= HDMA_UNCAC_DRAM_LIMIT ||
+ 	    bytes > HDMA_UNCAC_DRAM_LIMIT - phys) {
+@@ -1746,6 +1762,7 @@
+ 			(unsigned long)PHYS_OFFSET,
+ 			(unsigned long)HDMA_UNCAC_DRAM_LIMIT);
+ 		dma_free_coherent(pctrl->dev, bytes, vaddr, phys);
++		mutex_unlock(&pch->ch_lock);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -1759,6 +1776,7 @@
+ 		"%s chan %d desc_base=0x%08x desc_phys=0x%llx desc_len=%u\n",
+ 		dma_get_name_by_cid(pctrl->cid), pch->nr, pch->desc_base,
+ 		(unsigned long long)pch->desc_phys, desc_num);
++	mutex_unlock(&pch->ch_lock);
+ 	return 0;
+ }
+ 
+@@ -1785,8 +1803,11 @@
+ 		return -EINVAL;
+ 	pctrl = dma_chan_get_controller(pch);
+ 
+-	if (!pch->desc_base)
++	mutex_lock(&pch->ch_lock);
++	if (!pch->desc_base) {
++		mutex_unlock(&pch->ch_lock);
+ 		return 0;
++	}
+ 
+ 	/*
+ 	 * desc_alloc_va NULL with desc_base set means this channel does not OWN
+@@ -1808,6 +1829,7 @@
+ 		pch->curr_desc = 0;
+ 		pch->prev_desc = 0;
+ 		pch->desc_configured = false;
++		mutex_unlock(&pch->ch_lock);
+ 		return 0;
+ 	}
+ 
+@@ -1820,6 +1842,7 @@
+ 	pch->curr_desc = 0;
+ 	pch->prev_desc = 0;
+ 	pch->desc_configured = false;
++	mutex_unlock(&pch->ch_lock);
+ 	return 0;
+ }
+ 
+--- a/drivers/net/ethernet/lantiq/tmu/drv_tmu_ll.c
++++ b/drivers/net/ethernet/lantiq/tmu/drv_tmu_ll.c
+@@ -217,21 +217,17 @@
+ 	return ret;
+ }
+ 
+-/* Atomic read-modify-write of EPMT[epn] under a single tmu_lock section. */
+-static int tmu_epmt_update(u32 epn, bool set_epe, u32 new_epe,
+-			   bool set_sbid, u32 new_sbid)
++/* Atomic read-modify-write of EPMT[epn] (caller holds tmu_lock). */
++static int tmu_epmt_update_locked(u32 epn, bool set_epe, u32 new_epe,
++				  bool set_sbid, u32 new_sbid)
+ {
+ 	u32 tmp;
+-	unsigned long flags;
+ 	int ret;
+ 
+-	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(TMU_EPMTC_EMR | epn, TMU_EPMTC_OFFSET);
+ 	ret = tmu_poll_val(TMU_EPMTC_OFFSET, TMU_EPMTC_VAL);
+-	if (ret) {
+-		spin_unlock_irqrestore(&tmu_lock, flags);
++	if (ret)
+ 		return ret;
+-	}
+ 	tmp = tmu_r32(TMU_EPMT_OFFSET);
+ 	if (set_sbid)
+ 		tmp = (tmp & ~TMU_EPMT_SBID_MASK) | (new_sbid & TMU_EPMT_SBID_MASK);
+@@ -243,7 +239,17 @@
+ 	}
+ 	tmu_w32(tmp, TMU_EPMT_OFFSET);
+ 	tmu_w32(TMU_EPMTC_EMW | epn, TMU_EPMTC_OFFSET);
+-	ret = tmu_poll_val(TMU_EPMTC_OFFSET, TMU_EPMTC_VAL);
++	return tmu_poll_val(TMU_EPMTC_OFFSET, TMU_EPMTC_VAL);
++}
++
++static int tmu_epmt_update(u32 epn, bool set_epe, u32 new_epe,
++			   bool set_sbid, u32 new_sbid)
++{
++	unsigned long flags;
++	int ret;
++
++	spin_lock_irqsave(&tmu_lock, flags);
++	ret = tmu_epmt_update_locked(epn, set_epe, new_epe, set_sbid, new_sbid);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
+ 	return ret;
+ }
+@@ -690,7 +696,9 @@
+  */
+ void tmu_egress_port_enable(uint32_t epn, bool ena)
+ {
++	unsigned long flags;
+ 	u32 cfgcmd = 0;
++	int ret;
+ 
+ 	if (!atomic_read(&tmu_init_done)) {
+ 		WARN_ONCE(1, "%s called before tmu_init\n", __func__);
+@@ -699,9 +707,16 @@
+ 
+ 	cfgcmd |= ena ? TMU_CFGCMD_CMD_EP_ON : TMU_CFGCMD_CMD_EP_OFF;
+ 	cfgcmd |= (epn << TMU_CFGEPN_EPN_OFFSET) & TMU_CFGEPN_EPN_MASK;
+-	if (tmu_epmt_update(epn, true, ena ? 1 : 0, false, 0))
+-		return;
+-	(void)tmu_cfgcmd_write(cfgcmd);
++	spin_lock_irqsave(&tmu_lock, flags);
++	ret = tmu_epmt_update_locked(epn, true, ena ? 1 : 0, false, 0);
++	if (!ret) {
++		tmu_w32(cfgcmd, TMU_CFGCMD_OFFSET);
++		ret = tmu_poll_val(TMU_CFGCMD_OFFSET, TMU_CFGCMD_VAL);
++	}
++	spin_unlock_irqrestore(&tmu_lock, flags);
++	if (ret)
++		pr_warn_ratelimited("tmu: egress port %u %s failed: %d\n",
++				    epn, ena ? "enable" : "disable", ret);
+ }
+ 
+ /*
+@@ -741,16 +756,22 @@
+ 	tmu_w32(TMU_SBOTC_RW_W | sbid, TMU_SBOTC_OFFSET);
+ 	if (tmu_poll_val(TMU_SBOTC_OFFSET, TMU_SBOTC_VAL)) {
+ 		spin_unlock_irqrestore(&tmu_lock, flags);
++		pr_warn_ratelimited("tmu: SBOT[%u] write timeout\n", sbid);
+ 		return;
+ 	}
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
+ 
+ 	if (v == 0) {
+ 		/* tmu_egress_port_link_set: EPMT[omid].SBID = sbid (keep EPE). */
+-		(void)tmu_epmt_update(omid, false, 0, true, sbid);
++		int ret = tmu_epmt_update(omid, false, 0, true, sbid);
++
++		if (ret)
++			pr_warn_ratelimited("tmu: EPMT[%u] link SBID=%u failed: %d\n",
++					    omid, sbid, ret);
+ 	} else {
+ 		/* Higher-level SB input link (unused for flat LAN path). */
+ 		u32 sbit0 = TMU_SBITR0_SIE_EN | TMU_SBITR0_SIT_SBID;
++		int ret;
+ 
+ 		sbit0 |= (weight << TMU_SBITR0_IWGT_OFFSET) &
+ 			 TMU_SBITR0_IWGT_MASK;
+@@ -761,8 +782,11 @@
+ 		tmu_w32(0, TMU_SBITR2_OFFSET);
+ 		tmu_w32(0, TMU_SBITR3_OFFSET);
+ 		tmu_w32(TMU_SBITC_RW_W | TMU_SBITC_SEL | omid, TMU_SBITC_OFFSET);
+-		(void)tmu_poll_val(TMU_SBITC_OFFSET, TMU_SBITC_VAL);
++		ret = tmu_poll_val(TMU_SBITC_OFFSET, TMU_SBITC_VAL);
+ 		spin_unlock_irqrestore(&tmu_lock, flags);
++		if (ret)
++			pr_warn_ratelimited("tmu: SBIT[%u] link write failed: %d\n",
++					    omid, ret);
+ 	}
+ }
+ 
+@@ -776,9 +800,15 @@
+ 	u32 qtht[5];
+ 	u32 sbit0;
+ 
++	int ret;
++
+ 	/* QEMT / QSMT absolute write (tables are zeroed at init). */
+-	tmu_qemt_write(qid, (epn << TMU_QEMT_EPN_OFFSET) & TMU_QEMT_EPN_MASK);
+-	tmu_qsmt_write(qid, (sbin << TMU_QSMT_SBIN_OFFSET) & TMU_QSMT_SBIN_MASK);
++	ret = tmu_qemt_write(qid, (epn << TMU_QEMT_EPN_OFFSET) & TMU_QEMT_EPN_MASK);
++	if (ret)
++		pr_warn_ratelimited("tmu: QEMT[%u] write failed: %d\n", qid, ret);
++	ret = tmu_qsmt_write(qid, (sbin << TMU_QSMT_SBIN_OFFSET) & TMU_QSMT_SBIN_MASK);
++	if (ret)
++		pr_warn_ratelimited("tmu: QSMT[%u] write failed: %d\n", qid, ret);
+ 
+ 	/* tmu_equeue_enable(qid, 1) + tmu_reset_queue_threshold(qid): set the
+ 	 * AVM default WRED/tail-drop thresholds with QE=1.
+@@ -788,11 +818,16 @@
+ 	qtht[2] = (TMU_QTHT2_DEFAULT << 16) | TMU_QTHT2_DEFAULT;
+ 	qtht[3] = (TMU_QTHT3_WRED_DEFAULT << 16) | TMU_QTHT3_WRED_DEFAULT;
+ 	qtht[4] = (TMU_QTHT4_1_DEFAULT << 16) | TMU_QTHT4_0_DEFAULT;
+-	tmu_qtht_write(qid, qtht);
++	ret = tmu_qtht_write(qid, qtht);
++	if (ret)
++		pr_warn_ratelimited("tmu: QTHT[%u] write failed: %d\n", qid, ret);
+ 
+-	tmu_cfgcmd_write(TMU_CFGCMD_CMD_SB_INPUT_ON |
+-			 ((sbin << TMU_CFGSBIN_SBIN_OFFSET) &
+-			  TMU_CFGSBIN_SBIN_MASK));
++	ret = tmu_cfgcmd_write(TMU_CFGCMD_CMD_SB_INPUT_ON |
++			       ((sbin << TMU_CFGSBIN_SBIN_OFFSET) &
++				TMU_CFGSBIN_SBIN_MASK));
++	if (ret)
++		pr_warn_ratelimited("tmu: CFGCMD SB_INPUT_ON(%u) failed: %d\n",
++				    sbin, ret);
+ 
+ 	/* SBIT[sbin] input link -> qid (AVM tmu_sched_blk_in_link_set fresh):
+ 	 * SIE=1, SIT=0 (qsid is a queue id), IWGT=0, token bucket disabled.
+@@ -805,8 +840,11 @@
+ 	tmu_w32(0, TMU_SBITR2_OFFSET);
+ 	tmu_w32(0, TMU_SBITR3_OFFSET);
+ 	tmu_w32(TMU_SBITC_RW_W | TMU_SBITC_SEL | sbin, TMU_SBITC_OFFSET);
+-	(void)tmu_poll_val(TMU_SBITC_OFFSET, TMU_SBITC_VAL);
++	ret = tmu_poll_val(TMU_SBITC_OFFSET, TMU_SBITC_VAL);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
++	if (ret)
++		pr_warn_ratelimited("tmu: SBIT[%u] queue %u link failed: %d\n",
++				    sbin, qid, ret);
+ }
+ 
+ void tmu_create_flat_egress_path(uint16_t num_ports, uint16_t base_epn,
+--- a/drivers/net/dsa/lantiq/lantiq_gswip.h
++++ b/drivers/net/dsa/lantiq/lantiq_gswip.h
+@@ -330,6 +330,7 @@
+ 	 */
+ 	const s16 *rmon_table;
+ 	bool supports_2500m;
++	bool no_vlan_filtering;
+ 	const struct gswip_pce_microcode (*pce_microcode)[];
+ 	size_t pce_microcode_size;
+ 	enum dsa_tag_protocol tag_protocol;
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
+@@ -1430,6 +1430,7 @@
+ 	.hw_info = {
+ 		.max_ports = GSWIP_XRX500_R_MAX_PORTS,
+ 		.allowed_cpu_ports = BIT(0),
++		.no_vlan_filtering = true,
+ 		.mii_cfg = { [0 ... GSWIP_MAX_PORTS - 1] = -1 },
+ 		.mii_pcdu = { [0 ... GSWIP_MAX_PORTS - 1] = -1 },
+ 		.mdio_layout = &gswip_xrx500_mdio_layout,
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -639,8 +639,9 @@
+ static int gswip_pce_load_microcode(struct gswip_priv *priv)
+ {
+ 	int i;
+-	int err;
++	int err = 0;
+ 
++	mutex_lock(&priv->pce_table_lock);
+ 	regmap_write_bits(priv->gswip, GSWIP_PCE_TBL_CTRL,
+ 			  GSWIP_PCE_TBL_CTRL_ADDR_MASK |
+ 			  GSWIP_PCE_TBL_CTRL_OPMOD_MASK |
+@@ -665,14 +666,16 @@
+ 		err = gswip_switch_r_timeout(priv, GSWIP_PCE_TBL_CTRL,
+ 					     GSWIP_PCE_TBL_CTRL_BAS);
+ 		if (err)
+-			return err;
++			goto out;
+ 	}
+ 
+ 	/* tell the switch that the microcode is loaded */
+ 	regmap_set_bits(priv->gswip, GSWIP_PCE_GCTRL_0,
+ 			GSWIP_PCE_GCTRL_0_MC_VALID);
+ 
+-	return 0;
++out:
++	mutex_unlock(&priv->pce_table_lock);
++	return err;
+ }
+ 
+ static void gswip_port_commit_pvid(struct gswip_priv *priv, int port)
+@@ -743,6 +746,12 @@
+ {
+ 	struct gswip_priv *priv = ds->priv;
+ 
++	if (vlan_filtering && priv->hw_info->no_vlan_filtering) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "VLAN filtering is unsupported on GSWIP-R with PAE routing");
++		return -EOPNOTSUPP;
++	}
++
+ 	if (vlan_filtering) {
+ 		/* Use tag based VLAN */
+ 		regmap_write_bits(priv->gswip, GSWIP_PCE_VCTRL(port),
+@@ -996,11 +1005,13 @@
+ 	vlan_active.table = GSWIP_TABLE_ACTIVE_VLAN;
+ 	vlan_active.valid = false;
+ 	err = gswip_pce_table_entry_write(priv, &vlan_active);
+-	if (err)
++	if (err) {
+ 		dev_err(priv->dev, "failed to delete active VLAN: %d\n", err);
++		return err;
++	}
+ 	priv->vlans[idx].bridge = NULL;
+ 
+-	return err;
++	return 0;
+ }
+ 
+ static int gswip_vlan_add(struct gswip_priv *priv, struct net_device *bridge,

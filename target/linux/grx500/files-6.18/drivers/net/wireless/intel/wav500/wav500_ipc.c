@@ -204,6 +204,40 @@ static void wav500_ipc_ring_push(struct wav500_priv *priv, u32 entry)
 	spin_unlock_irqrestore(&priv->ring_lock, flags);
 }
 
+/* Caller holds priv->ind_lock. */
+static bool wav500_man_slot_has_msg_id(const struct wav500_priv *priv,
+				       u16 slot, u16 id12)
+{
+	u16 i, cnt = min_t(u16, priv->man_slot_inflight[slot],
+			   WAV500_MAN_SLOT_MAX_INFLIGHT);
+
+	for (i = 0; i < cnt; i++) {
+		if (priv->man_slot_msg_ids[slot][i] == id12)
+			return true;
+	}
+	return false;
+}
+
+/* Caller holds priv->ind_lock. */
+static bool wav500_man_slot_remove_msg_id(struct wav500_priv *priv,
+					  u16 slot, u16 id12)
+{
+	u16 i, cnt = min_t(u16, priv->man_slot_inflight[slot],
+			   WAV500_MAN_SLOT_MAX_INFLIGHT);
+
+	for (i = 0; i < cnt; i++) {
+		if (priv->man_slot_msg_ids[slot][i] == id12) {
+			for (; i + 1 < cnt; i++)
+				priv->man_slot_msg_ids[slot][i] =
+					priv->man_slot_msg_ids[slot][i + 1];
+			priv->man_slot_msg_ids[slot][cnt - 1] = 0;
+			priv->man_slot_inflight[slot]--;
+			return true;
+		}
+	}
+	return false;
+}
+
 void wav500_ipc_poll_rx(struct wav500_priv *priv)
 {
 	struct wav500_chi *chi = &priv->chi;
@@ -248,16 +282,22 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 
 			priv->man_cfm_count++;
 			if (idx < WAV500_MAN_REQ_MAX_SLOTS) {
-				if (priv->man_slot_inflight[idx] > 0)
-					priv->man_slot_inflight[idx]--;
-				if (priv->man_slot_inflight[idx] == 0) {
-					__clear_bit(idx, priv->man_slot_busy);
-					priv->man_slot_quarantine_until[idx] = 0;
-				} else if (!priv->man_slot_quarantine_until[idx]) {
-					unsigned long q = jiffies +
-						msecs_to_jiffies(WAV500_MAN_SLOT_QUARANTINE_MS);
+				if (wav500_man_slot_remove_msg_id(priv, idx,
+								  msg_id & 0x0fff)) {
+					if (priv->man_slot_inflight[idx] == 0) {
+						__clear_bit(idx, priv->man_slot_busy);
+						priv->man_slot_quarantine_until[idx] = 0;
+					} else if (!priv->man_slot_quarantine_until[idx]) {
+						unsigned long q = jiffies +
+							msecs_to_jiffies(WAV500_MAN_SLOT_QUARANTINE_MS);
 
-					priv->man_slot_quarantine_until[idx] = q ? q : 1UL;
+						priv->man_slot_quarantine_until[idx] = q ? q : 1UL;
+					}
+				} else {
+					dev_warn_ratelimited(dev,
+							     "unexpected MAN_CFM idx=%u id=0x%04x (inflight=%u)\n",
+							     idx, msg_id,
+							     priv->man_slot_inflight[idx]);
 				}
 			}
 			if (priv->man_pending && idx == priv->man_pending_idx &&
@@ -348,6 +388,8 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					    WAV500_MAN_REQ_MAX_SLOTS);
 				memset(priv->man_slot_inflight, 0,
 				       sizeof(priv->man_slot_inflight));
+				memset(priv->man_slot_msg_ids, 0,
+				       sizeof(priv->man_slot_msg_ids));
 				memset(priv->man_slot_quarantine_until, 0,
 				       sizeof(priv->man_slot_quarantine_until));
 				wav500_sta_clear_all_atomic(priv);
@@ -513,13 +555,14 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 			u16 cand = (priv->man_next_slot + k) % chi->man_req_bdr_cnt;
 
 			if (cand < WAV500_MAN_REQ_MAX_SLOTS &&
-			    !test_bit(cand, priv->man_slot_busy)) {
+			    !test_bit(cand, priv->man_slot_busy) &&
+			    priv->man_slot_inflight[cand] < WAV500_MAN_SLOT_MAX_INFLIGHT) {
+				u16 pos = priv->man_slot_inflight[cand]++;
+
 				slot_idx = cand;
 				priv->man_next_slot = (cand + 1) % chi->man_req_bdr_cnt;
 				__set_bit(cand, priv->man_slot_busy);
-				if (priv->man_slot_inflight[cand] < U16_MAX)
-					priv->man_slot_inflight[cand]++;
-				priv->man_slot_msg_id[cand] = msg_id & 0x0fff;
+				priv->man_slot_msg_ids[cand][pos] = msg_id & 0x0fff;
 				priv->man_slot_quarantine_until[cand] = 0;
 				found = true;
 				break;
@@ -531,21 +574,23 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 			for (k = 0; k < nslots; k++) {
 				u16 cand = (priv->man_next_slot + k) % chi->man_req_bdr_cnt;
 
-				/* Never reclaim an inflight quarantined slot for
-				 * the same msg_id (prevents delayed-CFM ABA
-				 * mis-matching since FW echoes no sequence token).
+				/* Never reclaim an inflight quarantined slot if
+				 * any active inflight entry on that slot shares
+				 * msg_id (prevents delayed-CFM ABA mis-matching
+				 * since FW echoes no sequence token).
 				 */
 				if (cand < WAV500_MAN_REQ_MAX_SLOTS &&
-				    priv->man_slot_inflight[cand] < U16_MAX &&
+				    priv->man_slot_inflight[cand] < WAV500_MAN_SLOT_MAX_INFLIGHT &&
 				    priv->man_slot_quarantine_until[cand] &&
-				    priv->man_slot_msg_id[cand] != (msg_id & 0x0fff) &&
+				    !wav500_man_slot_has_msg_id(priv, cand,
+								msg_id & 0x0fff) &&
 				    time_after_eq(now, priv->man_slot_quarantine_until[cand])) {
+					u16 pos = priv->man_slot_inflight[cand]++;
+
 					slot_idx = cand;
 					priv->man_next_slot = (cand + 1) % chi->man_req_bdr_cnt;
 					__set_bit(cand, priv->man_slot_busy);
-					if (priv->man_slot_inflight[cand] < U16_MAX)
-						priv->man_slot_inflight[cand]++;
-					priv->man_slot_msg_id[cand] = msg_id & 0x0fff;
+					priv->man_slot_msg_ids[cand][pos] = msg_id & 0x0fff;
 					priv->man_slot_quarantine_until[cand] = 0;
 					found = true;
 					reclaimed = true;
@@ -585,8 +630,8 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	spin_lock_irqsave(&priv->ind_lock, flags);
 	if (!priv->ipc_ready || priv->removing) {
 		if (slot_idx < WAV500_MAN_REQ_MAX_SLOTS) {
-			if (priv->man_slot_inflight[slot_idx] > 0)
-				priv->man_slot_inflight[slot_idx]--;
+			wav500_man_slot_remove_msg_id(priv, slot_idx,
+						      msg_id & 0x0fff);
 			if (priv->man_slot_inflight[slot_idx] == 0) {
 				__clear_bit(slot_idx, priv->man_slot_busy);
 				priv->man_slot_quarantine_until[slot_idx] = 0;
@@ -629,8 +674,10 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 		priv->man_pending = false;
 		if (slot_idx < WAV500_MAN_REQ_MAX_SLOTS) {
 			__set_bit(slot_idx, priv->man_slot_busy);
-			if (priv->man_slot_inflight[slot_idx] == 0)
+			if (priv->man_slot_inflight[slot_idx] == 0) {
+				priv->man_slot_msg_ids[slot_idx][0] = msg_id & 0x0fff;
 				priv->man_slot_inflight[slot_idx] = 1;
+			}
 			priv->man_slot_quarantine_until[slot_idx] = q ? q : 1UL;
 		}
 		ret = -ETIMEDOUT;
@@ -756,89 +803,101 @@ int wav500_load_cal(struct wav500_priv *priv)
 	}
 
 	/* Walk v5 CIS TLV list starting at offset 0x29 */
-	for (off = 0x29; off + 2 <= fw->size; ) {
-		u8 tag = fw->data[off];
-		u8 len = fw->data[off + 1];
-		const u8 *val = &fw->data[off + 2];
+	{
+		u8 cal_mac[ETH_ALEN] = {};
+		bool have_cal_mac = false;
 
-		if (tag == 0xff || tag == 0x00 || off + 2 + len > fw->size)
-			break;
+		for (off = 0x29; off + 2 <= fw->size; ) {
+			u8 tag = fw->data[off];
+			u8 len = fw->data[off + 1];
+			const u8 *val = &fw->data[off + 2];
 
-		if (tag == 0x80 && len >= 13) {
-			u8 cal_mac[ETH_ALEN];
+			if (tag == 0xff || tag == 0x00 || off + 2 + len > fw->size)
+				break;
 
-			priv->hw_type = val[0];
-			priv->hw_rev = val[1];
-			memcpy(cal_mac, &val[5], ETH_ALEN);
-			if (is_valid_ether_addr(cal_mac)) {
-				struct wav500_vif *pvif = READ_ONCE(priv->primary_vif);
-				struct net_device *ndev = pvif ? pvif->ndev : NULL;
+			if (tag == 0x80 && len >= 13) {
+				priv->hw_type = val[0];
+				priv->hw_rev = val[1];
+				memcpy(cal_mac, &val[5], ETH_ALEN);
+				have_cal_mac = is_valid_ether_addr(cal_mac);
+			} else if (tag == 0x84 && len >= 2) {
+				priv->xtal_val = get_unaligned_le16(val);
+			} else if (tag == 0x8b && len <= sizeof(priv->rssi_cal)) {
+				memcpy(priv->rssi_cal, val, len);
+				priv->rssi_cal_len = len;
+			} else if ((tag == 0x8a || tag == 0x87) && len > 1) {
+				u8 ss = val[0];
+				size_t p = 1;
 
-				/*
-				 * Only adopt calibration MAC when the interface is
-				 * not yet UP; changing dev_addr mid-start_ap breaks
-				 * hostapd's SA check in cfg80211_mlme_mgmt_tx().
-				 * Use rtnl_trylock() so we never invert fw_boot_lock/wiphy_lock
-				 * against rtnl_lock.
-				 */
-				if (ndev) {
-					if (rtnl_trylock()) {
-						if (!netif_running(ndev)) {
-							memcpy(priv->mac_addr, cal_mac, ETH_ALEN);
-							memcpy(priv->wiphy->perm_addr,
-							       priv->mac_addr, ETH_ALEN);
-							eth_hw_addr_set(ndev, priv->mac_addr);
-						} else {
-							memcpy(priv->mac_addr, ndev->dev_addr,
-							       ETH_ALEN);
-							memcpy(priv->wiphy->perm_addr,
-							       ndev->dev_addr, ETH_ALEN);
+				if (ss >= 7 && ss <= 20 &&
+				    (!priv->tpc_struct_size || priv->tpc_struct_size == ss)) {
+					priv->tpc_struct_size = ss;
+					while (p + 1 + 4 * ss <= len) {
+						u8 ch = val[p++];
+						int a;
+
+						for (a = 0; a < 4; a++) {
+							if (priv->tpc_count < ARRAY_SIZE(priv->tpc_entries)) {
+								int idx = priv->tpc_count++;
+
+								memset(&priv->tpc_entries[idx], 0,
+								       sizeof(priv->tpc_entries[idx]));
+								priv->tpc_entries[idx].chan = ch;
+								priv->tpc_entries[idx].ant = val[p] >> 6;
+								priv->tpc_entries[idx].bw = val[p + 1] >> 6;
+								memcpy(priv->tpc_entries[idx].raw, &val[p], ss);
+							}
+							p += ss;
 						}
-						rtnl_unlock();
-					} else {
-						dev_warn(&priv->pdev->dev,
-							 "caldata MAC %pM skipped (rtnl busy); keeping %pM\n",
-							 cal_mac, priv->mac_addr);
 					}
-				} else {
-					memcpy(priv->mac_addr, cal_mac, ETH_ALEN);
-					memcpy(priv->wiphy->perm_addr,
-					       priv->mac_addr, ETH_ALEN);
 				}
 			}
-		} else if (tag == 0x84 && len >= 2) {
-			priv->xtal_val = get_unaligned_le16(val);
-		} else if (tag == 0x8b && len <= sizeof(priv->rssi_cal)) {
-			memcpy(priv->rssi_cal, val, len);
-			priv->rssi_cal_len = len;
-		} else if ((tag == 0x8a || tag == 0x87) && len > 1) {
-			u8 ss = val[0];
-			size_t p = 1;
+			off += 2 + len;
+		}
 
-			if (ss >= 7 && ss <= 20 &&
-			    (!priv->tpc_struct_size || priv->tpc_struct_size == ss)) {
-				priv->tpc_struct_size = ss;
-				while (p + 1 + 4 * ss <= len) {
-					u8 ch = val[p++];
-					int a;
+		if (!priv->tpc_count || !priv->tpc_struct_size) {
+			dev_err(dev, "calibration '%s' (%zu B) has no valid Gen5 TPC table\n",
+				cal_name, fw->size);
+			release_firmware(fw);
+			return -EINVAL;
+		}
 
-					for (a = 0; a < 4; a++) {
-						if (priv->tpc_count < ARRAY_SIZE(priv->tpc_entries)) {
-							int idx = priv->tpc_count++;
+		/*
+		 * Commit calibration MAC only after TPC table validation
+		 * succeeds, and only when the interface is not yet UP;
+		 * changing dev_addr mid-start_ap breaks hostapd's SA check in
+		 * cfg80211_mlme_mgmt_tx(). Use rtnl_trylock() so we never
+		 * invert fw_boot_lock/wiphy_lock against rtnl_lock.
+		 */
+		if (have_cal_mac) {
+			struct wav500_vif *pvif = READ_ONCE(priv->primary_vif);
+			struct net_device *ndev = pvif ? pvif->ndev : NULL;
 
-							memset(&priv->tpc_entries[idx], 0,
-							       sizeof(priv->tpc_entries[idx]));
-							priv->tpc_entries[idx].chan = ch;
-							priv->tpc_entries[idx].ant = val[p] >> 6;
-							priv->tpc_entries[idx].bw = val[p + 1] >> 6;
-							memcpy(priv->tpc_entries[idx].raw, &val[p], ss);
-						}
-						p += ss;
+			if (ndev) {
+				if (rtnl_trylock()) {
+					if (!netif_running(ndev)) {
+						memcpy(priv->mac_addr, cal_mac, ETH_ALEN);
+						memcpy(priv->wiphy->perm_addr,
+						       priv->mac_addr, ETH_ALEN);
+						eth_hw_addr_set(ndev, priv->mac_addr);
+					} else {
+						memcpy(priv->mac_addr, ndev->dev_addr,
+						       ETH_ALEN);
+						memcpy(priv->wiphy->perm_addr,
+						       ndev->dev_addr, ETH_ALEN);
 					}
+					rtnl_unlock();
+				} else {
+					dev_warn(&priv->pdev->dev,
+						 "caldata MAC %pM skipped (rtnl busy); keeping %pM\n",
+						 cal_mac, priv->mac_addr);
 				}
+			} else {
+				memcpy(priv->mac_addr, cal_mac, ETH_ALEN);
+				memcpy(priv->wiphy->perm_addr,
+				       priv->mac_addr, ETH_ALEN);
 			}
 		}
-		off += 2 + len;
 	}
 
 	dev_info(dev, "loaded '%s' (%zu B): hw_type=0x%02x('%c') hw_rev=0x%02x('%c') xtal=0x%04x rssi=%uB tpc=%u(ss=%u) MAC=%pM\n",
@@ -846,13 +905,6 @@ int wav500_load_cal(struct wav500_priv *priv)
 		 priv->hw_rev, priv->hw_rev, priv->xtal_val,
 		 priv->rssi_cal_len, priv->tpc_count, priv->tpc_struct_size,
 		 priv->mac_addr);
-
-	if (!priv->tpc_count || !priv->tpc_struct_size) {
-		dev_err(dev, "calibration '%s' (%zu B) has no valid Gen5 TPC table\n",
-			cal_name, fw->size);
-		release_firmware(fw);
-		return -EINVAL;
-	}
 
 	release_firmware(fw);
 	return 0;
@@ -2262,8 +2314,8 @@ static void wav500_check_beacon_stats(struct wav500_priv *priv)
 						     treq, 7, trsp, 7, 5000)) {
 				rmb();
 				for (i = 0; i < nent && printed < 20; i++) {
-					u16 w0 = (u16)(tbuf[i * 8] << 8) | tbuf[i * 8 + 1];
-					u16 off = (u16)(tbuf[i * 8 + 4] << 8) | tbuf[i * 8 + 5];
+					u16 w0 = get_unaligned_le16(&tbuf[i * 8]);
+					u16 off = get_unaligned_le16(&tbuf[i * 8 + 4]);
 					u8 cnt = tbuf[i * 8 + 6];
 					u8 usz = (w0 & 0x7fff) >> 12;
 					u8 typ = (w0 & 0x0fff) >> 8;

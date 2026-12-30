@@ -17,6 +17,7 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/rhashtable.h>
+#include <linux/tc_act/tc_csum.h>
 #include <linux/xrx500_pae.h>
 #include <net/dsa.h>
 #include <net/flow_offload.h>
@@ -104,7 +105,7 @@ int xrx500_cbm_register_pae_ops(const struct xrx500_pae_ops *ops, void *ctx)
 		return -EINVAL;
 
 	mutex_lock(&xrx500_pae_lock);
-	if (xrx500_pae_ops && xrx500_pae_ctx != ctx) {
+	if (xrx500_pae_ops) {
 		mutex_unlock(&xrx500_pae_lock);
 		return -EBUSY;
 	}
@@ -128,6 +129,10 @@ void xrx500_cbm_unregister_pae_ops(void *ctx)
 	mutex_lock(&xrx500_pae_lock);
 	if (xrx500_pae_ctx == ctx) {
 		xrx500_pae_ft_flush_locked();
+		if (xrx500_pae_ft_ready) {
+			rhashtable_destroy(&xrx500_pae_ft);
+			xrx500_pae_ft_ready = false;
+		}
 		xrx500_pae_ops = NULL;
 		xrx500_pae_ctx = NULL;
 	}
@@ -274,6 +279,8 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		struct flow_match_control match;
 
 		flow_rule_match_control(rule, &match);
+		if (match.mask->addr_type != 0xFFFF)
+			return -EOPNOTSUPP;
 		addr_type = match.key->addr_type;
 		if (flow_rule_has_control_flags(match.mask->flags,
 						f->common.extack))
@@ -298,8 +305,18 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		struct flow_match_basic match;
 
 		flow_rule_match_basic(rule, &match);
-		if (match.mask->ip_proto != 0xFF)
+		if (match.mask->n_proto != htons(0xFFFF) ||
+		    match.mask->ip_proto != 0xFF)
 			return -EOPNOTSUPP;
+		if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
+			if (match.key->n_proto != htons(ETH_P_IP))
+				return -EOPNOTSUPP;
+		} else if (addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS) {
+			if (match.key->n_proto != htons(ETH_P_IPV6))
+				return -EOPNOTSUPP;
+		} else {
+			return -EOPNOTSUPP;
+		}
 		if (match.key->ip_proto != IPPROTO_TCP &&
 		    match.key->ip_proto != IPPROTO_UDP)
 			return -EOPNOTSUPP;
@@ -383,7 +400,11 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 				break;
 			case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
 			case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
-				if (pf.is_ipv6)
+				if (pf.is_ipv6 ||
+				    (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_TCP &&
+				     pf.l4proto != IPPROTO_TCP) ||
+				    (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_UDP &&
+				     pf.l4proto != IPPROTO_UDP))
 					return -EOPNOTSUPP;
 				if (act->mangle.offset == 0 &&
 				    act->mangle.mask == ~htonl(0xffff0000U)) {
@@ -408,9 +429,16 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 				return -EOPNOTSUPP;
 			odev = act->dev;
 			break;
-		case FLOW_ACTION_CSUM:
-		case FLOW_ACTION_PRIORITY:
+		case FLOW_ACTION_CSUM: {
+			u32 allowed_csum = TCA_CSUM_UPDATE_FLAG_IPV4HDR |
+				(pf.l4proto == IPPROTO_TCP ?
+				 TCA_CSUM_UPDATE_FLAG_TCP :
+				 TCA_CSUM_UPDATE_FLAG_UDP);
+
+			if (pf.is_ipv6 || (act->csum_flags & ~allowed_csum))
+				return -EOPNOTSUPP;
 			break;
+		}
 		default:
 			return -EOPNOTSUPP;
 		}
@@ -432,7 +460,13 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		return -EINVAL;
 
 	pf.dst_port_map = BIT(out_port);
-	pf.mtu = (u16)min_t(unsigned int, READ_ONCE(odev->mtu), ETH_DATA_LEN);
+	{
+		unsigned int odev_mtu = READ_ONCE(odev->mtu);
+
+		if (!odev_mtu || odev_mtu > ETH_DATA_LEN)
+			return -EOPNOTSUPP;
+		pf.mtu = (u16)odev_mtu;
+	}
 
 	if (has_snat) {
 		pf.upstream = true;

@@ -95,6 +95,7 @@ struct gswip_pae_node {
 	bool valid;
 	bool in_free;
 	bool quarantined;
+	bool hw_stale_live;
 	s16 handle;
 	u16 hval;
 	u16 hw_next;
@@ -385,7 +386,10 @@ static int gswip_pae_ip_get_v4(struct gswip_pae *pae, u32 ip4)
 			e->refcnt++;
 			return i;
 		}
-		if (free_idx < 0 && e->refcnt == 0)
+		/* Allocate IPv4 from the top down while IPv6 allocates 4-slot
+		 * aligned blocks from the bottom up to prevent fragmentation.
+		 */
+		if (e->refcnt == 0)
 			free_idx = i;
 		i++;
 	}
@@ -782,6 +786,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 		if (gswip_pae_rtbl_write(pae->priv, &inv, 6, 13)) {
 			gswip_pae_pin_subtables(pae, old_n);
 			new_n->quarantined = true;
+			new_n->hw_stale_live = true;
 			pae->stat_quarantined++;
 			dev_warn_ratelimited(pae->priv->dev,
 					     "PAE relocate unwind clear slot %u failed (quarantining slot)\n",
@@ -852,6 +857,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 	if (err) {
 		gswip_pae_pin_subtables(pae, new_n);
 		old_n->quarantined = true;
+		old_n->hw_stale_live = true;
 		pae->stat_quarantined++;
 		dev_warn_ratelimited(pae->priv->dev,
 				     "PAE relocate clear slot %u failed: %d (quarantining slot)\n",
@@ -928,10 +934,12 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 			}
 			/*
 			 * Reject adding a duplicate 5-tuple behind an on-chain
-			 * quarantined slot whose HW entry may still be live
-			 * (which would shadow the new flow with stale NAT/MAC).
+			 * slot whose HW entry failed invalidation and may still
+			 * be live (which would shadow the new flow with stale
+			 * NAT/MAC). Slots quarantined only for unlink failure
+			 * were already invalidated in HW and do not shadow.
 			 */
-			if (n->quarantined && gswip_pae_node_matches_key(n, flow, ext_id)) {
+			if (n->hw_stale_live && gswip_pae_node_matches_key(n, flow, ext_id)) {
 				err = -EBUSY;
 				goto err_unlock;
 			}
@@ -1083,6 +1091,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 			op.key[4] = 0;
 			if (gswip_pae_rtbl_write(pae->priv, &op, 6, 13)) {
 				pae->nodes[slot].quarantined = true;
+				pae->nodes[slot].hw_stale_live = true;
 				pae->stat_quarantined++;
 				took_free = false;
 				keep_sub = true;
@@ -1096,6 +1105,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		struct gswip_pae_node *n = &pae->nodes[slot];
 
 		n->valid = true;
+		n->hw_stale_live = false;
 		n->handle = handle;
 		n->dst_ip_idx = dst_ip_idx;
 		n->src_ip_idx = src_ip_idx;
@@ -1240,11 +1250,13 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 				     "PAE invalidate slot %u (handle %u) failed: %d (quarantining)\n",
 				     idx, handle, err);
 		n->quarantined = true;
+		n->hw_stale_live = true;
 		pae->stat_quarantined++;
 		mutex_unlock(&pae->lock);
 		return err;
 	}
 
+	n->hw_stale_live = false;
 	n->handle = -1;
 	gswip_pae_handle_free(pae, handle);
 
