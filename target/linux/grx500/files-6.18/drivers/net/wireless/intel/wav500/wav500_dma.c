@@ -1647,7 +1647,15 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 	struct wav500_dp_ring *ring = &priv->rx_ring;
 	struct device *dev = &priv->pdev->dev;
 	u32 consumed = 0, returned = 0;
-	u32 limit = min_t(u32, budget, ring->count);
+	/* Read hardware get_hds before touching ring->hds: the BAR0 MMIO read
+	 * acts as a PCIe posted-write flush and bounds consumption to HDs
+	 * whose full 32 bytes (w[0..7], including w[4]=idx in the upper 16B)
+	 * have landed in DRAM, preventing a partial-DMA tear when polling
+	 * w[3].OWN_BIT directly.
+	 */
+	u32 pending = ring->get_hds_off ? wav500_ring_get_hds(priv, ring) :
+		      (budget > 0 ? (u32)budget : 0);
+	u32 limit = budget > 0 ? min3(pending, (u32)budget, ring->count) : 0;
 
 	if (!ring->rx_cbm)
 		returned += wav500_reclaim_deferred_rx(priv);
@@ -1697,46 +1705,73 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			void *old_va = ring->rx_cbm_va[idx];
 			u8 *buf_base = (u8 *)old_va + XRX500_CBM_ZC_RX_OFFSET;
 			u8 *frame = buf_base + off;
+			u32 hw_dma = le32_to_cpu(rhd.w[2]);
+			u32 exp_dma = (u32)ring->rx_dmas[idx];
 
-			/* CBM ZC segments come from raw reserved-memory pool
-			 * (not dma_map_single); invalidate via MIPS cache op
-			 * matching alloc/re-arm/free lifecycle.
-			 */
-			dma_cache_inv((unsigned long)frame, len);
+			if (unlikely((hw_dma & ~7U) != (exp_dma & ~7U))) {
+				dev_warn_ratelimited(dev,
+						     "RX CBM DMA mismatch idx=%u hw_dma=0x%08x expect=0x%08x len=%u sid=0x%x; dropping\n",
+						     idx, hw_dma, exp_dma,
+						     len, hw_sid);
+				dma_cache_inv((unsigned long)buf_base,
+					      XRX500_CBM_ZC_SEG_SIZE -
+					      XRX500_CBM_ZC_RX_OFFSET);
+				rhd.w[2] = cpu_to_le32(exp_dma & ~7U);
+				rhd.w[3] = cpu_to_le32(
+					le32_to_cpu(rhd.w[3]) & ~(7U << 23));
+			} else {
+				/* CBM ZC segments come from raw reserved-memory pool
+				 * (not dma_map_single); invalidate via MIPS cache op
+				 * matching alloc/re-arm/free lifecycle.
+				 */
+				dma_cache_inv((unsigned long)frame, len);
 
-			if (len > WAV500_RX_COPYBREAK) {
-				u32 new_pa = 0;
-				u16 new_gen = 0;
-				void *new_va = xrx500_cbm_zc_seg_alloc(&new_pa, &new_gen);
+				if (len > WAV500_RX_COPYBREAK) {
+					u32 new_pa = 0;
+					u16 new_gen = 0;
+					void *new_va = xrx500_cbm_zc_seg_alloc(&new_pa, &new_gen);
 
-				if (new_va) {
-					dma_cache_inv((unsigned long)((u8 *)new_va +
-						      XRX500_CBM_ZC_RX_OFFSET),
-						      XRX500_CBM_ZC_SEG_SIZE -
-						      XRX500_CBM_ZC_RX_OFFSET);
-					int zc_ret = wav500_deliver_eth_cbm_zc(
-						priv, hw_vap_id, hw_sid,
-						old_va, off, len);
+					if (new_va) {
+						dma_cache_inv((unsigned long)((u8 *)new_va +
+							      XRX500_CBM_ZC_RX_OFFSET),
+							      XRX500_CBM_ZC_SEG_SIZE -
+							      XRX500_CBM_ZC_RX_OFFSET);
+						int zc_ret = wav500_deliver_eth_cbm_zc(
+							priv, hw_vap_id, hw_sid,
+							old_va, off, len);
 
-					if (zc_ret > 0) {
-						u32 new_dma = (new_pa +
-							XRX500_CBM_ZC_RX_OFFSET) & ~7U;
+						if (zc_ret > 0) {
+							u32 new_dma = (new_pa +
+								XRX500_CBM_ZC_RX_OFFSET) & ~7U;
 
-						ring->rx_cbm_va[idx] = new_va;
-						ring->rx_cbm_pa[idx] = new_pa;
-						ring->rx_cbm_gen[idx] = new_gen;
-						ring->rx_dmas[idx] = (dma_addr_t)new_dma;
-						rhd.w[2] = cpu_to_le32(new_dma);
-						rhd.w[3] = cpu_to_le32(
-							le32_to_cpu(rhd.w[3]) & ~(7U << 23));
+							ring->rx_cbm_va[idx] = new_va;
+							ring->rx_cbm_pa[idx] = new_pa;
+							ring->rx_cbm_gen[idx] = new_gen;
+							ring->rx_dmas[idx] = (dma_addr_t)new_dma;
+							rhd.w[2] = cpu_to_le32(new_dma);
+							rhd.w[3] = cpu_to_le32(
+								le32_to_cpu(rhd.w[3]) & ~(7U << 23));
+						} else {
+							xrx500_cbm_zc_seg_free(new_pa, new_gen);
+							if (zc_ret == 0)
+								wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
+											 frame, len, true);
+							dma_cache_inv((unsigned long)buf_base,
+								      XRX500_CBM_ZC_SEG_SIZE -
+								      XRX500_CBM_ZC_RX_OFFSET);
+							rhd.w[2] = cpu_to_le32(exp_dma & ~7U);
+							rhd.w[3] = cpu_to_le32(
+								le32_to_cpu(rhd.w[3]) & ~(7U << 23));
+						}
 					} else {
-						xrx500_cbm_zc_seg_free(new_pa, new_gen);
-						if (zc_ret == 0)
-							wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
-										 frame, len, true);
+						wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
+									 frame, len, true);
 						dma_cache_inv((unsigned long)buf_base,
 							      XRX500_CBM_ZC_SEG_SIZE -
 							      XRX500_CBM_ZC_RX_OFFSET);
+						rhd.w[2] = cpu_to_le32(exp_dma & ~7U);
+						rhd.w[3] = cpu_to_le32(
+							le32_to_cpu(rhd.w[3]) & ~(7U << 23));
 					}
 				} else {
 					wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
@@ -1744,13 +1779,10 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 					dma_cache_inv((unsigned long)buf_base,
 						      XRX500_CBM_ZC_SEG_SIZE -
 						      XRX500_CBM_ZC_RX_OFFSET);
+					rhd.w[2] = cpu_to_le32(exp_dma & ~7U);
+					rhd.w[3] = cpu_to_le32(
+						le32_to_cpu(rhd.w[3]) & ~(7U << 23));
 				}
-			} else {
-				wav500_deliver_eth_frame(priv, hw_vap_id, hw_sid,
-							 frame, len, true);
-				dma_cache_inv((unsigned long)buf_base,
-					      XRX500_CBM_ZC_SEG_SIZE -
-					      XRX500_CBM_ZC_RX_OFFSET);
 			}
 		} else if (!ring->rx_cbm && idx < ring->buf_count && hw_sid != 0x80 &&
 		    len >= ETH_HLEN && off + len <= ring->buf_stride &&
@@ -1801,6 +1833,9 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 			dma_cache_inv((unsigned long)buf_base,
 				      XRX500_CBM_ZC_SEG_SIZE -
 				      XRX500_CBM_ZC_RX_OFFSET);
+			rhd.w[2] = cpu_to_le32((u32)ring->rx_dmas[idx] & ~7U);
+			rhd.w[3] = cpu_to_le32(
+				le32_to_cpu(rhd.w[3]) & ~(7U << 23));
 		} else if (!ring->rx_cbm && idx < ring->buf_count &&
 			   ring->rx_pages[idx]) {
 			dma_sync_single_for_device(dev, ring->rx_dmas[idx],
@@ -1832,19 +1867,25 @@ static u32 wav500_drain_data_tx(struct wav500_priv *priv, int napi_budget)
 	dma_addr_t done_dmas[64];
 	u16 done_lens[64];
 	u32 total_consumed = 0;
+	u32 pending = ring->get_hds_off ? wav500_ring_get_hds(priv, ring) :
+		      ring->count;
+	u32 limit = min_t(u32, pending, ring->count);
 	unsigned long flags;
 	bool done = false;
+
+	if (!limit)
+		return 0;
 
 	/* Reclaim completed HDs in batches of up to 64 under tx_lock, then
 	 * unmap and napi_consume_skb() outside the lock so TX submitters on
 	 * other CPUs are never blocked behind DMA unmap / skb free.
 	 */
-	while (!done && total_consumed < ring->count) {
+	while (!done && total_consumed < limit) {
 		u32 batch = 0, i;
 
 		spin_lock_irqsave(&priv->tx_lock, flags);
 		while (batch < ARRAY_SIZE(done_skbs) &&
-		       total_consumed + batch < ring->count) {
+		       total_consumed + batch < limit) {
 			struct wav500_hd *hd = &ring->hds[ring->read_idx];
 			u32 w3, idx;
 
