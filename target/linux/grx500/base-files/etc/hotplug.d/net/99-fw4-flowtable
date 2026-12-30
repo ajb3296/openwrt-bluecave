@@ -10,6 +10,7 @@ case "$ACTION" in
 add|move) ;;
 *) exit 0 ;;
 esac
+[ -n "$INTERFACE" ] || exit 0
 case "$INTERFACE" in
 phy*-ap*) ;;
 *)

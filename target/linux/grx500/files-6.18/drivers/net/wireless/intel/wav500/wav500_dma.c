@@ -137,6 +137,7 @@ static int wav500_ring_alloc_rx_pages(struct wav500_priv *priv,
 	ring->buf_count = buf_count;
 	ring->buf_stride = WAV500_RX_BUF_SIZE;
 	ring->rx_def_cnt = 0;
+	bitmap_zero(ring->rx_def_bm, WAV500_DP_RING_SIZE);
 
 	for (i = 0; i < buf_count; i++) {
 		struct page *page = alloc_page(GFP_KERNEL);
@@ -249,6 +250,7 @@ static void wav500_ring_free_pool(struct wav500_priv *priv,
 			ring->rx_dmas[i] = 0;
 		}
 		ring->rx_def_cnt = 0;
+		bitmap_zero(ring->rx_def_bm, WAV500_DP_RING_SIZE);
 		ring->rx_paged = false;
 	}
 	if (ring->buf_pool) {
@@ -1001,14 +1003,11 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			WRITE_ONCE(priv->stas[i].tx_no_rx_since, 0);
 			atomic_set(&priv->stas[i].tx_pkts_since_rx, 0);
 			priv->stas[i].last_notify = 0;
-			u64_stats_update_begin(&priv->stas[i].rx_syncp);
-			u64_stats_set(&priv->stas[i].rx_bytes, 0);
-			WRITE_ONCE(priv->stas[i].rx_packets, 0);
-			u64_stats_update_end(&priv->stas[i].rx_syncp);
-			u64_stats_update_begin(&priv->stas[i].tx_syncp);
-			u64_stats_set(&priv->stas[i].tx_bytes, 0);
-			WRITE_ONCE(priv->stas[i].tx_packets, 0);
-			u64_stats_update_end(&priv->stas[i].tx_syncp);
+			/* Do not race u64_stats_update_begin() against active
+			 * TX/NAPI writers on an already-live entry (32-bit
+			 * seqcount requires single writer); leave byte/packet
+			 * counters monotonic on in-place SID refresh.
+			 */
 			WRITE_ONCE(priv->stas[i].last_rssi, 0);
 			smp_wmb();
 			WRITE_ONCE(priv->sta_by_sid[sid], i);
@@ -1334,6 +1333,7 @@ static u32 wav500_reclaim_deferred_rx(struct wav500_priv *priv)
 						   ring->buf_stride,
 						   DMA_FROM_DEVICE);
 			wav500_ring_push_hd_nobell(ring, &ring->rx_def_hd[idx]);
+			__clear_bit(idx, ring->rx_def_bm);
 			ring->rx_def_list[i] =
 				ring->rx_def_list[--ring->rx_def_cnt];
 			reclaimed++;
@@ -1758,11 +1758,13 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 						      off, len, DMA_FROM_DEVICE);
 			if (len > WAV500_RX_COPYBREAK &&
 			    ring->rx_def_cnt < def_cap &&
+			    !test_bit(idx, ring->rx_def_bm) &&
 			    page_ref_count(page) == 1) {
 				int zc_ret = wav500_deliver_eth_zc(priv, hw_vap_id, hw_sid,
 								   page, off, len);
 
 				if (zc_ret > 0) {
+					__set_bit(idx, ring->rx_def_bm);
 					ring->rx_def_hd[idx] = rhd;
 					ring->rx_def_off[idx] = (u8)off;
 					ring->rx_def_len[idx] = (u16)len;

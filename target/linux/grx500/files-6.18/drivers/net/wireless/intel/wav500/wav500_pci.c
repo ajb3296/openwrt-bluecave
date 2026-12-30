@@ -309,6 +309,8 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		bitmap_zero(priv->man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
 		memset(priv->man_slot_inflight, 0,
 		       sizeof(priv->man_slot_inflight));
+		memset(priv->man_slot_msg_id, 0,
+		       sizeof(priv->man_slot_msg_id));
 		memset(priv->man_slot_quarantine_until, 0,
 		       sizeof(priv->man_slot_quarantine_until));
 		spin_unlock_irqrestore(&priv->ind_lock, iflags);
@@ -536,14 +538,25 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct wav500_priv *priv = pci_get_drvdata(pdev);
+	ssize_t ret;
+
+	/* Lock order matches fw_boot_store()/wav500_boot_fw():
+	 * wiphy_lock -> fw_boot_lock. Holding fw_boot_lock prevents
+	 * wav500_dma_cleanup_rings() from freeing ring->hds while read.
+	 */
+	wiphy_lock(priv->wiphy);
+	mutex_lock(&priv->fw_boot_lock);
 
 	if (!READ_ONCE(priv->dp_inited)) {
-		return sysfs_emit(buf,
+		ret = sysfs_emit(buf,
 			"ready=%d chi_magic=0x%08x irqs=%u rx_mgmt=%u tx_mgmt=%u rx_data=%u tx_data=%u\n",
 			READ_ONCE(priv->fw_ready), priv->chi_magic_seen,
 			priv->irq_count, priv->rx_mgmt_count,
 			priv->tx_mgmt_count, priv->rx_data_count,
 			priv->tx_data_count);
+		mutex_unlock(&priv->fw_boot_lock);
+		wiphy_unlock(priv->wiphy);
+		return ret;
 	}
 
 	{
@@ -571,12 +584,10 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 				d_own_count +=
 					(le32_to_cpu(d->hds[di].w[3]) >> 31) & 1U;
 
-		wiphy_lock(priv->wiphy);
 		if (priv->primary_vif && priv->primary_vif->ndev)
 			qstop = netif_queue_stopped(priv->primary_vif->ndev);
-		wiphy_unlock(priv->wiphy);
 
-		return sysfs_emit(buf,
+		ret = sysfs_emit(buf,
 			"ready=%d chi_magic=0x%08x irqs=%u irq_stat=0x%x rx_mgmt=%u tx_mgmt=%u rx_data=%u tx_data=%u\n"
 			"bss_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u db=0x%x gh_off=0x%x\n"
 			"data_tx: get_hds=%u w=%u r=%u inuse=%u/%u head_own=%u own_bm=%u qstop=%d done=%u\n"
@@ -592,6 +603,9 @@ static ssize_t fw_boot_show(struct device *dev, struct device_attribute *attr,
 			d_own_count, qstop,
 			priv->tx_done_count, rxgh, brxgh);
 	}
+	mutex_unlock(&priv->fw_boot_lock);
+	wiphy_unlock(priv->wiphy);
+	return ret;
 }
 static ssize_t test_ap_store(struct device *dev, struct device_attribute *attr,
 			     const char *buf, size_t count)
@@ -643,9 +657,10 @@ static ssize_t coc_state_show(struct device *dev,
 	struct wav500_priv *priv = pci_get_drvdata(to_pci_dev(dev));
 
 	return sysfs_emit(buf, "enabled=%u ant=0x%02x/0x%02x pps=%u idle_s=%u\n",
-			  priv->coc_enabled ? 1 : 0,
-			  priv->cur_tx_ant, priv->cur_rx_ant,
-			  priv->coc_last_pps, priv->coc_idle_ticks);
+			  READ_ONCE(priv->coc_enabled) ? 1 : 0,
+			  READ_ONCE(priv->cur_tx_ant), READ_ONCE(priv->cur_rx_ant),
+			  READ_ONCE(priv->coc_last_pps),
+			  READ_ONCE(priv->coc_idle_ticks));
 }
 static DEVICE_ATTR_RO(coc_state);
 
@@ -760,7 +775,7 @@ static int wav500_cdev_get_cur_state(struct thermal_cooling_device *cdev,
 {
 	struct wav500_priv *priv = cdev->devdata;
 
-	*state = priv->tx_power_offset / WAV500_THERMAL_STEP_OFFSET;
+	*state = READ_ONCE(priv->tx_power_offset) / WAV500_THERMAL_STEP_OFFSET;
 	return 0;
 }
 

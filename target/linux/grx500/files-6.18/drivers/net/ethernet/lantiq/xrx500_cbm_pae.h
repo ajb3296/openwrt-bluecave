@@ -104,6 +104,10 @@ int xrx500_cbm_register_pae_ops(const struct xrx500_pae_ops *ops, void *ctx)
 		return -EINVAL;
 
 	mutex_lock(&xrx500_pae_lock);
+	if (xrx500_pae_ops && xrx500_pae_ctx != ctx) {
+		mutex_unlock(&xrx500_pae_lock);
+		return -EBUSY;
+	}
 	if (!xrx500_pae_ft_ready) {
 		err = rhashtable_init(&xrx500_pae_ft, &xrx500_pae_ht_params);
 		if (err) {
@@ -428,7 +432,7 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		return -EINVAL;
 
 	pf.dst_port_map = BIT(out_port);
-	pf.mtu = min_t(u16, READ_ONCE(odev->mtu), ETH_DATA_LEN);
+	pf.mtu = (u16)min_t(unsigned int, READ_ONCE(odev->mtu), ETH_DATA_LEN);
 
 	if (has_snat) {
 		pf.upstream = true;

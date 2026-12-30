@@ -438,11 +438,17 @@ static int gswip_pae_ip_get_v6(struct gswip_pae *pae, const u16 ip6[8])
 
 static void gswip_pae_ip_put(struct gswip_pae *pae, u16 idx)
 {
+	int err;
+
 	if (idx >= GSWIP_PAE_IP_USABLE || !pae->ip_tbl[idx].refcnt)
 		return;
 	if (--pae->ip_tbl[idx].refcnt == 0) {
 		memset(&pae->ip_tbl[idx], 0, sizeof(pae->ip_tbl[idx]));
-		gswip_pae_ip_hw_write(pae, idx, NULL, true);
+		err = gswip_pae_ip_hw_write(pae, idx, NULL, true);
+		if (err)
+			dev_warn_ratelimited(pae->priv->dev,
+					     "PAE clear IP slot %u failed: %d\n",
+					     idx, err);
 	}
 }
 
@@ -498,11 +504,17 @@ static int gswip_pae_mac_get(struct gswip_pae *pae, const u8 mac[ETH_ALEN],
 
 static void gswip_pae_mac_put(struct gswip_pae *pae, u16 idx)
 {
+	int err;
+
 	if (idx == 0 || idx >= GSWIP_PAE_MAC_SIZE || !pae->mac_tbl[idx].refcnt)
 		return;
 	if (--pae->mac_tbl[idx].refcnt == 0) {
 		memset(&pae->mac_tbl[idx], 0, sizeof(pae->mac_tbl[idx]));
-		gswip_pae_mac_hw_write(pae, idx, NULL, true);
+		err = gswip_pae_mac_hw_write(pae, idx, NULL, true);
+		if (err)
+			dev_warn_ratelimited(pae->priv->dev,
+					     "PAE clear MAC slot %u failed: %d\n",
+					     idx, err);
 	}
 }
 
@@ -551,11 +563,17 @@ static int gswip_pae_mtu_get(struct gswip_pae *pae, u16 mtu)
 
 static void gswip_pae_mtu_put(struct gswip_pae *pae, u8 idx)
 {
+	int err;
+
 	if (idx >= GSWIP_PAE_MTU_SIZE || !pae->mtu_tbl[idx].refcnt)
 		return;
 	if (--pae->mtu_tbl[idx].refcnt == 0) {
 		pae->mtu_tbl[idx].mtu = 0;
-		gswip_pae_mtu_hw_write(pae, idx, 0, true);
+		err = gswip_pae_mtu_hw_write(pae, idx, 0, true);
+		if (err)
+			dev_warn_ratelimited(pae->priv->dev,
+					     "PAE clear MTU slot %u failed: %d\n",
+					     idx, err);
 	}
 }
 
@@ -965,6 +983,10 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 			}
 		}
 	} else {
+		if (flow->nat_mode >= XRX500_PAE_MODE_NAT) {
+			err = -EOPNOTSUPP;
+			goto err_sub;
+		}
 		dst_ip_idx = gswip_pae_ip_get_v6(pae, flow->dst_ip.ip6);
 		if (dst_ip_idx < 0) {
 			err = dst_ip_idx;

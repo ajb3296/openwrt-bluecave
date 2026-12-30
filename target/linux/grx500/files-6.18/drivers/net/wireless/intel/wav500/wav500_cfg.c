@@ -344,8 +344,11 @@ static int wav500_cfg_change_virtual_intf(struct wiphy *wiphy,
 {
 	struct wav500_vif *vif = netdev_priv(dev);
 
-	if (type != NL80211_IFTYPE_AP && type != NL80211_IFTYPE_STATION)
+	if (type != NL80211_IFTYPE_AP)
 		return -EOPNOTSUPP;
+	if (vif->wdev.iftype != type &&
+	    (netif_running(dev) || vif->ap_started))
+		return -EBUSY;
 
 	vif->wdev.iftype = type;
 	return 0;

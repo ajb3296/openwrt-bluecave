@@ -1,0 +1,339 @@
+From: Blue Cave OpenWrt Bringup Contributors
+Subject: [PATCH] grx500: fix GSWIP-R port 15 VLAN slot collision and harden HDMA/TMU
+
+1. lantiq_gswip_common.c: start bridge Active VLAN / Mapping slot search
+   and allocation at max_ports + 1 (gswip_vlan_bridge_start()) so
+   GSWIP-R WAN port 15's standalone slot (port + 1 = 16) cannot collide
+   with the first bridge VLAN slot (16) during bridge join/leave. Also
+   mask gswip_mdio_rd() to 16 bits and warn if 64-bit RMON counter
+   retries still observe a tear.
+2. dma/hdma.c: use dma_set_mask_and_coherent(), convert g_hdma_deq_armed
+   to atomic bitmap ops (test_bit/set_bit), and serialize ltq_dma_chan_on()
+   and ltq_dma_chan_reset() under pch->ch_lock.
+3. tmu/drv_tmu_ll.c: perform EPMT[epn] read-modify-write under a single
+   tmu_lock critical section (tmu_epmt_update()) and fix the logged
+   starting qid calculation in tmu_create_flat_egress_path().
+
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -291,7 +291,7 @@
+ 	if (err)
+ 		return err;
+ 
+-	return val;
++	return val & 0xffff;
+ }
+ 
+ static int gswip_mdio(struct gswip_priv *priv)
+@@ -446,6 +446,16 @@
+ 	return err;
+ }
+ 
++/* Standalone user ports occupy Active VLAN / Mapping slots 1..max_ports
++ * (index = port + 1). Start bridge VLAN slots at max_ports + 1 so the highest
++ * user port on switches with CPU port 0 (e.g. GSWIP-R WAN port 15 -> slot 16)
++ * never collides with the first bridge VLAN slot.
++ */
++static inline unsigned int gswip_vlan_bridge_start(const struct gswip_priv *priv)
++{
++	return priv->hw_info->max_ports + 1;
++}
++
+ /* Add the LAN port into a bridge with the CPU port by
+  * default. This prevents automatic forwarding of
+  * packages between the LAN ports when no explicit
+@@ -686,7 +696,7 @@
+ 		 * VID-0 tagged ingress traffic.
+ 		 */
+ 		idx = 0;
+-		for (int i = priv->hw_info->max_ports;
++		for (int i = gswip_vlan_bridge_start(priv);
+ 		     i < ARRAY_SIZE(priv->vlans); i++) {
+ 			if (priv->vlans[i].bridge == br &&
+ 			    priv->vlans[i].vid == pvid) {
+@@ -939,13 +949,13 @@
+ 				    int fid, u16 vid)
+ {
+ 	struct gswip_pce_table_entry vlan_active = {0,};
+-	unsigned int max_ports = priv->hw_info->max_ports;
++	unsigned int vlan_start = gswip_vlan_bridge_start(priv);
+ 	int idx = -1;
+ 	int err;
+ 	int i;
+ 
+ 	/* Look for a free slot */
+-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
++	for (i = vlan_start; i < ARRAY_SIZE(priv->vlans); i++) {
+ 		if (!priv->vlans[i].bridge) {
+ 			idx = i;
+ 			break;
+@@ -998,14 +1008,14 @@
+ 			  bool vlan_aware)
+ {
+ 	struct gswip_pce_table_entry vlan_mapping = {0,};
+-	unsigned int max_ports = priv->hw_info->max_ports;
++	unsigned int vlan_start = gswip_vlan_bridge_start(priv);
+ 	unsigned int cpu_ports = dsa_cpu_ports(priv->ds);
+ 	bool active_vlan_created = false;
+ 	int fid = -1, idx = -1;
+ 	int i, err;
+ 
+ 	/* Check if there is already a page for this bridge */
+-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
++	for (i = vlan_start; i < ARRAY_SIZE(priv->vlans); i++) {
+ 		if (priv->vlans[i].bridge == bridge) {
+ 			if (vlan_aware) {
+ 				if (fid != -1 && fid != priv->vlans[i].fid)
+@@ -1072,13 +1082,13 @@
+ 			     u16 vid)
+ {
+ 	struct gswip_pce_table_entry vlan_mapping = {0,};
+-	unsigned int max_ports = priv->hw_info->max_ports;
++	unsigned int vlan_start = gswip_vlan_bridge_start(priv);
+ 	int idx = -1;
+ 	int i;
+ 	int err;
+ 
+ 	/* Check if there is already a page for this bridge */
+-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
++	for (i = vlan_start; i < ARRAY_SIZE(priv->vlans); i++) {
+ 		if (priv->vlans[i].bridge == bridge &&
+ 		    priv->vlans[i].vid == vid) {
+ 			idx = i;
+@@ -1212,8 +1222,8 @@
+ {
+ 	struct net_device *bridge = dsa_port_bridge_dev_get(dsa_to_port(ds, port));
+ 	struct gswip_priv *priv = ds->priv;
+-	unsigned int max_ports = priv->hw_info->max_ports;
+-	int pos = max_ports;
++	unsigned int vlan_start = gswip_vlan_bridge_start(priv);
++	int pos = vlan_start;
+ 	int i, idx = -1;
+ 
+ 	/* We only support VLAN filtering on bridges */
+@@ -1221,7 +1231,7 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	/* Check if there is already a page for this VLAN */
+-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
++	for (i = vlan_start; i < ARRAY_SIZE(priv->vlans); i++) {
+ 		if (priv->vlans[i].bridge == bridge &&
+ 		    priv->vlans[i].vid == vlan->vid) {
+ 			idx = i;
+@@ -1383,7 +1393,7 @@
+ {
+ 	struct gswip_priv *priv = ds->priv;
+ 	struct gswip_pce_table_entry mac_bridge = {0,};
+-	unsigned int max_ports = priv->hw_info->max_ports;
++	unsigned int vlan_start = gswip_vlan_bridge_start(priv);
+ 	int fid = -1;
+ 	int i;
+ 	int err;
+@@ -1397,7 +1407,7 @@
+ 	if (priv->hw_info->port_set_fid) {
+ 		fid = bridge.num;
+ 	} else {
+-		for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
++		for (i = vlan_start; i < ARRAY_SIZE(priv->vlans); i++) {
+ 			if (priv->vlans[i].bridge == bridge.dev) {
+ 				fid = priv->vlans[i].fid;
+ 				break;
+@@ -1815,6 +1825,10 @@
+ 			break;
+ 	}
+ 	mutex_unlock(&priv->bm_ram_lock);
++	if (hi1 != hi2)
++		dev_warn_ratelimited(priv->dev,
++				     "RMON 64-bit counter tear (tbl=%u idx=%u hi=%u/%u)\n",
++				     table, index, hi1, hi2);
+ 	return ((u64)hi2 << 32) | lo;
+ }
+ 
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1235,14 +1235,11 @@
+ 		goto err_clear;
+ 	}
+ 
+-	err = dma_set_mask(pctrl->dev, DMA_BIT_MASK(32));
++	err = dma_set_mask_and_coherent(pctrl->dev, DMA_BIT_MASK(32));
+ 	if (err) {
+-		err = dma_set_coherent_mask(pctrl->dev, DMA_BIT_MASK(32));
+-		if (err) {
+-			dev_err(&pdev->dev,
+-				"No usable DMA configuration, aborting\n");
+-			goto err_clear;
+-		}
++		dev_err(&pdev->dev,
++			"No usable DMA configuration, aborting\n");
++		goto err_clear;
+ 	}
+ 
+ 	id = ltq_dma_r32(pctrl, DMA_ID);
+@@ -1437,12 +1434,19 @@
+ int ltq_dma_chan_on(u32 chan)
+ {
+ 	struct dmax_chan *pch = dma_chan_l2p(chan);
++	int ret = 0;
+ 
+-	/* If descriptors not configured, not allow to turn on channel. */
+-	if (WARN_ON(!pch || !pch->desc_configured))
++	if (WARN_ON(!pch))
+ 		return -EINVAL;
+-	dma_chan_on(pch);
+-	return 0;
++	mutex_lock(&pch->ch_lock);
++	/* If descriptors not configured, not allow to turn on channel. */
++	if (WARN_ON(!pch->desc_configured)) {
++		ret = -EINVAL;
++	} else {
++		dma_chan_on(pch);
++	}
++	mutex_unlock(&pch->ch_lock);
++	return ret;
+ }
+ 
+ /*
+@@ -1508,6 +1512,7 @@
+ 		return -EINVAL;
+ 	pctrl = dma_chan_get_controller(pch);
+ 
++	mutex_lock(&pch->ch_lock);
+ 	off_ret = dma_chan_off(pch);
+ 	if (off_ret)
+ 		dev_warn(pctrl->dev, "%s chan %d off before reset failed: %d\n",
+@@ -1520,6 +1525,7 @@
+ 		i--;
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 	if (i == 0 && (reg & DMA_CCTRL_RST)) {
++		mutex_unlock(&pch->ch_lock);
+ 		dev_err(pctrl->dev, "%s chan %d reset failed\n",
+ 			pctrl->name, pch->nr);
+ 		return -ETIMEDOUT;
+@@ -1537,6 +1543,7 @@
+ 	pch->curr_desc = 0;
+ 	pch->prev_desc = 0;
+ 	pch->desc_configured = false;
++	mutex_unlock(&pch->ch_lock);
+ 	return 0;
+ }
+ 
+@@ -2157,20 +2164,20 @@
+ #define HDMA_CBM_DEQ_FIRST 7
+ #define HDMA_CBM_DEQ_LAST  19
+ 
+-static u32 g_hdma_deq_armed;
++static DECLARE_BITMAP(g_hdma_deq_armed, HDMA_CBM_DEQ_LAST - HDMA_CBM_DEQ_FIRST + 1);
+ 
+ static bool hdma_deq_armed(int port_id)
+ {
+ 	if (port_id < HDMA_CBM_DEQ_FIRST || port_id > HDMA_CBM_DEQ_LAST)
+ 		return false;
+-	return !!(g_hdma_deq_armed & BIT(port_id - HDMA_CBM_DEQ_FIRST));
++	return test_bit(port_id - HDMA_CBM_DEQ_FIRST, g_hdma_deq_armed);
+ }
+ 
+ static void hdma_deq_set_armed(int port_id)
+ {
+ 	if (port_id < HDMA_CBM_DEQ_FIRST || port_id > HDMA_CBM_DEQ_LAST)
+ 		return;
+-	g_hdma_deq_armed |= BIT(port_id - HDMA_CBM_DEQ_FIRST);
++	set_bit(port_id - HDMA_CBM_DEQ_FIRST, g_hdma_deq_armed);
+ }
+ 
+ extern int init_cbm_dqm_dma_port(int dqp);
+--- a/drivers/net/ethernet/lantiq/tmu/drv_tmu_ll.c
++++ b/drivers/net/ethernet/lantiq/tmu/drv_tmu_ll.c
+@@ -217,24 +217,34 @@
+ 	return ret;
+ }
+ 
+-/* AVM drv_tmu_ll.c:866-884 — tmu_epmt_read (reduced — used only by
+- * tmu_egress_port_enable's read-modify-write).
+- */
+-static int tmu_epmt_read(u32 epn, u32 *epe, u32 *sbid)
++/* Atomic read-modify-write of EPMT[epn] under a single tmu_lock section. */
++static int tmu_epmt_update(u32 epn, bool set_epe, u32 new_epe,
++			   bool set_sbid, u32 new_sbid)
+ {
+-	u32 tmp = 0;
++	u32 tmp;
+ 	unsigned long flags;
+ 	int ret;
+ 
+ 	spin_lock_irqsave(&tmu_lock, flags);
+ 	tmu_w32(TMU_EPMTC_EMR | epn, TMU_EPMTC_OFFSET);
+ 	ret = tmu_poll_val(TMU_EPMTC_OFFSET, TMU_EPMTC_VAL);
+-	if (!ret)
+-		tmp = tmu_r32(TMU_EPMT_OFFSET);
++	if (ret) {
++		spin_unlock_irqrestore(&tmu_lock, flags);
++		return ret;
++	}
++	tmp = tmu_r32(TMU_EPMT_OFFSET);
++	if (set_sbid)
++		tmp = (tmp & ~TMU_EPMT_SBID_MASK) | (new_sbid & TMU_EPMT_SBID_MASK);
++	if (set_epe) {
++		if (new_epe)
++			tmp |= TMU_EPMT_EPE;
++		else
++			tmp &= ~TMU_EPMT_EPE;
++	}
++	tmu_w32(tmp, TMU_EPMT_OFFSET);
++	tmu_w32(TMU_EPMTC_EMW | epn, TMU_EPMTC_OFFSET);
++	ret = tmu_poll_val(TMU_EPMTC_OFFSET, TMU_EPMTC_VAL);
+ 	spin_unlock_irqrestore(&tmu_lock, flags);
+-
+-	*sbid = tmp & TMU_EPMT_SBID_MASK;
+-	*epe = (tmp & TMU_EPMT_EPE) ? 1 : 0;
+ 	return ret;
+ }
+ 
+@@ -681,7 +691,6 @@
+ void tmu_egress_port_enable(uint32_t epn, bool ena)
+ {
+ 	u32 cfgcmd = 0;
+-	u32 old_epe, sbid;
+ 
+ 	if (!atomic_read(&tmu_init_done)) {
+ 		WARN_ONCE(1, "%s called before tmu_init\n", __func__);
+@@ -690,9 +699,7 @@
+ 
+ 	cfgcmd |= ena ? TMU_CFGCMD_CMD_EP_ON : TMU_CFGCMD_CMD_EP_OFF;
+ 	cfgcmd |= (epn << TMU_CFGEPN_EPN_OFFSET) & TMU_CFGEPN_EPN_MASK;
+-	if (tmu_epmt_read(epn, &old_epe, &sbid))
+-		return;
+-	if (tmu_epmt_write(epn, ena ? 1 : 0, sbid))
++	if (tmu_epmt_update(epn, true, ena ? 1 : 0, false, 0))
+ 		return;
+ 	(void)tmu_cfgcmd_write(cfgcmd);
+ }
+@@ -722,7 +729,6 @@
+ {
+ 	unsigned long flags;
+ 	u32 sbot0 = TMU_SBOTR0_SOE_EN;
+-	u32 epe, ep_sbid;
+ 
+ 	sbot0 |= (lvl << TMU_SBOTR0_LVL_OFFSET) & TMU_SBOTR0_LVL_MASK;
+ 	sbot0 |= (omid << TMU_SBOTR0_OMID_OFFSET) & TMU_SBOTR0_OMID_MASK;
+@@ -741,9 +747,7 @@
+ 
+ 	if (v == 0) {
+ 		/* tmu_egress_port_link_set: EPMT[omid].SBID = sbid (keep EPE). */
+-		if (tmu_epmt_read(omid, &epe, &ep_sbid))
+-			return;
+-		tmu_epmt_write(omid, epe, sbid);
++		(void)tmu_epmt_update(omid, false, 0, true, sbid);
+ 	} else {
+ 		/* Higher-level SB input link (unused for flat LAN path). */
+ 		u32 sbit0 = TMU_SBITR0_SIE_EN | TMU_SBITR0_SIT_SBID;
+@@ -838,7 +842,8 @@
+ 		}
+ 
+ 		pr_info("tmu: egress path built: epn=%u sbid=%u qid=%u (EPMT.EPE=1)\n",
+-			base_epn + epn, base_sbid + epn, base_qid + epn);
++			base_epn + epn, base_sbid + epn,
++			base_qid + epn * qid_per_sb);
+ 	}
+ }
+ EXPORT_SYMBOL(tmu_create_flat_egress_path);

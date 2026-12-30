@@ -519,6 +519,7 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 				__set_bit(cand, priv->man_slot_busy);
 				if (priv->man_slot_inflight[cand] < U16_MAX)
 					priv->man_slot_inflight[cand]++;
+				priv->man_slot_msg_id[cand] = msg_id & 0x0fff;
 				priv->man_slot_quarantine_until[cand] = 0;
 				found = true;
 				break;
@@ -530,15 +531,21 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 			for (k = 0; k < nslots; k++) {
 				u16 cand = (priv->man_next_slot + k) % chi->man_req_bdr_cnt;
 
+				/* Never reclaim an inflight quarantined slot for
+				 * the same msg_id (prevents delayed-CFM ABA
+				 * mis-matching since FW echoes no sequence token).
+				 */
 				if (cand < WAV500_MAN_REQ_MAX_SLOTS &&
 				    priv->man_slot_inflight[cand] < U16_MAX &&
 				    priv->man_slot_quarantine_until[cand] &&
+				    priv->man_slot_msg_id[cand] != (msg_id & 0x0fff) &&
 				    time_after_eq(now, priv->man_slot_quarantine_until[cand])) {
 					slot_idx = cand;
 					priv->man_next_slot = (cand + 1) % chi->man_req_bdr_cnt;
 					__set_bit(cand, priv->man_slot_busy);
 					if (priv->man_slot_inflight[cand] < U16_MAX)
 						priv->man_slot_inflight[cand]++;
+					priv->man_slot_msg_id[cand] = msg_id & 0x0fff;
 					priv->man_slot_quarantine_until[cand] = 0;
 					found = true;
 					reclaimed = true;
@@ -567,12 +574,13 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	wav500_w32(priv, slot_off + 0x08, 0);
 	wav500_w32(priv, slot_off + 0x0c, 0);
 
-	/* Write 32-bit aligned LE payload */
+	/* Write 32-bit aligned LE payload and scrub stack copy immediately */
 	memset(aligned_buf, 0, sizeof(aligned_buf));
 	if (req && req_len)
 		memcpy(aligned_buf, req, req_len);
 	wav500_shram_write_bytes(priv, slot_off + WAV500_MAN_REQ_HDR_SIZE,
 				 aligned_buf, ALIGN(max_t(size_t, req_len, 4), 4));
+	memzero_explicit(aligned_buf, sizeof(aligned_buf));
 
 	spin_lock_irqsave(&priv->ind_lock, flags);
 	if (!priv->ipc_ready || priv->removing) {
@@ -790,10 +798,7 @@ int wav500_load_cal(struct wav500_priv *priv)
 					} else {
 						dev_warn(&priv->pdev->dev,
 							 "caldata MAC %pM skipped (rtnl busy); keeping %pM\n",
-							 cal_mac, ndev->dev_addr);
-						memcpy(priv->mac_addr, ndev->dev_addr, ETH_ALEN);
-						memcpy(priv->wiphy->perm_addr, ndev->dev_addr,
-						       ETH_ALEN);
+							 cal_mac, priv->mac_addr);
 					}
 				} else {
 					memcpy(priv->mac_addr, cal_mac, ETH_ALEN);
@@ -2793,13 +2798,16 @@ int wav500_umi_set_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_SET_KEY_REQ, vap_id,
 				      req, sizeof(req), rsp, sizeof(rsp), 5000);
+	memzero_explicit(req, sizeof(req));
 	if (ret) {
+		memzero_explicit(rsp, sizeof(rsp));
 		dev_err(dev, "UMI SET_KEY(sid=0x%x idx=%u) failed: %d\n", use_sid, key_idx, ret);
 		return ret;
 	}
 	{
 		u16 st = get_unaligned_le16(&rsp[0]);
 
+		memzero_explicit(rsp, sizeof(rsp));
 		dev_info(dev, "UMI SET_KEY(vap=%u sid=0x%x idx=%u cipher=%u pw=%d) cfm: st=%u\n",
 			 vap_id, use_sid, key_idx, cipher_id, pairwise, st);
 		return st ? -EIO : 0;

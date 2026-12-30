@@ -85,6 +85,7 @@ struct wav500_dp_ring {
 	u16 rx_def_len[WAV500_DP_RING_SIZE];
 	u8 rx_def_off[WAV500_DP_RING_SIZE];
 	u16 rx_def_cnt;
+	DECLARE_BITMAP(rx_def_bm, WAV500_DP_RING_SIZE);
 	unsigned long in_use[BITS_TO_LONGS(WAV500_DP_RING_SIZE)];
 	u32 alloc_hint;
 	u32 in_use_cnt;
@@ -388,6 +389,7 @@ struct wav500_priv {
 #define WAV500_MAN_SLOT_QUARANTINE_MS 30000U
 	DECLARE_BITMAP(man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
 	u16 man_slot_inflight[WAV500_MAN_REQ_MAX_SLOTS];
+	u16 man_slot_msg_id[WAV500_MAN_REQ_MAX_SLOTS];
 	unsigned long man_slot_quarantine_until[WAV500_MAN_REQ_MAX_SLOTS];
 	int man_err;
 	u8 man_cfm_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
