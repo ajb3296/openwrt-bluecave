@@ -315,6 +315,15 @@ platform_do_upgrade() {
 			nand_do_upgrade_failed
 		fi
 
+		if [ -f /tmp/sysupgrade.tgz ]; then
+			local bak_cmd="$(identify_if_gzip /tmp/sysupgrade.tgz)cat"
+			if ! nand_verify_if_gzip_file /tmp/sysupgrade.tgz "$bak_cmd" ||
+			   ! nand_verify_tar_file /tmp/sysupgrade.tgz "$bak_cmd"; then
+				echo "Corrupt sysupgrade configuration backup (/tmp/sysupgrade.tgz); aborting upgrade"
+				nand_do_upgrade_failed
+			fi
+		fi
+
 		if ! bluecave_attach_ubi; then
 			nand_do_upgrade_failed
 		fi
@@ -358,11 +367,13 @@ platform_do_upgrade() {
 		   fw_setenv update_chk "$next_chk" &&
 		   [ "$(fw_printenv -n update_chk 2>/dev/null)" = "$next_chk" ]; then
 			bank_armed=1
-			if bluecave_reset_rootfs_data "$ubidev" &&
-			   nand_do_restore_config && sync; then
-				echo "sysupgrade successful"
-				umount -a
-				reboot -f
+			if bluecave_reset_rootfs_data "$ubidev"; then
+				if nand_do_restore_config && sync; then
+					echo "sysupgrade successful"
+					umount -a
+					reboot -f
+				fi
+				echo "WARNING: rootfs_data was recreated but config restore or sync failed"
 			fi
 		fi
 

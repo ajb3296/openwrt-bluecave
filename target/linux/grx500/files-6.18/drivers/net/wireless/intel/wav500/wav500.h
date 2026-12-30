@@ -303,6 +303,7 @@ struct wav500_priv {
 	u32 cac_gen;
 	u32 chan_gen;
 	struct work_struct radar_work;
+	struct work_struct fatal_work;
 	bool radar_pending;
 	bool radar_was_cac;
 	bool radar_is_radar;
@@ -510,6 +511,7 @@ int wav500_cfg_init_wiphy(struct wav500_priv *priv);
 int wav500_cfg_register_primary_vif(struct wav500_priv *priv);
 void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv);
 void wav500_radar_work(struct work_struct *w);
+void wav500_fatal_work(struct work_struct *w);
 void wav500_survey_record_rx(struct wav500_priv *priv, u32 freq, int rssi_dbm);
 bool wav500_any_ap_started(struct wav500_priv *priv);
 

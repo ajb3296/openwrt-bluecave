@@ -1364,7 +1364,11 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		u8 key[16];
 		u64 ipn = 0;
 		u8 key_idx = 0;
+		u8 *signed_buf = NULL;
 		bool have_igtk = false;
+
+		if (params->len <= WAV500_BSS_BUF_SIZE - 18)
+			signed_buf = kmalloc(params->len + 18, GFP_KERNEL);
 
 		spin_lock_irqsave(&vif->igtk_lock, flags);
 		if (vif->igtk_active == 4 || vif->igtk_active == 5) {
@@ -1373,10 +1377,16 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 			if (vif->igtk_valid[slot]) {
 				if (params->len > WAV500_BSS_BUF_SIZE - 18) {
 					spin_unlock_irqrestore(&vif->igtk_lock, flags);
+					kfree(signed_buf);
 					return -EMSGSIZE;
+				}
+				if (!signed_buf) {
+					spin_unlock_irqrestore(&vif->igtk_lock, flags);
+					return -ENOMEM;
 				}
 				if (vif->igtk_ipn[slot] >= 0xffffffffffffULL) {
 					spin_unlock_irqrestore(&vif->igtk_lock, flags);
+					kfree(signed_buf);
 					return -EOVERFLOW;
 				}
 				memcpy(key, vif->igtk[slot], sizeof(key));
@@ -1394,7 +1404,6 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 					     IEEE80211_FCTL_MOREDATA);
 			u8 aad[20];
 			u8 mmie[18] = { };
-			u8 *signed_buf;
 			int i, ret;
 
 			memcpy(aad, &aad_fc, 2);
@@ -1411,12 +1420,11 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 						     params->len - 24,
 						     mmie, &mmie[10]);
 			memzero_explicit(key, sizeof(key));
-			if (ret)
+			if (ret) {
+				kfree(signed_buf);
 				return ret;
+			}
 
-			signed_buf = kmalloc(params->len + sizeof(mmie), GFP_KERNEL);
-			if (!signed_buf)
-				return -ENOMEM;
 			memcpy(signed_buf, params->buf, params->len);
 			memcpy(signed_buf + params->len, mmie, sizeof(mmie));
 
@@ -1430,6 +1438,7 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 			kfree(signed_buf);
 			return ret;
 		}
+		kfree(signed_buf);
 	}
 
 	c = ++priv->mgmt_cookie;
@@ -2540,6 +2549,44 @@ void wav500_radar_work(struct work_struct *w)
 	if (is_radar && chan_valid && READ_ONCE(priv->fw_ready) &&
 	    have_chandef && (chandef.chan->flags & IEEE80211_CHAN_RADAR))
 		cfg80211_radar_event(priv->wiphy, &chandef, GFP_KERNEL);
+	wiphy_unlock(priv->wiphy);
+}
+
+void wav500_fatal_work(struct work_struct *w)
+{
+	struct wav500_priv *priv = container_of(w, struct wav500_priv, fatal_work);
+	int v;
+
+	wiphy_lock(priv->wiphy);
+	if (!READ_ONCE(priv->fw_ready)) {
+		priv->radio_on = false;
+		priv->pre_activated = false;
+		priv->op_freq = 0;
+		priv->op_width = 0;
+		priv->op_cf1 = 0;
+		priv->hdk_configured = false;
+		priv->bf_configured = false;
+		priv->radio_tuned = false;
+		priv->txop_configured = false;
+		priv->calibrated = false;
+		priv->cal_done_mask = 0;
+
+		for (v = 0; v < WAV500_MAX_VAPS; v++) {
+			struct wav500_vif *vif = priv->vifs[v];
+
+			if (vif) {
+				vif->vap_added = false;
+				vif->vap_activated = false;
+				vif->beacon_set = false;
+				vif->wmm_set = false;
+				vif->ap_started = false;
+				memset(vif->key_valid, 0, sizeof(vif->key_valid));
+				wav500_vif_clear_igtk(vif);
+				if (vif->ndev)
+					netif_carrier_off(vif->ndev);
+			}
+		}
+	}
 	wiphy_unlock(priv->wiphy);
 }
 

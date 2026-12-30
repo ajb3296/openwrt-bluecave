@@ -335,24 +335,13 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 					"MAC_FATAL (%s): GroupID=%u FileID=%u Line=%u TS=0x%08x (p0=0x%08x p1=0x%08x) - marking radio offline\n",
 					origin ? "upper" : "lower",
 					gid, fid, line, ts, p0, p1);
-				priv->ipc_ready = false;
-				priv->fw_ready = false;
-				priv->radio_on = false;
-				priv->pre_activated = false;
-				priv->op_freq = 0;
-				priv->op_width = 0;
-				priv->op_cf1 = 0;
+				WRITE_ONCE(priv->ipc_ready, false);
+				WRITE_ONCE(priv->fw_ready, false);
 				WRITE_ONCE(priv->cur_freq, 0);
 				WRITE_ONCE(priv->cur_width, 0);
 				WRITE_ONCE(priv->cur_cf1, 0);
 				WRITE_ONCE(priv->scan_offchan, false);
 				WRITE_ONCE(priv->test_ap_active, false);
-				priv->hdk_configured = false;
-				priv->bf_configured = false;
-				priv->radio_tuned = false;
-				priv->txop_configured = false;
-				priv->calibrated = false;
-				priv->cal_done_mask = 0;
 				WRITE_ONCE(priv->radar_enabled, false);
 				if (priv->cac_active && priv->cac_chandef.chan) {
 					priv->cac_active = false;
@@ -393,39 +382,16 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				memset(priv->man_slot_quarantine_until, 0,
 				       sizeof(priv->man_slot_quarantine_until));
 				wav500_sta_clear_all_atomic(priv);
-				{
-					int v;
-
-					for (v = 0; v < WAV500_MAX_VAPS; v++) {
-						struct wav500_vif *vif = READ_ONCE(priv->vifs[v]);
-
-						if (vif) {
-							vif->vap_added = false;
-							vif->vap_activated = false;
-							vif->beacon_set = false;
-							vif->wmm_set = false;
-							vif->ap_started = false;
-							memset(vif->key_valid, 0,
-							       sizeof(vif->key_valid));
-							spin_lock(&vif->igtk_lock);
-							memzero_explicit(vif->igtk,
-									 sizeof(vif->igtk));
-							memset(vif->igtk_ipn, 0,
-							       sizeof(vif->igtk_ipn));
-							memset(vif->igtk_valid, 0,
-							       sizeof(vif->igtk_valid));
-							vif->igtk_active = 0;
-							spin_unlock(&vif->igtk_lock);
-							if (vif->ndev)
-								netif_carrier_off(vif->ndev);
-						}
-					}
-				}
 				if (priv->man_pending) {
 					priv->man_err = -EIO;
 					priv->man_pending = false;
 					complete(&priv->man_cfm);
 				}
+				/* Defer wiphy_lock-protected control/VIF state
+				 * teardown and netif_carrier_off() out of hardirq.
+				 */
+				if (!priv->removing)
+					schedule_work(&priv->fatal_work);
 				break;
 			} else if (ind_id == WAV500_UMI_IND_RADAR_DETECTED) {
 				u8 chan = p0 & 0xff;

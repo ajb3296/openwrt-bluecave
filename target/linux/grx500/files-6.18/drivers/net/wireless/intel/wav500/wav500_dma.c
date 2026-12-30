@@ -919,7 +919,8 @@ void wav500_dma_enable_irqs(struct wav500_priv *priv)
 	if (!READ_ONCE(priv->dp_inited))
 		return;
 	spin_lock_irqsave(&priv->irq_mask_lock, flags);
-	if (READ_ONCE(priv->dp_inited) && READ_ONCE(priv->fw_ready)) {
+	if (READ_ONCE(priv->dp_inited) && READ_ONCE(priv->fw_ready) &&
+	    READ_ONCE(priv->irq_requested)) {
 		priv->dp_irq_enabled = true;
 		wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
 	}
@@ -1219,8 +1220,7 @@ static inline __be16 wav500_eth_inner_proto(const u8 *data, size_t len)
 
 static int wav500_deliver_eth_cbm_zc(struct wav500_priv *priv,
 				     u8 hw_vap_id, u8 hw_sid,
-				     void *seg_va, u32 seg_pa, u16 seg_gen,
-				     u32 off, size_t len)
+				     void *seg_va, u32 off, size_t len)
 {
 	const u8 *data = (const u8 *)seg_va + XRX500_CBM_ZC_RX_OFFSET + off;
 	struct wav500_vif *vif;
@@ -1695,8 +1695,6 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 		    len >= ETH_HLEN && off + len <= ring->buf_stride &&
 		    ring->rx_cbm_va[idx]) {
 			void *old_va = ring->rx_cbm_va[idx];
-			u32 old_pa = ring->rx_cbm_pa[idx];
-			u16 old_gen = ring->rx_cbm_gen[idx];
 			u8 *buf_base = (u8 *)old_va + XRX500_CBM_ZC_RX_OFFSET;
 			u8 *frame = buf_base + off;
 
@@ -1718,8 +1716,7 @@ static int wav500_drain_data_rx(struct wav500_priv *priv, int budget)
 						      XRX500_CBM_ZC_RX_OFFSET);
 					int zc_ret = wav500_deliver_eth_cbm_zc(
 						priv, hw_vap_id, hw_sid,
-						old_va, old_pa, old_gen,
-						off, len);
+						old_va, off, len);
 
 					if (zc_ret > 0) {
 						u32 new_dma = (new_pa +

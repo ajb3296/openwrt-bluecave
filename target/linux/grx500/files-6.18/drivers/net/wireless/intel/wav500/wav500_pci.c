@@ -214,6 +214,11 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	u32 magic = 0, i;
 	int ret;
 
+	if (!priv->irq_requested) {
+		dev_err(dev, "refusing firmware boot without registered IRQ\n");
+		return -ENODEV;
+	}
+
 	{
 		unsigned long iflags;
 
@@ -909,6 +914,7 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	mutex_init(&priv->napi_lock);
 	init_completion(&priv->man_cfm);
 	INIT_WORK(&priv->radar_work, wav500_radar_work);
+	INIT_WORK(&priv->fatal_work, wav500_fatal_work);
 	{
 		int s;
 
@@ -971,18 +977,27 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	pci_set_drvdata(pdev, priv);
 
 	/* Register IRQ handler only after wiphy, primary VIF, NAPI, workqueues,
-	 * and drvdata are completely initialized.
+	 * and drvdata are completely initialized. Fail probe if no IRQ can be
+	 * registered so the driver never unmasks HW IRQs without a handler or
+	 * exposes a dead datapath interface.
 	 */
-	if (priv->irq > 0) {
+	if (priv->irq <= 0) {
+		dev_err(&pdev->dev, "no valid PCIe IRQ assigned (%d)\n",
+			priv->irq);
+		ret = -EINVAL;
+		goto err_irq;
+	}
+	{
 		unsigned long irq_flags = pdev->msi_enabled ? 0 : IRQF_SHARED;
 
 		ret = devm_request_irq(&pdev->dev, priv->irq, wav500_irq_handler,
 				       irq_flags, KBUILD_MODNAME, priv);
-		if (ret)
-			dev_warn(&pdev->dev, "request_irq(%d) failed: %d\n",
-				 priv->irq, ret);
-		else
-			priv->irq_requested = true;
+		if (ret) {
+			dev_err(&pdev->dev, "request_irq(%d) failed: %d\n",
+				priv->irq, ret);
+			goto err_irq;
+		}
+		priv->irq_requested = true;
 	}
 	ret = sysfs_create_group(&pdev->dev.kobj, &wav500_attr_group);
 	if (ret)
@@ -1030,6 +1045,18 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	dev_info(&pdev->dev, "registered cfg80211 wiphy %s (trigger FW boot via sysfs fw_boot)\n",
 		 wiphy_name(wiphy));
 	return 0;
+
+err_irq:
+	wav500_cfg_unregister_primary_vif(priv);
+	wiphy_unregister(wiphy);
+	if (priv->napi_dev) {
+		netif_napi_del(&priv->napi);
+		free_netdev(priv->napi_dev);
+		priv->napi_dev = NULL;
+	}
+	pci_free_irq_vectors(pdev);
+	wiphy_free(wiphy);
+	return ret;
 }
 
 static void wav500_pci_remove(struct pci_dev *pdev)
@@ -1092,6 +1119,7 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	}
 	pci_free_irq_vectors(pdev);
 	cancel_work_sync(&priv->radar_work);
+	cancel_work_sync(&priv->fatal_work);
 	wav500_dma_stop_watchdog(priv);
 	wiphy_lock(priv->wiphy);
 	wav500_coc_stop(priv);
