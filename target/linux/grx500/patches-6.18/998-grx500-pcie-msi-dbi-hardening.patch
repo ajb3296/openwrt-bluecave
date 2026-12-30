@@ -1,0 +1,64 @@
+From: BlueCave Bringup <bluecave@openwrt.local>
+Subject: [PATCH] PCI: intel-gw: guard MSI affinity gic_irq <= 0 and lock RC config writes
+
+- Use WRITE_ONCE/READ_ONCE for msi.slots[].gic_irq teardown and reject
+  gic_irq <= 0 in intel_pcie_xrx500_msi_set_affinity() before calling
+  irq_to_desc()/irq_get_irq_data().
+- Serialize intel_pcie_xrx500_own_ops.write through pcie->dbi_lock so
+  sub-dword RC config RMWs cannot race with intel_pcie_xrx500_write_dbi().
+--- a/drivers/pci/controller/dwc/pcie-intel-gw.c
++++ b/drivers/pci/controller/dwc/pcie-intel-gw.c
+@@ -242,10 +242,25 @@
+ 	return pci_generic_config_read32(bus, devfn, where, size, val);
+ }
+ 
++static int intel_pcie_xrx500_wr_own_conf(struct pci_bus *bus, unsigned int devfn,
++					 int where, int size, u32 val)
++{
++	struct dw_pcie_rp *pp = bus->sysdata;
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	struct intel_pcie *pcie = container_of(pci, struct intel_pcie, pci);
++	unsigned long flags;
++	int ret;
++
++	raw_spin_lock_irqsave(&pcie->dbi_lock, flags);
++	ret = pci_generic_config_write32(bus, devfn, where, size, val);
++	raw_spin_unlock_irqrestore(&pcie->dbi_lock, flags);
++	return ret;
++}
++
+ static struct pci_ops intel_pcie_xrx500_own_ops = {
+ 	.map_bus	= dw_pcie_own_conf_map_bus,
+ 	.read		= intel_pcie_xrx500_rd_own_conf,
+-	.write		= pci_generic_config_write32,
++	.write		= intel_pcie_xrx500_wr_own_conf,
+ };
+ 
+ static void __iomem *intel_pcie_xrx500_child_map_bus(struct pci_bus *bus,
+@@ -807,7 +822,9 @@
+ 
+ 	if (d->hwirq >= XRX500_MSI_MAX_IRQS)
+ 		return -EINVAL;
+-	gic_irq = pcie->msi.slots[d->hwirq].gic_irq;
++	gic_irq = READ_ONCE(pcie->msi.slots[d->hwirq].gic_irq);
++	if (gic_irq <= 0)
++		return -EINVAL;
+ 	gic_desc = irq_to_desc(gic_irq);
+ 	gic_d = irq_get_irq_data(gic_irq);
+ 	if (!gic_desc || !gic_d || !gic_d->chip ||
+@@ -868,10 +885,11 @@
+ 	raw_spin_unlock_irqrestore(&pcie->msi.lock, flags);
+ 
+ 	for (i = 0; i < XRX500_MSI_MAX_IRQS; i++) {
+-		if (pcie->msi.slots[i].gic_irq > 0) {
+-			irq_set_chained_handler_and_data(
+-				pcie->msi.slots[i].gic_irq, NULL, NULL);
+-			pcie->msi.slots[i].gic_irq = 0;
++		int gic_irq = pcie->msi.slots[i].gic_irq;
++
++		if (gic_irq > 0) {
++			WRITE_ONCE(pcie->msi.slots[i].gic_irq, 0);
++			irq_set_chained_handler_and_data(gic_irq, NULL, NULL);
+ 		}
+ 	}
+ 	dw_pcie_free_msi(&pcie->pci.pp);
