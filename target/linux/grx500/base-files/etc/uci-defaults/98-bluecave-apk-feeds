@@ -6,6 +6,6 @@
 
 [ -f /etc/apk/repositories.d/distfeeds.list ] || exit 0
 
-sed -i '/^[^#].*targets\/grx500\// s/^/# /' /etc/apk/repositories.d/distfeeds.list
+sed -i '/^[^#].*downloads\.openwrt\.org.*targets\/grx500\// s/^/# /' /etc/apk/repositories.d/distfeeds.list
 
 exit 0

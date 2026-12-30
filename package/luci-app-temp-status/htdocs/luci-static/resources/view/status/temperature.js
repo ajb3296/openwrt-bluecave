@@ -154,12 +154,15 @@ return view.extend({
 								if(tpoints) {
 									for(let tp of Object.values(tpoints)) {
 										let t = this.formatTemp(tp.temp);
+										if(isNaN(t)) {
+											continue;
+										};
 										if(tp.type === 'max' || tp.type === 'critical' || tp.type === 'emergency') {
 											if(!(temp_overheat <= t)) {
 												temp_overheat = t;
 											};
 										}
-										else if(tp.type === 'hot') {
+										else if(tp.type === 'hot' || tp.type === 'passive') {
 											if(!(temp_hot <= t)) {
 												temp_hot = t;
 											};

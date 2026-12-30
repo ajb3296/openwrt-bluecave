@@ -250,7 +250,7 @@ return baseclass.extend({
 										tempOverheat = t;
 									};
 								}
-								else if(i.type == 'hot') {
+								else if(i.type == 'hot' || i.type == 'passive') {
 									if(!(tempHot <= t)) {
 										tempHot = t;
 									};
@@ -298,7 +298,7 @@ return baseclass.extend({
 										'class': 'temp-status-hide-item',
 										'title': _('Hide'),
 										'click': () => this.hideItem(j.path),
-									}, '&#935;'),
+									}, [ '\u03a7' ]),
 								),
 							])
 						);
@@ -367,7 +367,7 @@ return baseclass.extend({
 									tempOverheat = t;
 								};
 							}
-							else if(i.type == 'hot') {
+							else if(i.type == 'hot' || i.type == 'passive') {
 								if(!(tempHot <= t)) {
 									tempHot = t;
 								};
@@ -390,7 +390,7 @@ return baseclass.extend({
 								'class': 'temp-status-hide-item',
 								'title': _('Hide'),
 								'click': () => this.hideItem(j.path),
-							}, '&#935;'),
+							}, [ '\u03a7' ]),
 							E('span', {
 								'class': 'temp-status-temp-value',
 							}, hasTemp ? (temp + ' °C') : '-'),
