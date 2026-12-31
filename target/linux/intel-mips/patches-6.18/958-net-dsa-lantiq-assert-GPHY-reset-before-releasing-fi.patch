@@ -1,0 +1,45 @@
+From: An Jaebeom <ajb8533296@gmail.com>
+Subject: [PATCH] net: dsa: lantiq: assert GPHY reset before freeing FW DMA pages and reset per-PHY wait
+
+1. In gswip_xrx500_gphy_release(), release_control_put() left the GPHY
+   cores running while gswip_xrx500_gphy_free() unmapped and freed the
+   firmware DMA pages (DMA-after-free). Assert each GPHY reset control
+   before releasing the handle and freeing the DMA pages.
+2. In gswip_xrx500_wait_phys(), reset the waited counter per PHY node so
+   an unresponsive earlier PHY does not exhaust the timeout budget of
+   subsequent PHYs.
+
+Signed-off-by: An Jaebeom <ajb8533296@gmail.com>
+---
+diff --git a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
+index db94567a0..c2dae0808 100644
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
+@@ -433,13 +433,13 @@ static int gswip_xrx500_mdio_read(struct gswip_priv *priv, int addr, int reg)
+ static void gswip_xrx500_wait_phys(struct gswip_priv *priv)
+ {
+ 	struct device_node *mdio_np, *phy_np;
+-	unsigned int waited = 0;
+ 
+ 	mdio_np = of_get_child_by_name(priv->dev->of_node, "mdio");
+ 	if (!mdio_np)
+ 		return;
+ 
+ 	for_each_available_child_of_node(mdio_np, phy_np) {
++		unsigned int waited = 0;
+ 		u32 addr;
+ 		int bmsr;
+ 
+@@ -481,8 +481,11 @@ static void gswip_xrx500_gphy_release(struct gswip_xrx500 *chip)
+ {
+ 	unsigned int i;
+ 
+-	for (i = 0; i < chip->num_gphy; i++)
++	for (i = 0; i < chip->num_gphy; i++) {
++		reset_control_assert(chip->gphy[i].reset);
+ 		reset_control_put(chip->gphy[i].reset);
++	}
++	chip->num_gphy = 0;
+ 
+ 	gswip_xrx500_gphy_free(chip);
+ }
