@@ -1,0 +1,111 @@
+From: An Jaebeom <ajb8533296@gmail.com>
+Subject: [PATCH] net: dsa: lantiq: track per-port PVID instead of bridge-global PVID
+
+gswip_port_commit_pvid() previously called br_vlan_get_pvid(br, &pvid),
+which returns the bridge device's own PVID rather than the individual
+port's PVID. When different ports in a VLAN-aware bridge are assigned
+distinct PVIDs (e.g. lan1 PVID 20, lan2 PVID 30 while the bridge PVID
+remains 1), every port received the bridge's PVID instead.
+
+Because Linux notifies switchdev before updating the bridge port's
+stored PVID, track each port's PVID and valid state directly from
+gswip_vlan_add() / gswip_vlan_remove() and clear it on
+gswip_port_bridge_leave().
+
+Signed-off-by: An Jaebeom <ajb8533296@gmail.com>
+---
+diff --git a/drivers/net/dsa/lantiq/lantiq_gswip.h b/drivers/net/dsa/lantiq/lantiq_gswip.h
+index b507bc8f7..26351bf16 100644
+--- a/drivers/net/dsa/lantiq/lantiq_gswip.h
++++ b/drivers/net/dsa/lantiq/lantiq_gswip.h
+@@ -379,6 +379,8 @@ struct gswip_priv {
+ 	struct device *dev;
+ 	struct regmap *rcu_regmap;
+ 	struct gswip_vlan vlans[64];
++	u16 port_pvid[GSWIP_MAX_PORTS];
++	u32 port_pvid_valid;
+ 	int num_gphy_fw;
+ 	struct gswip_gphy_fw *gphy_fw;
+ 	struct mutex pce_table_lock;
+diff --git a/drivers/net/dsa/lantiq/lantiq_gswip_common.c b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+index 575b65237..70bef689d 100644
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -672,21 +672,29 @@ static void gswip_port_commit_pvid(struct gswip_priv *priv, int port)
+ 
+ 	if (br) {
+ 		u16 pvid = GSWIP_VLAN_UNAWARE_PVID;
+-
+-		if (br_vlan_enabled(br))
+-			br_vlan_get_pvid(br, &pvid);
++		bool have_pvid = true;
++
++		if (br_vlan_enabled(br)) {
++			if (port >= 0 && port < GSWIP_MAX_PORTS &&
++			    (priv->port_pvid_valid & BIT(port)))
++				pvid = priv->port_pvid[port];
++			else
++				have_pvid = false;
++		}
+ 
+ 		/* VLAN-aware bridge ports with no PVID will use Active VLAN
+ 		 * index 0. The expectation is that this drops all untagged and
+ 		 * VID-0 tagged ingress traffic.
+ 		 */
+ 		idx = 0;
+-		for (int i = gswip_vlan_bridge_start(priv);
+-		     i < ARRAY_SIZE(priv->vlans); i++) {
+-			if (priv->vlans[i].bridge == br &&
+-			    priv->vlans[i].vid == pvid) {
+-				idx = i;
+-				break;
++		if (have_pvid) {
++			for (int i = gswip_vlan_bridge_start(priv);
++			     i < ARRAY_SIZE(priv->vlans); i++) {
++				if (priv->vlans[i].bridge == br &&
++				    priv->vlans[i].vid == pvid) {
++					idx = i;
++					break;
++				}
+ 			}
+ 		}
+ 	} else {
+@@ -1057,6 +1065,15 @@ static int gswip_vlan_add(struct gswip_priv *priv, struct net_device *bridge,
+ 		return err;
+ 	}
+ 
++	if (vlan_aware && port >= 0 && port < GSWIP_MAX_PORTS) {
++		if (pvid) {
++			priv->port_pvid[port] = vid;
++			priv->port_pvid_valid |= BIT(port);
++		} else if ((priv->port_pvid_valid & BIT(port)) &&
++			   priv->port_pvid[port] == vid) {
++			priv->port_pvid_valid &= ~BIT(port);
++		}
++	}
+ 	gswip_port_commit_pvid(priv, port);
+ 
+ 	return 0;
+@@ -1113,6 +1130,10 @@ static int gswip_vlan_remove(struct gswip_priv *priv,
+ 		}
+ 	}
+ 
++	if (vid != GSWIP_VLAN_UNAWARE_PVID && port >= 0 &&
++	    port < GSWIP_MAX_PORTS && (priv->port_pvid_valid & BIT(port)) &&
++	    priv->port_pvid[port] == vid)
++		priv->port_pvid_valid &= ~BIT(port);
+ 	gswip_port_commit_pvid(priv, port);
+ 
+ 	return 0;
+@@ -1172,6 +1193,11 @@ static void gswip_port_bridge_leave(struct dsa_switch *ds, int port,
+ 	struct gswip_priv *priv = ds->priv;
+ 	int err;
+ 
++	if (port >= 0 && port < GSWIP_MAX_PORTS) {
++		priv->port_pvid_valid &= ~BIT(port);
++		priv->port_pvid[port] = 0;
++	}
++
+ 	/* Add the port back to the "single-port bridge", and remove it from
+ 	 * the VLAN-unaware PVID created for this bridge.
+ 	 */
