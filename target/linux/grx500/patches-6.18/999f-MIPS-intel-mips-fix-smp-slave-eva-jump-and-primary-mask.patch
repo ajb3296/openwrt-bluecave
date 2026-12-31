@@ -1,0 +1,71 @@
+From: Blue Cave OpenWrt <bluecave@openwrt.org>
+Subject: MIPS: intel-mips: jump to linked EVA address in smp_slave_setup and set primary thread mask
+
+1. Patch 816 launches secondary VPEs (CPU 1..3) via the uncached KSEG1
+   alias of smp_bootstrap (0xa0xxxxxx) because kuseg 0x60xxxxxx is not
+   mapped until platform_eva_init programs SegCtl0..2 and Config5.K=1.
+   However, unlike kernel_entry (which follows kernel_entry_setup with
+   PTR_LA t0, 0f; jr t0), smp_bootstrap in arch/mips/kernel/head.S ends
+   with a 26-bit PC-region "j start_secondary" that preserves PC[31:28].
+   As a result, CPU 1..3 stay in uncached 0xa0xxxxxx throughout
+   start_secondary() and calibrate_delay(), permanently recording
+   ~5.5 BogoMIPS (~95x too small) in cpu_data[1..3].udelay_val so every
+   udelay()/ndelay() executed on CPU 1..3 waits ~95x too short.
+
+   Jump to the linked 0x60xxxxxx virtual address via register with an
+   instruction hazard barrier (jr.hb) at the end of smp_slave_setup.
+
+2. Populate __cpu_primary_thread_mask for each core's primary VPE (VPE 0:
+   CPU 0 and CPU 2) in vmb_smp_setup(), matching cps_smp_setup().
+
+--- a/arch/mips/include/asm/mach-intel-mips/kernel-entry-init.h
++++ b/arch/mips/include/asm/mach-intel-mips/kernel-entry-init.h
+@@ -93,7 +93,21 @@ platform_eva_init_\@_end:
+ 	.macro	smp_slave_setup
+ 	sync
+ 	ehb
+ 	platform_eva_init
++	/*
++	 * Secondary VPEs enter smp_bootstrap through its uncached KSEG1 alias
++	 * (0xa0xxxxxx) before EVA is active. Switch PC to the linked cached
++	 * EVA virtual address (0x60xxxxxx) so the subsequent 26-bit
++	 * "j start_secondary" in head.S does not stay in 0xa0xxxxxx.
++	 */
++	.set	push
++	.set	MIPS_ISA_LEVEL_RAW
++	.set	noreorder
++	PTR_LA	t0, smp_slave_setup_\@_linked
++	jr.hb	t0
++	 nop
++smp_slave_setup_\@_linked:
++	.set	pop
+ 	.endm
+ 
+ #endif /* __ASM_MACH_INTEL_MIPS_KERNEL_ENTRY_INIT_H */
+--- a/arch/mips/intel-mips/smp-vmb.c
++++ b/arch/mips/intel-mips/smp-vmb.c
+@@ -33,6 +33,7 @@
+ #include <asm/processor.h>
+ #include <asm/smp-ops.h>
+ #include <asm/time.h>
++#include <asm/topology.h>
+ 
+ #include "common.h"
+ 
+@@ -156,6 +157,7 @@ static void __init vmb_smp_setup(void)
+ 	cpu_set_cluster(&cpu_data[0], 0);
+ 	cpu_set_core(&cpu_data[0], 0);
+ 	cpu_set_vpe_id(&cpu_data[0], 0);
++	cpumask_set_cpu(0, &__cpu_primary_thread_mask);
+ 	smp_num_siblings = VMB_VPES_PER_CORE;
+ 	__cpu_number_map[0] = 0;
+ 	__cpu_logical_map[0] = 0;
+@@ -178,6 +180,8 @@ static void __init vmb_smp_setup(void)
+ 		cpu_set_cluster(&cpu_data[cpu], 0);
+ 		cpu_set_core(&cpu_data[cpu], cpu / VMB_VPES_PER_CORE);
+ 		cpu_set_vpe_id(&cpu_data[cpu], cpu % VMB_VPES_PER_CORE);
++		if (cpu % VMB_VPES_PER_CORE == 0)
++			cpumask_set_cpu(cpu, &__cpu_primary_thread_mask);
+ 
+ 		set_cpu_possible(cpu, true);
+ 		set_cpu_present(cpu, true);
