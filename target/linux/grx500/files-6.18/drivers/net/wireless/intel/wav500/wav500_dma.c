@@ -738,12 +738,14 @@ static int wav500_dcdp_get_subif(struct net_device *ndev, const u8 *mac,
 void wav500_dcdp_bind_vif(struct wav500_vif *vif)
 {
 	struct wav500_priv *priv;
+	struct xrx500_dcdp_port *dcdp;
 
 	if (!vif || !vif->ndev || !vif->priv)
 		return;
 	priv = vif->priv;
-	if (wav500_dc_active(priv))
-		xrx500_dcdp_bind_netdev(priv->dcdp_port, vif->ndev,
+	dcdp = wav500_dc_port(priv);
+	if (dcdp)
+		xrx500_dcdp_bind_netdev(dcdp, vif->ndev,
 					wav500_dcdp_get_subif);
 }
 
@@ -752,6 +754,24 @@ void wav500_dcdp_unbind_vif(struct wav500_vif *vif)
 	if (!vif || !vif->ndev)
 		return;
 	xrx500_dcdp_unbind_netdev(vif->ndev);
+}
+
+void wav500_dcdp_teardown(struct wav500_priv *priv)
+{
+	struct xrx500_dcdp_port *port;
+	int v;
+
+	port = xchg(&priv->dcdp_port, NULL);
+	if (!port)
+		return;
+
+	for (v = 0; v < WAV500_MAX_VAPS; v++) {
+		struct wav500_vif *vif = READ_ONCE(priv->vifs[v]);
+
+		if (vif)
+			wav500_dcdp_unbind_vif(vif);
+	}
+	xrx500_dcdp_unregister_radio(port);
 }
 
 int wav500_dma_init_rings(struct wav500_priv *priv)
@@ -858,6 +878,7 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 		goto err_free;
 
 	if (priv->dc_enabled) {
+		struct xrx500_dcdp_port *dcdp = NULL;
 		u32 ep = priv->is_5ghz ? XRX500_DCDP_EP_WLAN0 :
 					 XRX500_DCDP_EP_WLAN1;
 		u32 umt_dst;
@@ -876,13 +897,14 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 						 priv->primary_vif ?
 						 priv->primary_vif->ndev : NULL,
 						 umt_dst, data_rd_cnt,
-						 &priv->dcdp_port);
+						 &dcdp);
 		if (ret) {
 			dev_err(dev,
 				"DC_MODE_0 register_radio(ep=%u, umt_dst=0x%08x) failed: %d\n",
 				ep, umt_dst, ret);
 			goto err_free;
 		}
+		WRITE_ONCE(priv->dcdp_port, dcdp);
 	}
 
 	/* Populate SHRAM RD pool with coherent RX data & BSS/mgmt buffers */
@@ -970,18 +992,7 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 		napi_synchronize(&priv->napi);
 	mutex_unlock(&priv->napi_lock);
 
-	if (priv->dcdp_port) {
-		int v;
-
-		for (v = 0; v < WAV500_MAX_VAPS; v++) {
-			struct wav500_vif *vif = READ_ONCE(priv->vifs[v]);
-
-			if (vif)
-				wav500_dcdp_unbind_vif(vif);
-		}
-		xrx500_dcdp_unregister_radio(priv->dcdp_port);
-		priv->dcdp_port = NULL;
-	}
+	wav500_dcdp_teardown(priv);
 
 	{
 		u32 i;
@@ -1105,6 +1116,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			WRITE_ONCE(priv->stas[i].tx_no_rx_since, 0);
 			atomic_set(&priv->stas[i].tx_pkts_since_rx, 0);
 			priv->stas[i].last_notify = 0;
+			priv->stas[i].last_poll_jiffies = 0;
 			/* Do not race u64_stats_update_begin() against active
 			 * TX/NAPI writers on an already-live entry (32-bit
 			 * seqcount requires single writer); leave byte/packet
@@ -1133,6 +1145,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	WRITE_ONCE(priv->stas[free_idx].tx_no_rx_since, 0);
 	atomic_set(&priv->stas[free_idx].tx_pkts_since_rx, 0);
 	priv->stas[free_idx].last_notify = 0;
+	priv->stas[free_idx].last_poll_jiffies = 0;
 	u64_stats_update_begin(&priv->stas[free_idx].rx_syncp);
 	u64_stats_set(&priv->stas[free_idx].rx_bytes, 0);
 	WRITE_ONCE(priv->stas[free_idx].rx_packets, 0);
@@ -1152,15 +1165,32 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 int wav500_sta_set_authorized(struct wav500_priv *priv, u8 vap_id,
 			      const u8 *mac, bool authorized)
 {
+	struct xrx500_dcdp_port *dcdp;
 	unsigned long flags;
+	bool was_authorized = false;
+	u16 sid = 0;
 	int i;
 
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
 		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
+			was_authorized = priv->stas[i].authorized;
+			sid = priv->stas[i].sid;
 			WRITE_ONCE(priv->stas[i].authorized, authorized);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
+			if (was_authorized && !authorized) {
+				/* Drain lockless TX/subif lookups and evict
+				 * hardware PAE flows so a deauthorized STA
+				 * cannot continue passing offloaded traffic.
+				 */
+				synchronize_net();
+				dcdp = wav500_dc_port(priv);
+				if (dcdp)
+					xrx500_dcdp_flush_subif(dcdp,
+								((u16)(vap_id & 0xf) << 8) |
+								(sid & 0xffU));
+			}
 			return 0;
 		}
 	}
@@ -1278,7 +1308,12 @@ int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 			wav500_sta_populate_sinfo(&priv->stas[i], sinfo);
 			if (wav500_dc_active(priv) &&
 			    READ_ONCE(priv->stas[i].authorized) &&
-			    sinfo->inactive_time >= 5000U) {
+			    sinfo->inactive_time >= 60000U &&
+			    (!priv->stas[i].last_poll_jiffies ||
+			     time_after(jiffies,
+					priv->stas[i].last_poll_jiffies +
+					msecs_to_jiffies(30000U)))) {
+				priv->stas[i].last_poll_jiffies = jiffies;
 				need_poll = true;
 				poll_sid = priv->stas[i].sid;
 			}
@@ -2410,16 +2445,20 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	tid = cfg80211_classify8021d(skb, NULL) & 0x7;
 	ac = tid_to_ac[tid];
 
-	if (wav500_dc_active(priv)) {
-		u16 subif_id;
+	{
+		struct xrx500_dcdp_port *dcdp = wav500_dc_port(priv);
 
-		if (is_mcast)
-			subif_id = ((u16)(vap_id & 0xf) << 8) | 0x4000U |
-				   (u16)(ac & 0x7fU);
-		else
-			subif_id = ((u16)(vap_id & 0xf) << 8) |
-				   (u16)(sid & 0xffU);
-		return xrx500_dcdp_xmit(priv->dcdp_port, subif_id, skb);
+		if (dcdp) {
+			u16 subif_id;
+
+			if (is_mcast)
+				subif_id = ((u16)(vap_id & 0xf) << 8) | 0x4000U |
+					   (u16)(ac & 0x7fU);
+			else
+				subif_id = ((u16)(vap_id & 0xf) << 8) |
+					   (u16)(sid & 0xffU);
+			return xrx500_dcdp_xmit(dcdp, subif_id, skb);
+		}
 	}
 
 	skb_len = skb->len;

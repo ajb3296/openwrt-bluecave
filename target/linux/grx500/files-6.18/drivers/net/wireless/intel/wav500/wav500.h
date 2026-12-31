@@ -123,6 +123,7 @@ struct wav500_sta_entry {
 	unsigned long last_tx;
 	unsigned long tx_no_rx_since;
 	unsigned long last_notify;
+	unsigned long last_poll_jiffies;
 	atomic_t tx_pkts_since_rx;
 	struct u64_stats_sync rx_syncp;
 	struct u64_stats_sync tx_syncp;
@@ -415,9 +416,19 @@ static inline void wav500_w32(struct wav500_priv *priv, u32 reg, u32 val)
 	writel(val, priv->bar0 + reg);
 }
 
+static inline struct xrx500_dcdp_port *
+wav500_dc_port(const struct wav500_priv *priv)
+{
+	struct xrx500_dcdp_port *port = READ_ONCE(priv->dcdp_port);
+
+	if (port && READ_ONCE(port->active))
+		return port;
+	return NULL;
+}
+
 static inline bool wav500_dc_active(const struct wav500_priv *priv)
 {
-	return priv->dcdp_port && READ_ONCE(priv->dcdp_port->active);
+	return wav500_dc_port(priv) != NULL;
 }
 
 static inline u32 wav500_dp_irq_bits(const struct wav500_priv *priv)
@@ -496,6 +507,7 @@ int wav500_boot_fw(struct wav500_priv *priv);
 int wav500_dma_init_rings(struct wav500_priv *priv);
 void wav500_dcdp_bind_vif(struct wav500_vif *vif);
 void wav500_dcdp_unbind_vif(struct wav500_vif *vif);
+void wav500_dcdp_teardown(struct wav500_priv *priv);
 void wav500_dma_stop_watchdog(struct wav500_priv *priv);
 void wav500_dma_cleanup_rings(struct wav500_priv *priv);
 void wav500_dma_enable_irqs(struct wav500_priv *priv);

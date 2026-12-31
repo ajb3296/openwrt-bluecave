@@ -106,7 +106,7 @@ the GRX500 SoC datapath:
  /* Receive */
  
  /*
-@@ -2296,6 +2298,29 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2296,6 +2298,32 @@ static bool xrx500_cbm_rx_one(struct xrx
  				dst_priv = lan;
  				dst_priv->rx.sppid[sppid]++;
  				ndev = dst_priv->ndev;
@@ -115,6 +115,8 @@ the GRX500 SoC datapath:
 +				struct net_device *wlan_ndev;
 +
 +				if (unlikely(len <= PMAC_RX_HDR_LEN + ETH_HLEN)) {
++					rx->stats.malformed++;
++					dev_core_stats_rx_dropped_inc(ndev);
 +					kfree_skb(skb);
 +					return true;
 +				}
@@ -122,6 +124,7 @@ the GRX500 SoC datapath:
 +								 frame + PMAC_RX_HDR_LEN,
 +								 len - PMAC_RX_HDR_LEN);
 +				if (unlikely(!wlan_ndev || !netif_running(wlan_ndev))) {
++					dev_core_stats_rx_dropped_inc(ndev);
 +					kfree_skb(skb);
 +					return true;
 +				}
@@ -136,7 +139,7 @@ the GRX500 SoC datapath:
  			} else if (unlikely(!READ_ONCE(priv->rx_up))) {
  				dev_core_stats_rx_dropped_inc(ndev);
  				kfree_skb(skb);
-@@ -2336,6 +2361,31 @@ static bool xrx500_cbm_rx_one(struct xrx
+@@ -2336,6 +2364,36 @@ static bool xrx500_cbm_rx_one(struct xrx
  			dst_priv = lan;
  			dst_priv->rx.sppid[sppid]++;
  			ndev = dst_priv->ndev;
@@ -145,14 +148,19 @@ the GRX500 SoC datapath:
 +			struct net_device *wlan_ndev;
 +			unsigned int eth_len;
 +
-+			if (unlikely(len <= PMAC_RX_HDR_LEN + ETH_HLEN))
++			if (unlikely(len <= PMAC_RX_HDR_LEN + ETH_HLEN)) {
++				rx->stats.malformed++;
++				dev_core_stats_rx_dropped_inc(ndev);
 +				return false;
++			}
 +			eth_len = len - PMAC_RX_HDR_LEN;
 +			wlan_ndev = xrx500_dcdp_rx_demux(sppid,
 +							 frame + PMAC_RX_HDR_LEN,
 +							 eth_len);
-+			if (unlikely(!wlan_ndev || !netif_running(wlan_ndev)))
++			if (unlikely(!wlan_ndev || !netif_running(wlan_ndev))) {
++				dev_core_stats_rx_dropped_inc(ndev);
 +				return false;
++			}
 +			skb = napi_alloc_skb(&rx->napi, eth_len);
 +			if (!skb) {
 +				rx->stats.drop_noskb++;
@@ -170,7 +178,19 @@ the GRX500 SoC datapath:
  			return false;
 --- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
 +++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
-@@ -791,6 +791,20 @@ static int gswip_xrx500_pmac_ingress(str
+@@ -59,6 +59,11 @@
+  */
+ #define GSWIP_XRX500_PHY_ADDRp(p)		(GSWIP_XRX500_TOP + 0x044 + \
+ 						 0x4 * ((p) - 1))
++
++/* PCE_PCTRL_3 BIT(14): IGPTRM — Ignore Port Map / Membership on WLAN DCDP
++ * ingress ports (EP 8/9) so PAE-miss packets always flood to CPU port 0.
++ */
++#define GSWIP_XRX500_PCE_PCTRL_3_IGPTRM		BIT(14)
+ 
+ /* The MDIO master raises its busy bit a short time after the control
+  * register is written rather than taking it from the written value.
+@@ -791,6 +796,20 @@ static int gswip_xrx500_pmac_ingress(str
  					 GSWIP_XRX500_PMAC_IG_PMAP_ENA |
  					 GSWIP_XRX500_PMAC_IG_PMAP_DEFAULT |
  					 GSWIP_XRX500_PMAC_IG_ERR_DISCARD;
@@ -216,14 +236,14 @@ the GRX500 SoC datapath:
  
  				err = gswip_xrx500_pmac_write(priv,
  							      GSWIP_XRX500_PMAC_TABLE_EGRESS,
-@@ -1056,6 +1079,10 @@ static int gswip_xrx500_setup(struct dsa
+@@ -1056,6 +1084,10 @@ static int gswip_xrx500_setup(struct dsa
  			 */
  			regmap_set_bits(priv->gswip, GSWIP_PCE_PCTRL_3p(port),
  					GSWIP_PCE_PCTRL_3_LNDIS);
 +			if (port == 8 || port == 9)
 +				regmap_set_bits(priv->gswip,
 +						GSWIP_PCE_PCTRL_3p(port),
-+						BIT(14));
++						GSWIP_XRX500_PCE_PCTRL_3_IGPTRM);
  			regmap_write_bits(priv->gswip, GSWIP_PCE_VCTRL(port),
  					  GSWIP_PCE_VCTRL_VINR |
  					  GSWIP_PCE_VCTRL_UVR |

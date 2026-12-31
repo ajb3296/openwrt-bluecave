@@ -17,10 +17,12 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
+#include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/rcupdate.h>
 #include <linux/spinlock.h>
 #include <linux/xrx500_umt.h>
 #include <asm/mipsregs.h>
@@ -285,12 +287,14 @@ void xrx500_umt_sw_set_dqpc(u32 umt_id, void __iomem *dqpc_reg)
 {
 	struct xrx500_umt_ctx *ctx = READ_ONCE(g_umt_ctx);
 	struct xrx500_umt_port *port;
+	unsigned long flags;
 
 	if (!ctx || umt_id >= XRX500_UMT_PORTS_NUM)
 		return;
 	port = &ctx->ports[umt_id];
-	if (port->sw_timer_init)
+	if (READ_ONCE(port->sw_timer_init))
 		hrtimer_cancel(&port->sw_timer);
+	spin_lock_irqsave(&port->lock, flags);
 	port->dqpc_reg = dqpc_reg;
 	port->dq_idx = dqpc_reg ? __raw_readl(dqpc_reg) : 0;
 	port->sw_ticks = 0;
@@ -301,8 +305,9 @@ void xrx500_umt_sw_set_dqpc(u32 umt_id, void __iomem *dqpc_reg)
 	if (!port->sw_timer_init) {
 		hrtimer_setup(&port->sw_timer, xrx500_umt_sw_timer_cb,
 			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-		port->sw_timer_init = true;
+		WRITE_ONCE(port->sw_timer_init, true);
 	}
+	spin_unlock_irqrestore(&port->lock, flags);
 }
 EXPORT_SYMBOL_GPL(xrx500_umt_sw_set_dqpc);
 
@@ -319,19 +324,26 @@ int xrx500_umt_set_mode(u32 umt_id, u32 ep_id, enum xrx500_umt_mode umt_mode,
 	 *  - phy_dst + 0: HW UMT MSG0 (DMA1TX ch 7/8 -> rx_ring.doorbell_off)
 	 *  - phy_dst + 4: SW UMT MSG1 (CBM DQM4/24 DQPC -> tx_ring.doorbell_off)
 	 */
-	u32 sw_pa = phy_dst + 4U;
+	u32 sw_pa;
 	unsigned long flags;
+	bool need_map;
 
 	if (!ctx)
 		return -ENODEV;
-	if (umt_id >= XRX500_UMT_PORTS_NUM || !phy_dst || !period_us)
+	if (umt_id >= XRX500_UMT_PORTS_NUM || !phy_dst || !period_us ||
+	    phy_dst > U32_MAX - 4U || period_us > U32_MAX / ctx->clk_mhz)
 		return -EINVAL;
+	sw_pa = phy_dst + 4U;
 
 	port = &ctx->ports[umt_id];
-	if (port->sw_timer_init)
+	if (READ_ONCE(port->sw_timer_init))
 		hrtimer_cancel(&port->sw_timer);
 
-	if (port->dqpc_reg && port->dst_mapped_phys != sw_pa) {
+	spin_lock_irqsave(&port->lock, flags);
+	need_map = port->dqpc_reg && port->dst_mapped_phys != sw_pa;
+	spin_unlock_irqrestore(&port->lock, flags);
+
+	if (need_map) {
 		new_iomem = ioremap(sw_pa, 4);
 		if (!new_iomem)
 			return -ENOMEM;
@@ -361,6 +373,10 @@ int xrx500_umt_set_mode(u32 umt_id, u32 ep_id, enum xrx500_umt_mode umt_mode,
 	xrx500_umt_hw_set_dst(ctx, umt_id, phy_dst);
 	xrx500_umt_hw_set_period(ctx, umt_id, period_us);
 	xrx500_umt_hw_enable(ctx, umt_id, enable);
+	if (port->dqpc_reg && enable && port->sw_timer_init)
+		hrtimer_start(&port->sw_timer,
+			      ns_to_ktime((u64)period_us * 1000ULL),
+			      HRTIMER_MODE_REL);
 	dev_info(ctx->dev,
 		 "UMT%u configured (%s): ep=%u cbm_pid=%u dma_cid=%u dst=0x%08x sw_dst=0x%08x period=%uus en=%u gctrl=0x%08x mux=0x%08x\n",
 		 umt_id, port->dqpc_reg ? "HW+SW" : "HW",
@@ -372,10 +388,6 @@ int xrx500_umt_set_mode(u32 umt_id, u32 ep_id, enum xrx500_umt_mode umt_mode,
 
 	if (old_iomem)
 		iounmap(old_iomem);
-	if (port->dqpc_reg && enable && port->sw_timer_init)
-		hrtimer_start(&port->sw_timer,
-			      ns_to_ktime((u64)period_us * 1000ULL),
-			      HRTIMER_MODE_REL);
 
 	return 0;
 }
@@ -393,7 +405,7 @@ int xrx500_umt_enable(u32 umt_id, u32 ep_id, bool enable)
 		return -EINVAL;
 
 	port = &ctx->ports[umt_id];
-	if (port->sw_timer_init && !enable)
+	if (READ_ONCE(port->sw_timer_init) && !enable)
 		hrtimer_cancel(&port->sw_timer);
 
 	spin_lock_irqsave(&port->lock, flags);
@@ -411,12 +423,11 @@ int xrx500_umt_enable(u32 umt_id, u32 ep_id, bool enable)
 		xrx500_umt_hw_reset_cnt(ctx, umt_id, port->umt_mode);
 	else
 		xrx500_umt_hw_enable(ctx, umt_id, true);
-	spin_unlock_irqrestore(&port->lock, flags);
-
 	if (port->dqpc_reg && enable && port->sw_timer_init)
 		hrtimer_start(&port->sw_timer,
 			      ns_to_ktime((u64)port->period_us * 1000ULL),
 			      HRTIMER_MODE_REL);
+	spin_unlock_irqrestore(&port->lock, flags);
 
 	return 0;
 }
@@ -465,6 +476,8 @@ void xrx500_umt_debug_info(u32 umt_id, u32 out[8])
 {
 	struct xrx500_umt_ctx *ctx = READ_ONCE(g_umt_ctx);
 
+	if (!out)
+		return;
 	if (!ctx || umt_id >= XRX500_UMT_PORTS_NUM) {
 		memset(out, 0, sizeof(u32) * 8);
 		return;
@@ -491,6 +504,8 @@ void xrx500_umt_sw_debug(u32 umt_id, u32 out[8])
 	struct xrx500_umt_ctx *ctx = READ_ONCE(g_umt_ctx);
 	struct xrx500_umt_port *port;
 
+	if (!out)
+		return;
 	if (!ctx || umt_id >= XRX500_UMT_PORTS_NUM) {
 		memset(out, 0, sizeof(u32) * 8);
 		return;
@@ -597,8 +612,19 @@ static int xrx500_umt_init_mcpy_dma(struct xrx500_umt_ctx *ctx)
 			goto err_cleanup;
 		}
 
-		ltq_dma_chan_on(rx_ch);
-		ltq_dma_chan_on(tx_ch);
+		ret = ltq_dma_chan_on(rx_ch);
+		if (ret) {
+			ltq_free_dma(tx_ch);
+			ltq_free_dma(rx_ch);
+			goto err_cleanup;
+		}
+		ret = ltq_dma_chan_on(tx_ch);
+		if (ret) {
+			ltq_dma_chan_off(rx_ch);
+			ltq_free_dma(tx_ch);
+			ltq_free_dma(rx_ch);
+			goto err_cleanup;
+		}
 		ctx->mcpy_rx_ch[pid] = rx_ch;
 		ctx->mcpy_tx_ch[pid] = tx_ch;
 		ctx->mcpy_port_map |= BIT(pid);
@@ -663,6 +689,12 @@ static int xrx500_umt_probe(struct platform_device *pdev)
 
 		snprintf(prop, sizeof(prop), "lantiq,umt%u-dmacid", i);
 		of_property_read_u32(pdev->dev.of_node, prop, &dmacid);
+		if (dmacid >= 16U) {
+			dev_warn(&pdev->dev,
+				 "invalid %s=%u (>=16), using default %u\n",
+				 prop, dmacid, 7U + i);
+			dmacid = 7U + i;
+		}
 		spin_lock_init(&ctx->ports[i].lock);
 		ctx->ports[i].umt_pid = i;
 		ctx->ports[i].dma_cid = dmacid;
@@ -730,11 +762,13 @@ static int xrx500_umt_probe(struct platform_device *pdev)
 static void xrx500_umt_remove(struct platform_device *pdev)
 {
 	struct xrx500_umt_ctx *ctx = platform_get_drvdata(pdev);
+	unsigned long flags;
 	u32 i;
 
 	WRITE_ONCE(g_umt_ctx, NULL);
+	synchronize_rcu();
 	for (i = 0; i < XRX500_UMT_PORTS_NUM; i++) {
-		if (ctx->ports[i].sw_timer_init)
+		if (READ_ONCE(ctx->ports[i].sw_timer_init))
 			hrtimer_cancel(&ctx->ports[i].sw_timer);
 		if (ctx->ports[i].dst_iomem) {
 			iounmap(ctx->ports[i].dst_iomem);
@@ -743,6 +777,9 @@ static void xrx500_umt_remove(struct platform_device *pdev)
 		if (ctx->ports[i].enabled)
 			xrx500_umt_hw_enable(ctx, i, false);
 	}
+	spin_lock_irqsave(&ctx->lock, flags);
+	xrx500_umt_write(ctx, GRX500_MCPY_GCTRL, 0);
+	spin_unlock_irqrestore(&ctx->lock, flags);
 	xrx500_umt_cleanup_mcpy_dma(ctx);
 }
 
@@ -758,6 +795,7 @@ static struct platform_driver xrx500_umt_driver = {
 	.driver = {
 		.name = "grx500-umt",
 		.of_match_table = xrx500_umt_of_match,
+		.suppress_bind_attrs = true,
 	},
 };
 builtin_platform_driver(xrx500_umt_driver);

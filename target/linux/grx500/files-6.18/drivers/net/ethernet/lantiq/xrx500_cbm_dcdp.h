@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GRX500 DirectConnect (DC_MODE_0) 3-ring bridge inside xrx500-cbm.
+ * Included exclusively by drivers/net/ethernet/lantiq/xrx500-cbm.c.
  *
  * Manages up to 2 independent WAV500 radios:
  *   EP 8 (WLAN0 / 5 GHz): CBM DQM port 4,  TMU q32, DMA1TX ch 7, UMT0
@@ -107,15 +108,27 @@ static void xrx500_dcdp_init_dqm_port(struct xrx500_cbm *priv, u32 tmu_port)
 	wmb();
 }
 
-static bool xrx500_dcdp_find_netdev(struct net_device *ndev,
-				    struct xrx500_dcdp_port **out_port,
-				    xrx500_dcdp_get_subif_fn *out_get_subif)
+/*
+ * Resolve a DCDP-bound WLAN netdev and (when mac && out_subif are provided)
+ * invoke its get_subif callback entirely inside rcu_read_lock().
+ * Paired with synchronize_net() in xrx500_dcdp_unbind_netdev() and
+ * xrx500_dcdp_unregister_radio(), so neither ndev nor the callback code can
+ * be torn down while executing.
+ *
+ * Returns:
+ *   0 on match (and valid authorized subif when mac != NULL)
+ *   -ENOENT if ndev is not a bound DCDP WLAN netdev
+ *   -EOPNOTSUPP / negative errno if bound but STA is missing/unauthorized
+ */
+static int xrx500_dcdp_resolve_subif(struct net_device *ndev, const u8 *mac,
+				     u8 *out_ep, u16 *out_subif)
 {
-	int i, j;
+	int i, j, ret = -ENOENT;
 
 	if (!ndev)
-		return false;
+		return -ENOENT;
 
+	rcu_read_lock();
 	for (i = 0; i < XRX500_DCDP_MAX_RADIOS; i++) {
 		struct xrx500_dcdp_port *p = &xrx500_dcdp_ports[i];
 
@@ -123,15 +136,29 @@ static bool xrx500_dcdp_find_netdev(struct net_device *ndev,
 			continue;
 		for (j = 0; j < XRX500_DCDP_MAX_NETDEVS; j++) {
 			if (smp_load_acquire(&p->netdevs[j].ndev) == ndev) {
-				if (out_port)
-					*out_port = p;
-				if (out_get_subif)
-					*out_get_subif = READ_ONCE(p->netdevs[j].get_subif);
-				return true;
+				xrx500_dcdp_get_subif_fn get_subif;
+
+				if (out_ep)
+					*out_ep = (u8)p->ep_id;
+				if (!mac || !out_subif) {
+					ret = 0;
+					goto out;
+				}
+				get_subif = READ_ONCE(p->netdevs[j].get_subif);
+				if (!get_subif) {
+					ret = -EOPNOTSUPP;
+					goto out;
+				}
+				ret = get_subif(ndev, mac, out_subif);
+				if (ret)
+					ret = -EOPNOTSUPP;
+				goto out;
 			}
 		}
 	}
-	return false;
+out:
+	rcu_read_unlock();
+	return ret;
 }
 
 int xrx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
@@ -165,11 +192,14 @@ int xrx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 
 	mutex_lock(&xrx500_dcdp_lock);
 	port = &xrx500_dcdp_ports[slot];
-	if (port->active) {
+	if (port->active || port->unregistering) {
 		mutex_unlock(&xrx500_dcdp_lock);
 		return -EBUSY;
 	}
 	memset(port, 0, sizeof(*port));
+	atomic64_set(&port->tx_pkts, 0);
+	atomic64_set(&port->tx_drops, 0);
+	atomic64_set(&port->rx_slow_pkts, 0);
 	port->ep_id = ep_id;
 	port->cbm_pid = cbm_pid;
 	port->tmu_port = tmu_port;
@@ -292,6 +322,9 @@ err_umt_disable:
 err_qidt_clear:
 	xrx500_cbm_qidt_set(priv, ep_id, 255);
 err_desc_clear:
+	cbm_w32(priv->dqm,
+		XRX500_DQM_CPU_CFG_OFF + tmu_port * XRX500_DQM_CPU_STRIDE, 0);
+	wmb();
 	ltq_dma_chan_desc_clear(port->dma_ch);
 err_desc_free:
 	ltq_dma_chan_desc_free(port->dma_ch);
@@ -315,17 +348,18 @@ void xrx500_dcdp_unregister_radio(struct xrx500_dcdp_port *port)
 		return;
 
 	mutex_lock(&xrx500_dcdp_lock);
-	if (!port->active) {
+	if (!port->active || port->unregistering) {
 		mutex_unlock(&xrx500_dcdp_lock);
 		return;
 	}
 	ep_id = port->ep_id;
 	WRITE_ONCE(port->active, false);
+	port->unregistering = true;
 	mutex_unlock(&xrx500_dcdp_lock);
 
-	/* Drain any in-flight xrx500_dcdp_xmit() / NAPI xrx500_dcdp_rx_demux()
-	 * callers that observed port->active == true before clearing QIDT,
-	 * stopping DMA/UMT, and zeroing *port.
+	/* Drain any in-flight xrx500_dcdp_xmit() / NAPI xrx500_dcdp_rx_demux() /
+	 * RCU xrx500_dcdp_resolve_subif() callers that observed port->active
+	 * before clearing QIDT, stopping DMA/UMT, and zeroing *port.
 	 */
 	synchronize_net();
 
@@ -362,18 +396,28 @@ EXPORT_SYMBOL_GPL(xrx500_dcdp_unregister_radio);
 int xrx500_dcdp_reset_port(struct xrx500_dcdp_port *port)
 {
 	struct xrx500_cbm *priv = xrx500_dcdp_get_cbm();
+	u32 ep_id;
 	int ret;
 
 	if (!priv || !port)
 		return -EINVAL;
 
 	mutex_lock(&xrx500_dcdp_lock);
-	if (!port->active) {
+	if (!port->active || port->unregistering) {
 		mutex_unlock(&xrx500_dcdp_lock);
 		return -ENODEV;
 	}
+	ep_id = port->ep_id;
+	WRITE_ONCE(port->active, false);
+	port->unregistering = true;
+	mutex_unlock(&xrx500_dcdp_lock);
 
-	xrx500_umt_enable(port->umt_id, port->ep_id, false);
+	/* Quiesce live datapath and flush PAE before touching UMT/DMA/DQM HW */
+	synchronize_net();
+	xrx500_pae_ft_flush_ep_subif((u8)ep_id, 0, true);
+
+	mutex_lock(&xrx500_dcdp_lock);
+	xrx500_umt_enable(port->umt_id, ep_id, false);
 	if (port->dma_ch_open) {
 		if (ltq_dma_chan_off(port->dma_ch))
 			ltq_dma_chan_reset(port->dma_ch);
@@ -388,21 +432,26 @@ int xrx500_dcdp_reset_port(struct xrx500_dcdp_port *port)
 	}
 	ret = ltq_dma_chan_desc_cfg(port->dma_ch, port->rx_out.dma,
 				    port->rx_out.entries);
-	if (ret) {
-		mutex_unlock(&xrx500_dcdp_lock);
-		return ret;
-	}
+	if (ret)
+		goto out_unlock;
 	ltq_dma_chan_irq_disable(port->dma_ch);
 
 	xrx500_umt_sw_set_dqpc(port->umt_id,
 			       priv->dqm + XRX500_DQM_CPU_DQPC_OFF +
 			       port->tmu_port * XRX500_DQM_CPU_STRIDE);
-	ret = xrx500_umt_enable(port->umt_id, port->ep_id, true);
-	if (!ret) {
-		ret = ltq_dma_chan_on(port->dma_ch);
-		if (!ret)
-			port->dma_ch_open = true;
+	ret = xrx500_umt_enable(port->umt_id, ep_id, true);
+	if (ret)
+		goto out_unlock;
+	ret = ltq_dma_chan_on(port->dma_ch);
+	if (ret) {
+		xrx500_umt_enable(port->umt_id, ep_id, false);
+		goto out_unlock;
 	}
+	port->dma_ch_open = true;
+	WRITE_ONCE(port->active, true);
+
+out_unlock:
+	port->unregistering = false;
 	mutex_unlock(&xrx500_dcdp_lock);
 	return ret;
 }
@@ -446,11 +495,20 @@ EXPORT_SYMBOL_GPL(xrx500_dcdp_bind_netdev);
 
 void xrx500_dcdp_unbind_netdev(struct net_device *ndev)
 {
+	u32 cleared[XRX500_DCDP_MAX_RADIOS] = { };
+	u32 flush_ep[XRX500_DCDP_MAX_RADIOS] = { };
+	bool any = false;
 	int i, j;
 
 	if (!ndev)
 		return;
 
+	/*
+	 * Hold xrx500_dcdp_lock across synchronize_net() so no concurrent
+	 * bind_netdev() can reuse a cleared slot and overwrite get_subif
+	 * before all RCU/BH readers (rx_demux, resolve_subif) finish.
+	 * No softirq/RCU path ever takes xrx500_dcdp_lock.
+	 */
 	mutex_lock(&xrx500_dcdp_lock);
 	for (i = 0; i < XRX500_DCDP_MAX_RADIOS; i++) {
 		struct xrx500_dcdp_port *p = &xrx500_dcdp_ports[i];
@@ -458,7 +516,9 @@ void xrx500_dcdp_unbind_netdev(struct net_device *ndev)
 		for (j = 0; j < XRX500_DCDP_MAX_NETDEVS; j++) {
 			if (p->netdevs[j].ndev == ndev) {
 				WRITE_ONCE(p->netdevs[j].ndev, NULL);
-				WRITE_ONCE(p->netdevs[j].get_subif, NULL);
+				cleared[i] |= BIT(j);
+				flush_ep[i] = p->ep_id;
+				any = true;
 			}
 		}
 		if (p->dev == ndev) {
@@ -471,10 +531,28 @@ void xrx500_dcdp_unbind_netdev(struct net_device *ndev)
 				}
 			}
 			smp_store_release(&p->dev, fallback);
+			if (!flush_ep[i] && p->ep_id)
+				flush_ep[i] = p->ep_id;
+			any = true;
+		}
+	}
+	if (any) {
+		synchronize_net();
+		for (i = 0; i < XRX500_DCDP_MAX_RADIOS; i++) {
+			struct xrx500_dcdp_port *p = &xrx500_dcdp_ports[i];
+
+			for (j = 0; j < XRX500_DCDP_MAX_NETDEVS; j++) {
+				if (cleared[i] & BIT(j))
+					WRITE_ONCE(p->netdevs[j].get_subif, NULL);
+			}
 		}
 	}
 	mutex_unlock(&xrx500_dcdp_lock);
-	synchronize_net();
+
+	for (i = 0; i < XRX500_DCDP_MAX_RADIOS; i++) {
+		if (flush_ep[i])
+			xrx500_pae_ft_flush_ep_subif((u8)flush_ep[i], 0, true);
+	}
 }
 EXPORT_SYMBOL_GPL(xrx500_dcdp_unbind_netdev);
 
@@ -515,7 +593,7 @@ int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 
 	total = max_t(u32, skb->len, ETH_ZLEN);
 	if (XRX500_CBM_TX_OFFSET + total > XRX500_CBM_STD_SEG_SIZE) {
-		port->tx_drops++;
+		atomic64_inc(&port->tx_drops);
 		return -EMSGSIZE;
 	}
 
@@ -527,7 +605,7 @@ int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 	local_irq_restore(flags);
 
 	if (!buf) {
-		port->tx_drops++;
+		atomic64_inc(&port->tx_drops);
 		return seg_pa ? -EIO : -EBUSY;
 	}
 
@@ -540,7 +618,7 @@ int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 				pid = 0;
 			xrx500_cbm_seg_put(priv, pid, seg_pa);
 			local_irq_restore(flags);
-			port->tx_drops++;
+			atomic64_inc(&port->tx_drops);
 			return -EFAULT;
 		}
 	} else {
@@ -572,7 +650,7 @@ int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 	wmb();
 	local_irq_restore(flags);
 
-	port->tx_pkts++;
+	atomic64_inc(&port->tx_pkts);
 	dev_consume_skb_any(skb);
 	return 0;
 }
@@ -608,7 +686,7 @@ static struct net_device *xrx500_dcdp_rx_demux(u8 sppid, const u8 *eth_data,
 	for (j = 0; j < XRX500_DCDP_MAX_NETDEVS; j++) {
 		cand = smp_load_acquire(&p->netdevs[j].ndev);
 		if (cand && ether_addr_equal(eh->h_dest, cand->dev_addr)) {
-			p->rx_slow_pkts++;
+			atomic64_inc(&p->rx_slow_pkts);
 			return cand;
 		}
 	}
@@ -622,7 +700,7 @@ static struct net_device *xrx500_dcdp_rx_demux(u8 sppid, const u8 *eth_data,
 		get_subif = READ_ONCE(p->netdevs[j].get_subif);
 		if (cand && get_subif &&
 		    get_subif(cand, eh->h_source, &sid) == 0) {
-			p->rx_slow_pkts++;
+			atomic64_inc(&p->rx_slow_pkts);
 			return cand;
 		}
 	}
@@ -630,17 +708,19 @@ static struct net_device *xrx500_dcdp_rx_demux(u8 sppid, const u8 *eth_data,
 	/* Fallback: primary VAP bound to this radio */
 	cand = smp_load_acquire(&p->dev);
 	if (cand)
-		p->rx_slow_pkts++;
+		atomic64_inc(&p->rx_slow_pkts);
 	return cand;
 }
 
-void xrx500_dcdp_debug_info(struct xrx500_dcdp_port *port, u32 out[16])
+void xrx500_dcdp_debug_info(struct xrx500_dcdp_port *port, u64 out[16])
 {
 	struct xrx500_cbm *priv = xrx500_dcdp_get_cbm();
 	u32 umt_hw[8], umt_sw[8];
 	u32 off;
 
-	memset(out, 0, sizeof(u32) * 16);
+	if (!out)
+		return;
+	memset(out, 0, sizeof(u64) * 16);
 	if (!priv || !port || !READ_ONCE(port->active))
 		return;
 
@@ -649,10 +729,10 @@ void xrx500_dcdp_debug_info(struct xrx500_dcdp_port *port, u32 out[16])
 	out[1] = cbm_r32(priv->dqm, XRX500_DQM_CPU_DQPC_OFF + off);
 	out[2] = cbm_r32(priv->dqm, XRX500_DQM_CPU_DPTR_OFF + off);
 	out[3] = cbm_r32(priv->dqm, XRX500_DQM_CPU_BPRC_OFF + off);
-	out[4] = (u32)ltq_dma_chan_get_curr_desc_addr(port->dma_ch);
-	out[5] = (u32)port->tx_pkts;
-	out[6] = (u32)port->tx_drops;
-	out[7] = (u32)port->rx_slow_pkts;
+	out[4] = (u64)ltq_dma_chan_get_curr_desc_addr(port->dma_ch);
+	out[5] = (u64)atomic64_read(&port->tx_pkts);
+	out[6] = (u64)atomic64_read(&port->tx_drops);
+	out[7] = (u64)atomic64_read(&port->rx_slow_pkts);
 
 	xrx500_umt_debug_info(port->umt_id, umt_hw);
 	xrx500_umt_sw_debug(port->umt_id, umt_sw);

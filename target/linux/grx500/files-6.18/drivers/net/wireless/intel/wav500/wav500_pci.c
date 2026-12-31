@@ -719,19 +719,23 @@ static ssize_t dc_diag_show(struct device *dev,
 			     priv->tx_ring.doorbell_off,
 			     READ_ONCE(priv->irq_count),
 			     wav500_r32(priv, WAV500_IRQ_MASK));
-	if (priv->dcdp_port) {
-		u32 d[16];
+	{
+		struct xrx500_dcdp_port *dcdp = READ_ONCE(priv->dcdp_port);
 
-		xrx500_dcdp_debug_info(priv->dcdp_port, d);
-		len += sysfs_emit_at(buf, len,
-				     "dqm: cfg=0x%08x dqpc=%u dptr=0x%08x bprc=%u dma_cdba=0x%08x\n"
-				     "sw_dp: tx_pkts=%u tx_drops=%u rx_slow=%u\n"
-				     "umt_hw: gctrl=0x%08x mux=0x%08x dst=0x%08x msg0=%u\n"
-				     "umt_sw: dq_idx=%u writes=%u total_pkts=%u last_dqpc=%u\n",
-				     d[0], d[1], d[2], d[3], d[4],
-				     d[5], d[6], d[7],
-				     d[8], d[9], d[10], d[11],
-				     d[12], d[13], d[14], d[15]);
+		if (dcdp) {
+			u64 d[16];
+
+			xrx500_dcdp_debug_info(dcdp, d);
+			len += sysfs_emit_at(buf, len,
+					     "dqm: cfg=0x%08llx dqpc=%llu dptr=0x%08llx bprc=%llu dma_cdba=0x%08llx\n"
+					     "sw_dp: tx_pkts=%llu tx_drops=%llu rx_slow=%llu\n"
+					     "umt_hw: gctrl=0x%08llx mux=0x%08llx dst=0x%08llx msg0=%llu\n"
+					     "umt_sw: dq_idx=%llu writes=%llu total_pkts=%llu last_dqpc=%llu\n",
+					     d[0], d[1], d[2], d[3], d[4],
+					     d[5], d[6], d[7],
+					     d[8], d[9], d[10], d[11],
+					     d[12], d[13], d[14], d[15]);
+		}
 	}
 	mutex_unlock(&priv->fw_boot_lock);
 	wiphy_unlock(priv->wiphy);
@@ -1166,9 +1170,17 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	/* Serialize against any concurrent wav500_boot_fw() before CPU reset/IRQ free */
 	mutex_lock(&priv->fw_boot_lock);
 	mutex_unlock(&priv->fw_boot_lock);
-	/* Drain any in-flight process-context UMI poll before cancelling radar_work */
+	/* Drain any in-flight process-context UMI poll before teardown */
 	mutex_lock(&priv->man_lock);
 	mutex_unlock(&priv->man_lock);
+	/* Stop DCDP/UMT/DMA1TX and flush PAE BEFORE putting WAV500 CPUs into
+	 * reset so no hardware DMA or UMT doorbell targets a reset radio.
+	 */
+	wiphy_lock(priv->wiphy);
+	mutex_lock(&priv->fw_boot_lock);
+	wav500_dcdp_teardown(priv);
+	mutex_unlock(&priv->fw_boot_lock);
+	wiphy_unlock(priv->wiphy);
 	wav500_put_cpus_to_reset(priv);
 	if (priv->irq_requested) {
 		devm_free_irq(&pdev->dev, priv->irq, priv);

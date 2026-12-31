@@ -8,6 +8,7 @@
 #ifndef _LINUX_XRX500_DCDP_H
 #define _LINUX_XRX500_DCDP_H
 
+#include <linux/atomic.h>
 #include <linux/netdevice.h>
 #include <linux/types.h>
 
@@ -53,10 +54,11 @@ struct xrx500_dcdp_port {
 	struct xrx500_dcdp_ring rx_out;	/* dev2soc: DMA1TX ring (N x 16B) */
 	struct net_device *dev;
 	struct xrx500_dcdp_netdev netdevs[XRX500_DCDP_MAX_NETDEVS];
-	u64 tx_pkts;
-	u64 tx_drops;
-	u64 rx_slow_pkts;
+	atomic64_t tx_pkts;
+	atomic64_t tx_drops;
+	atomic64_t rx_slow_pkts;
 	bool active;
+	bool unregistering;
 };
 
 int xrx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
@@ -72,6 +74,6 @@ int xrx500_dcdp_setup_tc(enum tc_setup_type type, void *type_data);
 int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 		     struct sk_buff *skb);
 void xrx500_dcdp_flush_subif(struct xrx500_dcdp_port *port, u16 subif_id);
-void xrx500_dcdp_debug_info(struct xrx500_dcdp_port *port, u32 out[16]);
+void xrx500_dcdp_debug_info(struct xrx500_dcdp_port *port, u64 out[16]);
 
 #endif /* _LINUX_XRX500_DCDP_H */

@@ -18,6 +18,7 @@
 #include <linux/string.h>
 #include <linux/unaligned.h>
 #include <net/cfg80211.h>
+#include <net/flow_offload.h>
 
 #include "wav500.h"
 
@@ -336,6 +337,20 @@ static int wav500_ndo_setup_tc(struct net_device *ndev,
 
 	if (!vif || !vif->priv || !vif->priv->dc_enabled)
 		return -EOPNOTSUPP;
+
+	if (type == TC_SETUP_FT && type_data) {
+		struct flow_block_offload *bo = type_data;
+
+		/*
+		 * Reject new flowtable binds when DCDP is not active (before
+		 * firmware boot, after MAC_FATAL, or on DCDP init failure),
+		 * while always allowing FLOW_BLOCK_UNBIND so previously bound
+		 * blocks can tear down cleanly even after MAC_FATAL.
+		 */
+		if (bo->command == FLOW_BLOCK_BIND &&
+		    !wav500_dc_active(vif->priv))
+			return -EOPNOTSUPP;
+	}
 
 	return xrx500_dcdp_setup_tc(type, type_data);
 }
@@ -1231,10 +1246,14 @@ static void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
 	 * HDs after UMI_STOP_TRAFFIC.
 	 */
 	wav500_sta_unregister(priv, vap_id, mac);
-	if (wav500_dc_active(priv))
-		xrx500_dcdp_flush_subif(priv->dcdp_port,
-					((u16)(vap_id & 0xf) << 8) |
-					(sid & 0xffU));
+	{
+		struct xrx500_dcdp_port *dcdp = wav500_dc_port(priv);
+
+		if (dcdp)
+			xrx500_dcdp_flush_subif(dcdp,
+						((u16)(vap_id & 0xf) << 8) |
+						(sid & 0xffU));
+	}
 	if (priv->fw_ready) {
 		wav500_umi_stop_sid(priv, sid);
 		wav500_umi_remove_sta(priv, sid);
@@ -2688,7 +2707,12 @@ void wav500_fatal_work(struct work_struct *w)
 	int v;
 
 	wiphy_lock(priv->wiphy);
+	mutex_lock(&priv->fw_boot_lock);
 	if (!READ_ONCE(priv->fw_ready)) {
+		/* Stop DCDP/UMT/DMA1TX and flush PAE before clearing VIF state
+		 * so the dead radio receives no further HW DMA or doorbells.
+		 */
+		wav500_dcdp_teardown(priv);
 		priv->radio_on = false;
 		priv->pre_activated = false;
 		priv->op_freq = 0;
@@ -2717,6 +2741,7 @@ void wav500_fatal_work(struct work_struct *w)
 			}
 		}
 	}
+	mutex_unlock(&priv->fw_boot_lock);
 	wiphy_unlock(priv->wiphy);
 }
 
