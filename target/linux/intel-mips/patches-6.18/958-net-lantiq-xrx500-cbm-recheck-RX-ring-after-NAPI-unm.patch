@@ -1,0 +1,76 @@
+From: An Jaebeom <ajb8533296@gmail.com>
+Subject: [PATCH] net: lantiq: xrx500-cbm: avoid aborting on malformed RX, recheck ring after unmask, and sync stop
+
+1. Default rx_errcap to 0 (disabled) so transient malformed RX
+   descriptors are dropped and rearmed instead of permanently aborting
+   the interface (retaining rx_errcap as an opt-in debug threshold).
+2. Re-check the RX ring head descriptor after napi_complete_done() and
+   ltq_dma_chan_irq_enable() to close the lost-interrupt race window.
+3. Call synchronize_net() before xrx500_cbm_rx_ring_free() in
+   xrx500_cbm_stop() so an in-flight NAPI softirq past
+   napi_complete_done() cannot dereference rx->ring after it is freed.
+
+Signed-off-by: An Jaebeom <ajb8533296@gmail.com>
+---
+diff --git a/drivers/net/ethernet/lantiq/xrx500-cbm.c b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+index 612de36b6..dcdcc304d 100644
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -731,10 +731,10 @@ static unsigned int rx_boff;
+ module_param(rx_boff, uint, 0644);
+ MODULE_PARM_DESC(rx_boff, "byte offset requested of the receive engine");
+ 
+-/* Give up consuming the ring after this many malformed descriptors. */
+-static unsigned int rx_errcap = 32;
++/* Give up consuming the ring after this many malformed descriptors (0 = never). */
++static unsigned int rx_errcap;
+ module_param(rx_errcap, uint, 0644);
+-MODULE_PARM_DESC(rx_errcap, "stop consuming after this many bad descriptors");
++MODULE_PARM_DESC(rx_errcap, "stop consuming after this many bad descriptors (0 = disabled)");
+ 
+ /*
+  * Writing N makes the next N answers about the pool report it as exhausted.
+@@ -1963,7 +1963,7 @@ static int xrx500_cbm_rx_poll(struct napi_struct *napi, int budget)
+ 				rx->traced++;
+ 				xrx500_cbm_rx_trace(priv, idx, &d);
+ 			}
+-			if (rx->stats.malformed >= rx_errcap) {
++			if (rx_errcap && rx->stats.malformed >= rx_errcap) {
+ 				xrx500_cbm_rx_abort(priv,
+ 						    "too many bad descriptors");
+ 				break;
+@@ -1996,9 +1996,22 @@ static int xrx500_cbm_rx_poll(struct napi_struct *napi, int budget)
+ 	 * Say so instead.
+ 	 */
+ 	if (done < budget && napi_complete_done(napi, done) &&
+-	    !rx->aborted && READ_ONCE(rx->active) &&
+-	    ltq_dma_chan_irq_enable(priv->rx_chan))
+-		xrx500_cbm_rx_abort(priv, "channel interrupt not rearmed");
++	    !rx->aborted && READ_ONCE(rx->active)) {
++		if (ltq_dma_chan_irq_enable(priv->rx_chan)) {
++			xrx500_cbm_rx_abort(priv, "channel interrupt not rearmed");
++		} else {
++			struct xrx500_cbm_rxd d;
++
++			/*
++			 * Re-check the head descriptor after unmasking to close
++			 * the race where a completion landed between the empty
++			 * poll check and IRQ re-enable.
++			 */
++			xrx500_cbm_rxd_read(&rx->ring[rx->next], &d);
++			if (!(d.ctl & CBM_RXD_CTL_OWN) && (d.ctl & CBM_RXD_CTL_C))
++				napi_schedule(napi);
++		}
++	}
+ 
+ 	return done;
+ }
+@@ -2279,6 +2292,8 @@ static int xrx500_cbm_stop(struct net_device *ndev)
+ 		xrx500_cbm_rx_release(priv);
+ 		napi_disable(&priv->rx.napi);
+ 		ltq_dma_chan_irq_disable(priv->rx_chan);
++		/* Wait for any in-flight NAPI softirq recheck past napi_complete_done() */
++		synchronize_net();
+ 		scoped_guard(mutex, &xrx500_cbm_lock)
+ 			xrx500_cbm_rx_ring_free(priv);
+ 	}
