@@ -218,12 +218,14 @@ static enum hrtimer_restart xrx500_umt_sw_timer_cb(struct hrtimer *t)
 {
 	struct xrx500_umt_port *port = container_of(t, struct xrx500_umt_port,
 						    sw_timer);
+	void __iomem *dqpc_reg = READ_ONCE(port->dqpc_reg);
+	void __iomem *dst_iomem = READ_ONCE(port->dst_iomem);
 	u32 dq_ptr, dq_cnt;
 
-	if (!READ_ONCE(port->enabled) || !port->dqpc_reg || !port->dst_iomem)
+	if (!READ_ONCE(port->enabled) || !dqpc_reg || !dst_iomem)
 		return HRTIMER_NORESTART;
 
-	dq_ptr = __raw_readl(port->dqpc_reg);
+	dq_ptr = __raw_readl(dqpc_reg);
 	dq_cnt = dq_ptr - port->dq_idx;
 	if (dq_cnt > 32U)
 		dq_cnt = 32U;
@@ -232,7 +234,7 @@ static enum hrtimer_restart xrx500_umt_sw_timer_cb(struct hrtimer *t)
 		 * Blue Cave PCIe outbound swap is 0, so CPU BAR0 writes must
 		 * be little-endian (matching wav500_w32() = writel()).
 		 */
-		writel(dq_cnt, port->dst_iomem);
+		writel(dq_cnt, dst_iomem);
 		port->dq_idx += dq_cnt;
 		port->sw_writes++;
 		port->sw_last_cnt = dq_cnt;
@@ -299,7 +301,7 @@ void xrx500_umt_sw_set_dqpc(u32 umt_id, void __iomem *dqpc_reg)
 	if (READ_ONCE(port->sw_timer_init))
 		hrtimer_cancel(&port->sw_timer);
 	spin_lock_irqsave(&port->lock, flags);
-	port->dqpc_reg = dqpc_reg;
+	WRITE_ONCE(port->dqpc_reg, dqpc_reg);
 	port->dq_idx = dqpc_reg ? __raw_readl(dqpc_reg) : 0;
 	port->sw_ticks = 0;
 	port->sw_writes = 0;
@@ -330,7 +332,7 @@ int xrx500_umt_set_mode(u32 umt_id, u32 ep_id, enum xrx500_umt_mode umt_mode,
 	 */
 	u32 sw_pa;
 	unsigned long flags;
-	bool need_map;
+	bool need_map, cancel_timer;
 
 	if (!ctx)
 		return -ENODEV;
@@ -342,9 +344,10 @@ int xrx500_umt_set_mode(u32 umt_id, u32 ep_id, enum xrx500_umt_mode umt_mode,
 	port = &ctx->ports[umt_id];
 	if (!ep_id || READ_ONCE(port->ep_id) != ep_id)
 		return -EINVAL;
-	if (READ_ONCE(port->sw_timer_init))
-		hrtimer_cancel(&port->sw_timer);
 
+	/* Map new SW doorbell target BEFORE stopping any running SW timer so
+	 * an -ENOMEM failure never leaves an enabled port without its timer.
+	 */
 	spin_lock_irqsave(&port->lock, flags);
 	need_map = port->dqpc_reg && port->dst_mapped_phys != sw_pa;
 	spin_unlock_irqrestore(&port->lock, flags);
@@ -355,6 +358,9 @@ int xrx500_umt_set_mode(u32 umt_id, u32 ep_id, enum xrx500_umt_mode umt_mode,
 			return -ENOMEM;
 	}
 
+	/* Detach old_iomem and pause SW timer under port->lock, then cancel
+	 * any in-flight hrtimer callback BEFORE unmapping old_iomem.
+	 */
 	spin_lock_irqsave(&port->lock, flags);
 	if (port->ep_id != ep_id) {
 		spin_unlock_irqrestore(&port->lock, flags);
@@ -362,11 +368,24 @@ int xrx500_umt_set_mode(u32 umt_id, u32 ep_id, enum xrx500_umt_mode umt_mode,
 			iounmap(new_iomem);
 		return -EINVAL;
 	}
-
+	WRITE_ONCE(port->enabled, false);
 	if (new_iomem) {
 		old_iomem = port->dst_iomem;
-		port->dst_iomem = new_iomem;
+		WRITE_ONCE(port->dst_iomem, new_iomem);
 		port->dst_mapped_phys = sw_pa;
+	}
+	cancel_timer = port->sw_timer_init;
+	spin_unlock_irqrestore(&port->lock, flags);
+
+	if (cancel_timer)
+		hrtimer_cancel(&port->sw_timer);
+	if (old_iomem)
+		iounmap(old_iomem);
+
+	spin_lock_irqsave(&port->lock, flags);
+	if (port->ep_id != ep_id) {
+		spin_unlock_irqrestore(&port->lock, flags);
+		return -EINVAL;
 	}
 
 	xrx500_umt_hw_reset_cnt(ctx, umt_id, umt_mode);
@@ -391,9 +410,6 @@ int xrx500_umt_set_mode(u32 umt_id, u32 ep_id, enum xrx500_umt_mode umt_mode,
 		 xrx500_umt_read(ctx, GRX500_MCPY_GCTRL),
 		 xrx500_umt_read(ctx, GRX500_MCPY_UMT_TRG_MUX));
 	spin_unlock_irqrestore(&port->lock, flags);
-
-	if (old_iomem)
-		iounmap(old_iomem);
 
 	return 0;
 }
@@ -447,6 +463,7 @@ int xrx500_umt_release(u32 umt_id, u32 ep_id)
 	struct xrx500_umt_port *port;
 	void __iomem *old_iomem = NULL;
 	unsigned long flags;
+	bool cancel_timer;
 
 	if (!ctx)
 		return -ENODEV;
@@ -456,9 +473,11 @@ int xrx500_umt_release(u32 umt_id, u32 ep_id)
 	port = &ctx->ports[umt_id];
 	if (!ep_id || READ_ONCE(port->ep_id) != ep_id)
 		return -EINVAL;
-	if (READ_ONCE(port->sw_timer_init))
-		hrtimer_cancel(&port->sw_timer);
 
+	/* Disable port & detach dst_iomem under port->lock first so no
+	 * concurrent xrx500_umt_enable() can re-arm the timer against
+	 * old_iomem before hrtimer_cancel() + iounmap() complete.
+	 */
 	spin_lock_irqsave(&port->lock, flags);
 	if (port->ep_id != ep_id) {
 		spin_unlock_irqrestore(&port->lock, flags);
@@ -466,16 +485,19 @@ int xrx500_umt_release(u32 umt_id, u32 ep_id)
 	}
 	xrx500_umt_hw_enable(ctx, umt_id, false);
 	old_iomem = port->dst_iomem;
-	port->dst_iomem = NULL;
+	WRITE_ONCE(port->dst_iomem, NULL);
 	port->dst_mapped_phys = 0;
-	port->dqpc_reg = NULL;
+	WRITE_ONCE(port->dqpc_reg, NULL);
 	port->ep_id = 0;
 	port->cbm_pid = 0;
 	port->dst_phys = 0;
 	port->period_us = 0;
 	WRITE_ONCE(port->enabled, false);
+	cancel_timer = port->sw_timer_init;
 	spin_unlock_irqrestore(&port->lock, flags);
 
+	if (cancel_timer)
+		hrtimer_cancel(&port->sw_timer);
 	if (old_iomem)
 		iounmap(old_iomem);
 	return 0;
@@ -579,14 +601,24 @@ static void xrx500_umt_cleanup_mcpy_dma(struct xrx500_umt_ctx *ctx)
 	for (pid = 0; pid < GRX500_MCPY_PORTS_NUM; pid++) {
 		if (!(ctx->mcpy_port_map & BIT(pid)))
 			continue;
-		if (ltq_dma_chan_off(ctx->mcpy_rx_ch[pid]))
-			ltq_dma_chan_reset(ctx->mcpy_rx_ch[pid]);
-		if (ltq_dma_chan_off(ctx->mcpy_tx_ch[pid]))
-			ltq_dma_chan_reset(ctx->mcpy_tx_ch[pid]);
-		ltq_dma_chan_desc_clear(ctx->mcpy_rx_ch[pid]);
-		ltq_dma_chan_desc_clear(ctx->mcpy_tx_ch[pid]);
-		ltq_free_dma(ctx->mcpy_rx_ch[pid]);
-		ltq_free_dma(ctx->mcpy_tx_ch[pid]);
+		if (ltq_dma_chan_off(ctx->mcpy_rx_ch[pid]) &&
+		    ltq_dma_chan_reset(ctx->mcpy_rx_ch[pid])) {
+			dev_err(ctx->dev,
+				"mcpy pid=%u rx ch failed to stop/reset; skipping free\n",
+				pid);
+		} else {
+			ltq_dma_chan_desc_clear(ctx->mcpy_rx_ch[pid]);
+			ltq_free_dma(ctx->mcpy_rx_ch[pid]);
+		}
+		if (ltq_dma_chan_off(ctx->mcpy_tx_ch[pid]) &&
+		    ltq_dma_chan_reset(ctx->mcpy_tx_ch[pid])) {
+			dev_err(ctx->dev,
+				"mcpy pid=%u tx ch failed to stop/reset; skipping free\n",
+				pid);
+		} else {
+			ltq_dma_chan_desc_clear(ctx->mcpy_tx_ch[pid]);
+			ltq_free_dma(ctx->mcpy_tx_ch[pid]);
+		}
 	}
 	ctx->mcpy_port_map = 0;
 }
@@ -642,12 +674,17 @@ static int xrx500_umt_init_mcpy_dma(struct xrx500_umt_ctx *ctx)
 		}
 		ret = ltq_dma_chan_on(tx_ch);
 		if (ret) {
-			if (ltq_dma_chan_off(rx_ch))
-				ltq_dma_chan_reset(rx_ch);
 			ltq_dma_chan_desc_clear(tx_ch);
 			ltq_free_dma(tx_ch);
-			ltq_dma_chan_desc_clear(rx_ch);
-			ltq_free_dma(rx_ch);
+			if (ltq_dma_chan_off(rx_ch) &&
+			    ltq_dma_chan_reset(rx_ch)) {
+				dev_err(ctx->dev,
+					"mcpy pid=%u rx ch failed to stop/reset on unwind; skipping free\n",
+					pid);
+			} else {
+				ltq_dma_chan_desc_clear(rx_ch);
+				ltq_free_dma(rx_ch);
+			}
 			goto err_cleanup;
 		}
 		ctx->mcpy_rx_ch[pid] = rx_ch;

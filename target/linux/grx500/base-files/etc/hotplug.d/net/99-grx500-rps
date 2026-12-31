@@ -9,6 +9,7 @@ case "$ACTION" in
 add|move) ;;
 *) exit 0 ;;
 esac
+[ -n "$INTERFACE" ] || exit 0
 [ "$INTERFACE" = lo ] && exit 0
 
 mkdir -p /var/lock 2>/dev/null

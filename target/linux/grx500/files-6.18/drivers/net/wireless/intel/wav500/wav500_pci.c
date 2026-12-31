@@ -105,7 +105,7 @@ static irqreturn_t wav500_irq_handler(int irq, void *data)
 	if (!handled)
 		return IRQ_NONE;
 
-	priv->irq_count++;
+	WRITE_ONCE(priv->irq_count, priv->irq_count + 1);
 	if (do_napi)
 		napi_schedule(&priv->napi);
 	return IRQ_HANDLED;
@@ -428,10 +428,16 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		 */
 		ret = wav500_dma_init_rings(priv);
 		if (ret) {
+			unsigned long iflags;
+
 			dev_err(dev, "wav500_dma_init_rings failed: %d\n", ret);
 			WRITE_ONCE(priv->ipc_ready, false);
 			WRITE_ONCE(priv->fw_ready, false);
+			spin_lock_irqsave(&priv->irq_mask_lock, iflags);
+			priv->dp_irq_enabled = false;
 			wav500_w32(priv, WAV500_IRQ_MASK, 0);
+			(void)wav500_r32(priv, WAV500_IRQ_MASK);
+			spin_unlock_irqrestore(&priv->irq_mask_lock, iflags);
 			wav500_put_cpus_to_reset(priv);
 			if (priv->irq_requested)
 				synchronize_irq(priv->irq);
@@ -482,9 +488,17 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		return 0;
 
 err_fw_init:
-		WRITE_ONCE(priv->ipc_ready, false);
-		WRITE_ONCE(priv->fw_ready, false);
-		wav500_w32(priv, WAV500_IRQ_MASK, 0);
+		{
+			unsigned long iflags;
+
+			WRITE_ONCE(priv->ipc_ready, false);
+			WRITE_ONCE(priv->fw_ready, false);
+			spin_lock_irqsave(&priv->irq_mask_lock, iflags);
+			priv->dp_irq_enabled = false;
+			wav500_w32(priv, WAV500_IRQ_MASK, 0);
+			(void)wav500_r32(priv, WAV500_IRQ_MASK);
+			spin_unlock_irqrestore(&priv->irq_mask_lock, iflags);
+		}
 		/* Stop DCDP/UMT/DMA1TX before putting WAV500 CPUs into reset */
 		wav500_dcdp_teardown(priv);
 		wav500_put_cpus_to_reset(priv);
@@ -494,7 +508,15 @@ err_fw_init:
 		return ret;
 	}
 
-	wav500_w32(priv, WAV500_IRQ_MASK, 0);
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->irq_mask_lock, iflags);
+		priv->dp_irq_enabled = false;
+		wav500_w32(priv, WAV500_IRQ_MASK, 0);
+		(void)wav500_r32(priv, WAV500_IRQ_MASK);
+		spin_unlock_irqrestore(&priv->irq_mask_lock, iflags);
+	}
 	wav500_put_cpus_to_reset(priv);
 	if (priv->irq_requested)
 		synchronize_irq(priv->irq);

@@ -307,7 +307,7 @@ int xrx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 	}
 	port->dma_ch_open = true;
 
-	WRITE_ONCE(port->active, true);
+	smp_store_release(&port->active, true);
 	*out_port = port;
 	mutex_unlock(&xrx500_dcdp_lock);
 
@@ -350,7 +350,7 @@ static void xrx500_dcdp_release_hw_locked(struct xrx500_cbm *priv,
 		xrx500_cbm_qidt_set(priv, ep_id, 255);
 
 	xrx500_umt_enable(port->umt_id, ep_id, false);
-	if (port->dma_ch_open) {
+	if (port->dma_ch_open && !stuck) {
 		if (ltq_dma_chan_off(port->dma_ch) &&
 		    ltq_dma_chan_reset(port->dma_ch)) {
 			pr_err("xrx500-dcdp: ep=%u DMA1TX ch%u failed to stop/reset; quarantining ring\n",
@@ -623,14 +623,26 @@ int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 	u32 seg_pa = 0;
 	u32 data_pa, total, dw1, dw3, desc, pid;
 	u8 *buf;
+	int ret;
 
-	if (!priv || !port || !READ_ONCE(port->active) || !skb)
+	if (!priv || !port || !skb)
 		return -EINVAL;
+
+	/* Hold an explicit RCU read-side critical section so any caller
+	 * (even outside BH/ndo_start_xmit) is ordered with synchronize_net()
+	 * in xrx500_dcdp_unregister_radio() / xrx500_dcdp_reset_port().
+	 */
+	rcu_read_lock();
+	if (!smp_load_acquire(&port->active)) {
+		rcu_read_unlock();
+		return -EINVAL;
+	}
 
 	total = max_t(u32, skb->len, ETH_ZLEN);
 	if (XRX500_CBM_TX_OFFSET + total > XRX500_CBM_STD_SEG_SIZE) {
 		atomic64_inc(&port->tx_drops);
-		return -EMSGSIZE;
+		ret = -EMSGSIZE;
+		goto out_unlock;
 	}
 
 	local_irq_save(flags);
@@ -642,7 +654,8 @@ int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 
 	if (!buf) {
 		atomic64_inc(&port->tx_drops);
-		return seg_pa ? -EIO : -EBUSY;
+		ret = seg_pa ? -EIO : -EBUSY;
+		goto out_unlock;
 	}
 
 	if (skb_is_nonlinear(skb)) {
@@ -655,7 +668,8 @@ int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 			xrx500_cbm_seg_put(priv, pid, seg_pa);
 			local_irq_restore(flags);
 			atomic64_inc(&port->tx_drops);
-			return -EFAULT;
+			ret = -EFAULT;
+			goto out_unlock;
 		}
 	} else {
 		memcpy(buf + XRX500_CBM_TX_OFFSET, skb->data, skb->len);
@@ -687,8 +701,13 @@ int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 	local_irq_restore(flags);
 
 	atomic64_inc(&port->tx_pkts);
+	rcu_read_unlock();
 	dev_consume_skb_any(skb);
 	return 0;
+
+out_unlock:
+	rcu_read_unlock();
+	return ret;
 }
 EXPORT_SYMBOL_GPL(xrx500_dcdp_xmit);
 

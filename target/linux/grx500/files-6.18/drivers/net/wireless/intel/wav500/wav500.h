@@ -95,7 +95,7 @@ struct wav500_dp_ring {
 	dma_addr_t tx_dmas[WAV500_DP_RING_SIZE];
 	u64 cookies[WAV500_DP_RING_SIZE];
 	u16 tx_lens[WAV500_DP_RING_SIZE];
-	u8 tx_vaps[WAV500_BSS_RING_SIZE];
+	u8 tx_vaps[WAV500_BSS_RING_SIZE];	/* indexed only on bss_tx_ring */
 };
 
 #define WAV500_MAX_SURVEY_CHANS	32

@@ -1334,19 +1334,42 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		pae->nodes[tail].hw_next = slot;
 		err = gswip_pae_hw_update_next(pae, tail);
 		if (err) {
-			pae->nodes[tail].chain_next = -1;
-			pae->nodes[tail].hw_next = tail;
-			/* Invalidate newly written slot; quarantine if HW clear fails */
+			bool tail_may_link_slot = (err == -ETIMEDOUT);
+			bool hw_clear_failed;
+
+			if (tail_may_link_slot) {
+				struct gswip_pae_rtbl_op chk = {
+					.table = GSWIP_PAE_TBL_SESSION,
+					.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADRD,
+					.index = tail,
+				};
+
+				if (!gswip_pae_rtbl_read(pae->priv, &chk) &&
+				    chk.key[5] != slot)
+					tail_may_link_slot = false;
+			}
+
+			if (!tail_may_link_slot) {
+				pae->nodes[tail].chain_next = -1;
+				pae->nodes[tail].hw_next = tail;
+			}
+
+			/* Invalidate newly written slot; quarantine if HW clear
+			 * fails or if tail->hw_next may have latched to slot on
+			 * an RTBL timeout (keeping chain_prev = tail so reclaim
+			 * cleanly unlinks tail in HW before reusing slot).
+			 */
 			op.valid = false;
 			op.key[4] = 0;
-			if (gswip_pae_rtbl_write(pae->priv, &op, 6, 13)) {
+			hw_clear_failed = !!gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+			if (hw_clear_failed || tail_may_link_slot) {
 				struct gswip_pae_node *qn = &pae->nodes[slot];
 
 				qn->valid = false;
 				qn->handle = -1;
-				qn->hval = slot;
+				qn->hval = tail_may_link_slot ? hval : slot;
 				qn->hw_next = slot;
-				qn->chain_prev = -1;
+				qn->chain_prev = tail_may_link_slot ? tail : -1;
 				qn->chain_next = -1;
 				qn->dst_ip_idx = dst_ip_idx;
 				qn->src_ip_idx = src_ip_idx;
@@ -1368,14 +1391,14 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 				}
 				qn->src_port = flow->src_port;
 				qn->dst_port = flow->dst_port;
-				qn->sub_pinned = true;
+				qn->sub_pinned = hw_clear_failed;
 				qn->quarantined = true;
-				qn->hw_stale_live = true;
+				qn->hw_stale_live = hw_clear_failed;
 				pae->quarantined_cnt++;
 				pae->stat_quarantined++;
 				gswip_pae_schedule_reclaim(pae);
 				took_free = false;
-				keep_sub = true;
+				keep_sub = hw_clear_failed;
 			}
 			goto err_slot;
 		}
