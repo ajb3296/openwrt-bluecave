@@ -1,0 +1,175 @@
+From: An Jaebeom <ajb8533296@gmail.com>
+Subject: [PATCH] net: ethernet: lantiq: hdma: fix multi-burst mask, IRQ W1C, channel off/reset locking, and error unwinds
+
+1. dma_ctrl_arb_cfg(): in the DMA_ARB_MUL_BURST branch, the clear mask
+   was DMA_CTRL_MBRSTARB instead of DMA_CTRL_MBRST_CNT, which immediately
+   cleared the multi-burst enable bit just set on the previous line.
+2. dma_chan_interrupt(): write back the captured pch->cis bits instead
+   of DMA_CI_ALL so status bits raised concurrently are not lost.
+3. dma_chan_off() / ltq_dma_chan_reset(): hold pctrl->ctrl_lock while
+   polling banked DMA_CCTRL, fix the post-decrement timeout test
+   (i-- ended at -1 so i == 0 was never true), propagate -ETIMEDOUT, and
+   do not assert DMA_CCTRL_RST if dma_chan_off() timed out.
+4. Error-path cleanup: free IRQ descriptors on irq_domain_create_legacy()
+   failure in dma_irq_chip_init(), free ports/membase on allocation
+   failure in hdma_ig192_toe_dma3_reset(), and unwind earlier channels in
+   hdma_port_enable() if ltq_request_dma() fails for i > 0.
+
+Signed-off-by: An Jaebeom <ajb8533296@gmail.com>
+---
+diff --git a/drivers/net/ethernet/lantiq/dma/hdma.c b/drivers/net/ethernet/lantiq/dma/hdma.c
+index f077e1049..eff3580e2 100644
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -322,7 +322,7 @@ static void dma_ctrl_arb_cfg(struct dma_ctrl *pctrl)
+ 	case DMA_ARB_MUL_BURST:
+ 		ltq_dma_w32_mask(pctrl, DMA_CTRL_PKTARB, 0, DMA_CTRL);
+ 		ltq_dma_w32_mask(pctrl, 0, DMA_CTRL_MBRSTARB, DMA_CTRL);
+-		ltq_dma_w32_mask(pctrl, DMA_CTRL_MBRSTARB,
++		ltq_dma_w32_mask(pctrl, DMA_CTRL_MBRST_CNT,
+ 				 SM(DMA_ARB_MUL_BURST_DEFAULT,
+ 				    DMA_CTRL_MBRST_CNT),
+ 				 DMA_CTRL);
+@@ -753,9 +753,9 @@ static irqreturn_t dma_chan_interrupt(int irq, void *dev_id)
+ 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
+ 	ltq_dma_w32_mask(pctrl, DMA_CI_ALL, 0, DMA_CIE);
+-	/* Record and clear status to prevent dummy interrupts (level irq). */
++	/* Record and clear captured status bits only (avoid clearing new bits). */
+ 	pch->cis = ltq_dma_r32(pctrl, DMA_CIS);
+-	ltq_dma_w32(pctrl, DMA_CI_ALL, DMA_CIS);
++	ltq_dma_w32(pctrl, pch->cis, DMA_CIS);
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 
+ 	/* Record this channel interrupt for the tasklet. */
+@@ -929,6 +929,8 @@ static int dma_irq_chip_init(struct dma_ctrl *pctrl)
+ 					  &dma_irq_domain_ops, pctrl);
+ 	if (!domain) {
+ 		dev_err(pctrl->dev, "Can't create legacy IRQ domain\n");
++		irq_free_descs(pctrl->irq_base, pctrl->chans);
++		pctrl->irq_base = 0;
+ 		return -ENODEV;
+ 	}
+ 
+@@ -1379,9 +1381,9 @@ int ltq_dma_chan_on(u32 chan)
+  * (but does not fail) on timeout — silicon may take longer if a long
+  * descriptor is mid-burst.
+  */
+-static void dma_chan_off(struct dmax_chan *pch)
++static int dma_chan_off(struct dmax_chan *pch)
+ {
+-	u32 reg;
++	u32 reg = 0;
+ 	int i = 10000;
+ 	unsigned long flags;
+ 	struct dma_ctrl *pctrl = dma_chan_get_controller(pch);
+@@ -1389,15 +1391,19 @@ static void dma_chan_off(struct dmax_chan *pch)
+ 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
+ 	ltq_dma_w32_mask(pctrl, DMA_CCTRL_ON, 0, DMA_CCTRL);
++
++	/* Wait for channel off to complete while DMA_CS remains selected. */
++	while (((reg = ltq_dma_r32(pctrl, DMA_CCTRL)) & DMA_CCTRL_ON) && --i > 0)
++		cpu_relax();
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 
+-	/* Wait for channel off to complete. */
+-	while (((reg = ltq_dma_r32(pctrl, DMA_CCTRL)) & DMA_CCTRL_ON) && i--)
+-		;
+-	if (i == 0)
++	if (reg & DMA_CCTRL_ON) {
+ 		dev_err(pctrl->dev, "%s chan %d off failed\n",
+ 			pctrl->name, pch->nr);
++		return -ETIMEDOUT;
++	}
+ 	pch->onoff = DMA_CH_OFF;
++	return 0;
+ }
+ 
+ int ltq_dma_chan_off(u32 chan)
+@@ -1406,8 +1412,7 @@ int ltq_dma_chan_off(u32 chan)
+ 
+ 	if (WARN_ON(!pch))
+ 		return -EINVAL;
+-	dma_chan_off(pch);
+-	return 0;
++	return dma_chan_off(pch);
+ }
+ 
+ /*
+@@ -1421,7 +1426,8 @@ int ltq_dma_chan_off(u32 chan)
+  */
+ int ltq_dma_chan_reset(u32 chan)
+ {
+-	int i = 10000;
++	u32 reg = 0;
++	int i = 10000, ret;
+ 	unsigned long flags;
+ 	struct dmax_chan *pch = dma_chan_l2p(chan);
+ 	struct dma_ctrl *pctrl;
+@@ -1430,17 +1436,21 @@ int ltq_dma_chan_reset(u32 chan)
+ 		return -EINVAL;
+ 	pctrl = dma_chan_get_controller(pch);
+ 
+-	dma_chan_off(pch);
++	ret = dma_chan_off(pch);
++	if (ret)
++		return ret;
+ 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
+ 	ltq_dma_w32_mask(pctrl, 0, DMA_CCTRL_RST, DMA_CCTRL);
++	/* Wait for the RST bit to self-clear while DMA_CS remains selected. */
++	while (((reg = ltq_dma_r32(pctrl, DMA_CCTRL)) & DMA_CCTRL_RST) && --i > 0)
++		cpu_relax();
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+-	/* Wait for the RST bit to self-clear. */
+-	while ((ltq_dma_r32(pctrl, DMA_CCTRL) & DMA_CCTRL_RST) && i--)
+-		;
+-	if (i == 0)
++	if (reg & DMA_CCTRL_RST) {
+ 		dev_err(pctrl->dev, "%s chan %d reset failed\n",
+ 			pctrl->name, pch->nr);
++		return -ETIMEDOUT;
++	}
+ 	pch->rst = 1;
+ 	/* Re-arm CDBA / CDLEN with the cached descriptor ring base. */
+ 	if (pch->desc_phys && pch->desc_len) {
+@@ -2030,8 +2040,11 @@ int hdma_ig192_toe_dma3_reset(void)
+ 	if (pctrl->port_nrs) {
+ 		pctrl->ports = kcalloc(pctrl->port_nrs, sizeof(*pport),
+ 				       GFP_KERNEL);
+-		if (!pctrl->ports)
++		if (!pctrl->ports) {
++			iounmap(pctrl->membase);
++			pctrl->membase = NULL;
+ 			return -ENOMEM;
++		}
+ 		pport = &pctrl->ports[0];
+ 		pport->chan_nrs = pctrl->chans;
+ 		pport->pid = 0;
+@@ -2045,8 +2058,13 @@ int hdma_ig192_toe_dma3_reset(void)
+ 		pport->flush_memcpy = 0;	/* AVM:4298 DMA3/DMA4 */
+ 		pport->chans = kcalloc(pport->chan_nrs, sizeof(*pch),
+ 				       GFP_KERNEL);
+-		if (!pport->chans)
++		if (!pport->chans) {
++			kfree(pctrl->ports);
++			pctrl->ports = NULL;
++			iounmap(pctrl->membase);
++			pctrl->membase = NULL;
+ 			return -ENOMEM;
++		}
+ 		for (i = 0; i < pport->chan_nrs; i++) {
+ 			pch = &pport->chans[i];
+ 			pch->nr = i;
+@@ -2101,6 +2119,10 @@ int hdma_port_enable(int port_id)
+ 		if (ret) {
+ 			pr_err("hdma_port_enable(%d): ltq_request_dma(%s) failed: %d\n",
+ 			       port_id, e->label, ret);
++			if (i > 0) {
++				i--;
++				goto err_release;
++			}
+ 			return ret;
+ 		}
+ 
