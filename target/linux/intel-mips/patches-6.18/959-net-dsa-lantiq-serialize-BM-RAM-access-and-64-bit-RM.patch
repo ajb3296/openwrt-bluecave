@@ -1,0 +1,137 @@
+From: An Jaebeom <ajb8533296@gmail.com>
+Subject: [PATCH] net: dsa: lantiq: serialize BM RAM access, fix 64-bit RMON tearing, and poll MDIO writes
+
+1. Concurrent ethtool / stats queries share the indirect BM_RAM_ADDR /
+   BM_RAM_CTRL / BM_RAM_VAL registers without locking. Add
+   priv->bm_ram_lock to serialize indirect BM RAM reads.
+2. Read 64-bit RMON byte counters using a hi1-lo-hi2 retry loop under
+   bm_ram_lock in both gswip_rmon_read64() and gswip_get_ethtool_stats()
+   to prevent +/- 4 GiB tearing across 32-bit wrap-arounds.
+3. Poll GSWIP_MDIO_CTRL_BUSY to completion at the end of gswip_mdio_wr()
+   so callers do not observe an error-free return when a write stalls.
+
+Signed-off-by: An Jaebeom <ajb8533296@gmail.com>
+---
+diff --git a/drivers/net/dsa/lantiq/lantiq_gswip.h b/drivers/net/dsa/lantiq/lantiq_gswip.h
+index 26351bf16..d874eda05 100644
+--- a/drivers/net/dsa/lantiq/lantiq_gswip.h
++++ b/drivers/net/dsa/lantiq/lantiq_gswip.h
+@@ -384,6 +384,7 @@ struct gswip_priv {
+ 	int num_gphy_fw;
+ 	struct gswip_gphy_fw *gphy_fw;
+ 	struct mutex pce_table_lock;
++	struct mutex bm_ram_lock;
+ 	u16 version;
+ };
+ 
+diff --git a/drivers/net/dsa/lantiq/lantiq_gswip_common.c b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+index 21e7be8d4..86677b8d6 100644
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -254,6 +254,12 @@ static int gswip_mdio_wr(struct mii_bus *bus, int addr, int reg, u16 val)
+ 		     (reg & GSWIP_MDIO_CTRL_REGAD_MASK));
+ 	udelay(priv->mdio_layout->settle_us);
+ 
++	err = gswip_mdio_poll(priv);
++	if (err) {
++		dev_err(&bus->dev, "waiting for MDIO write completion timed out\n");
++		return err;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1760,8 +1766,8 @@ static void gswip_get_strings(struct dsa_switch *ds, int port, u32 stringset,
+ 		ethtool_puts(&data, gswip_rmon_cnt[i].name);
+ }
+ 
+-static u32 gswip_bcm_ram_entry_read(struct gswip_priv *priv, u32 table,
+-				    u32 index)
++static u32 gswip_bcm_ram_entry_read_locked(struct gswip_priv *priv, u32 table,
++					   u32 index)
+ {
+ 	u32 result, val;
+ 	int err;
+@@ -1787,6 +1793,35 @@ static u32 gswip_bcm_ram_entry_read(struct gswip_priv *priv, u32 table,
+ 	return result;
+ }
+ 
++static u32 gswip_bcm_ram_entry_read(struct gswip_priv *priv, u32 table,
++				    u32 index)
++{
++	u32 result;
++
++	mutex_lock(&priv->bm_ram_lock);
++	result = gswip_bcm_ram_entry_read_locked(priv, table, index);
++	mutex_unlock(&priv->bm_ram_lock);
++
++	return result;
++}
++
++static u64 gswip_bcm_ram_entry_read64(struct gswip_priv *priv, u32 table,
++				      u32 index)
++{
++	u32 hi1, lo, hi2;
++	int retries = 3;
++
++	mutex_lock(&priv->bm_ram_lock);
++	do {
++		hi1 = gswip_bcm_ram_entry_read_locked(priv, table, index + 1);
++		lo = gswip_bcm_ram_entry_read_locked(priv, table, index);
++		hi2 = gswip_bcm_ram_entry_read_locked(priv, table, index + 1);
++	} while (hi1 != hi2 && --retries > 0);
++	mutex_unlock(&priv->bm_ram_lock);
++
++	return ((u64)hi2 << 32) | lo;
++}
++
+ static void gswip_get_ethtool_stats(struct dsa_switch *ds, int port,
+ 				    uint64_t *data)
+ {
+@@ -1794,7 +1829,6 @@ static void gswip_get_ethtool_stats(struct dsa_switch *ds, int port,
+ 	const struct gswip_rmon_cnt_desc *rmon_cnt;
+ 	s16 table = priv->rmon_table[port];
+ 	int i;
+-	u64 high;
+ 
+ 	if (table < 0)
+ 		return;
+@@ -1802,13 +1836,12 @@ static void gswip_get_ethtool_stats(struct dsa_switch *ds, int port,
+ 	for (i = 0; i < ARRAY_SIZE(gswip_rmon_cnt); i++) {
+ 		rmon_cnt = &gswip_rmon_cnt[i];
+ 
+-		data[i] = gswip_bcm_ram_entry_read(priv, table,
+-						   rmon_cnt->offset);
+-		if (rmon_cnt->size == 2) {
+-			high = gswip_bcm_ram_entry_read(priv, table,
+-							rmon_cnt->offset + 1);
+-			data[i] |= high << 32;
+-		}
++		if (rmon_cnt->size == 2)
++			data[i] = gswip_bcm_ram_entry_read64(priv, table,
++							     rmon_cnt->offset);
++		else
++			data[i] = gswip_bcm_ram_entry_read(priv, table,
++							   rmon_cnt->offset);
+ 	}
+ }
+ 
+@@ -1836,9 +1869,7 @@ static u64 gswip_rmon_read(struct gswip_priv *priv, s16 table,
+ static u64 gswip_rmon_read64(struct gswip_priv *priv, s16 table,
+ 			     enum gswip_rmon_counter counter)
+ {
+-	u64 low = gswip_bcm_ram_entry_read(priv, table, counter);
+-
+-	return low | (u64)gswip_bcm_ram_entry_read(priv, table, counter + 1) << 32;
++	return gswip_bcm_ram_entry_read64(priv, table, counter);
+ }
+ 
+ /*
+@@ -2104,6 +2135,7 @@ int gswip_probe_common(struct gswip_priv *priv, u32 version)
+ 	int err;
+ 
+ 	mutex_init(&priv->pce_table_lock);
++	mutex_init(&priv->bm_ram_lock);
+ 
+ 	if (priv->hw_info->mdio_layout)
+ 		priv->mdio_layout = priv->hw_info->mdio_layout;
