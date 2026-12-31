@@ -1,0 +1,15 @@
+{
+	"luci-grx500-offload": {
+		"description": "Grant read access to GRX500 PAE and WAV500 DirectConnect offload diagnostics",
+		"read": {
+			"file": {
+				"/sys/kernel/debug/gswip_pae/stats": [ "read" ],
+				"/sys/bus/pci/devices/0000:01:00.0/dc_diag": [ "read" ],
+				"/sys/bus/pci/devices/0000:01:00.0/coc_state": [ "read" ],
+				"/sys/bus/pci/devices/0001:01:00.0/dc_diag": [ "read" ],
+				"/sys/bus/pci/devices/0001:01:00.0/coc_state": [ "read" ],
+				"/sys/module/intel_xrx500_bm/parameters/umt_sw_idle_us": [ "read" ]
+			}
+		}
+	}
+}

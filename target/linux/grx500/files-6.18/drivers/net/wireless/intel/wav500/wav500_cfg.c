@@ -3049,6 +3049,17 @@ wav500_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 #define WAV500_COC_HIGH_WAKE_PPS	800
 #define WAV500_COC_IDLE_TICKS		10
 
+static u32 wav500_coc_read_pkts(struct wav500_priv *priv)
+{
+	struct xrx500_dcdp_port *dcdp = wav500_dc_port(priv);
+
+	if (dcdp)
+		return xrx500_dcdp_get_hw_tx_pkts(dcdp) +
+		       (u32)atomic64_read(&priv->dc_pae_rx_pkts) +
+		       (u32)atomic64_read(&dcdp->rx_slow_pkts);
+	return priv->tx_data_count + priv->rx_data_count;
+}
+
 static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 {
 	struct wiphy_delayed_work *dwork =
@@ -3062,15 +3073,12 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 	    !READ_ONCE(priv->coc_enabled))
 		return;
 
-	pkts = priv->tx_data_count + priv->rx_data_count;
+	pkts = wav500_coc_read_pkts(priv);
 	pps = pkts - priv->coc_last_pkts;
 	priv->coc_last_pkts = pkts;
 	priv->coc_last_pps = pps;
 
-	/* Hold full 4x4 during scan, CSA, DFS CAC, or when 5GHz has active STAs.
-	 * Dropping 5GHz to 1x1 (0x01/0x01) while clients are associated breaks
-	 * MIMO RX recovery on subsequent 4x4 wakeups (~630 -> 113 Mbps).
-	 */
+	/* Hold full 4x4 during scan, CSA, or DFS CAC. */
 	if (priv->scanning || priv->csa_active || priv->cac_active) {
 		priv->coc_idle_ticks = 0;
 		if (priv->cur_tx_ant != 0x0f || priv->cur_rx_ant != 0x0f)
@@ -3080,45 +3088,46 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 		return;
 	}
 
-	if (priv->is_5ghz || wav500_dc_active(priv)) {
-		bool has_sta = false;
-		u8 idle_mask = priv->is_5ghz ? 0x03 : 0x01;
-		int i;
-
-		for (i = 0; i < WAV500_MAX_STAS; i++) {
-			if (READ_ONCE(priv->stas[i].used)) {
-				has_sta = true;
-				break;
+	/*
+	 * 5 GHz uses 2-tier CoC (2x2 0x03 <-> 4x4 0x0f, never 1x1) because
+	 * dropping 5 GHz to 1x1 breaks MIMO RX recovery on subsequent 4x4
+	 * wakeups. In 2x2 mode, 2x2 clients still maintain full 2-stream PHY
+	 * while saving 2 RF chains (~5-8 C) when idle, waking immediately to
+	 * 4x4 once traffic exceeds WAV500_COC_HIGH_WAKE_PPS.
+	 */
+	if (priv->is_5ghz) {
+		if (priv->cur_tx_ant == 0x0f && priv->cur_rx_ant == 0x0f) {
+			if (pps < WAV500_COC_HIGH_DROP_PPS) {
+				if (++priv->coc_idle_ticks >= WAV500_COC_IDLE_TICKS) {
+					if (wav500_umi_set_antennas(priv, 0x03, 0x03) == 0) {
+						priv->coc_idle_ticks = 0;
+						dev_info(dev, "CoC: 5GHz light (%u pps) -> 2x2 mid-power (0x03/0x03)\n",
+							 pps);
+					}
+				}
+			} else {
+				priv->coc_idle_ticks = 0;
 			}
-		}
-		if (has_sta) {
+		} else if (priv->cur_tx_ant == 0x03 && priv->cur_rx_ant == 0x03) {
+			if (pps >= WAV500_COC_HIGH_WAKE_PPS) {
+				if (wav500_umi_set_antennas(priv, 0x0f, 0x0f) == 0) {
+					priv->coc_idle_ticks = 0;
+					dev_info(dev, "CoC: 5GHz heavy (%u pps) -> 4x4 full-power (0x0f/0x0f)\n",
+						 pps);
+				}
+			}
+		} else {
 			priv->coc_idle_ticks = 0;
-			if (priv->cur_tx_ant != 0x0f || priv->cur_rx_ant != 0x0f) {
-				if (wav500_umi_set_antennas(priv, 0x0f, 0x0f) == 0)
-					dev_info(dev, "CoC: %s STA active -> 4x4 full-power (0x0f/0x0f)\n",
-						 priv->is_5ghz ? "5GHz" : "2.4GHz");
-			}
+			wav500_umi_set_antennas(priv, 0x0f, 0x0f);
+		}
+		if (READ_ONCE(priv->fw_ready) && READ_ONCE(priv->radio_on) &&
+		    READ_ONCE(priv->coc_enabled))
 			wiphy_delayed_work_queue(priv->wiphy, &priv->coc_work,
 						 WAV500_COC_POLL_INTERVAL);
-			return;
-		}
-		/* No STAs: step down to 2x2 on 5GHz (never 1x1) or 1x1 on 2.4GHz. */
-		if (priv->cur_tx_ant != idle_mask || priv->cur_rx_ant != idle_mask) {
-			if (++priv->coc_idle_ticks >= WAV500_COC_IDLE_TICKS) {
-				priv->coc_idle_ticks = 0;
-				if (wav500_umi_set_antennas(priv, idle_mask, idle_mask) == 0)
-					dev_info(dev, "CoC: %s idle (0 STA) -> %s (0x%02x/0x%02x)\n",
-						 priv->is_5ghz ? "5GHz" : "2.4GHz",
-						 priv->is_5ghz ? "2x2 mid-power" : "1x1 power-save",
-						 idle_mask, idle_mask);
-			}
-		}
-		wiphy_delayed_work_queue(priv->wiphy, &priv->coc_work,
-					 WAV500_COC_POLL_INTERVAL);
 		return;
 	}
 
-	/* 3-tier CoC: 1x1 (0x01) <-> 2x2 (0x03) <-> 4x4 (0x0f), single-step down */
+	/* 2.4 GHz: 3-tier CoC: 1x1 (0x01) <-> 2x2 (0x03) <-> 4x4 (0x0f), single-step down */
 	if (priv->cur_tx_ant == 0x0f && priv->cur_rx_ant == 0x0f) {
 		if (pps < WAV500_COC_HIGH_DROP_PPS) {
 			if (++priv->coc_idle_ticks >= WAV500_COC_IDLE_TICKS) {
@@ -3177,7 +3186,7 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 
 void wav500_coc_start(struct wav500_priv *priv)
 {
-	priv->coc_last_pkts = priv->tx_data_count + priv->rx_data_count;
+	priv->coc_last_pkts = wav500_coc_read_pkts(priv);
 	priv->coc_last_pps = 0;
 	priv->coc_idle_ticks = 0;
 	if (READ_ONCE(priv->coc_enabled) && READ_ONCE(priv->fw_ready) &&

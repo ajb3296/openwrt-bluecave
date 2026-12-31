@@ -14,6 +14,8 @@
 #ifndef __XRX500_CBM_PAE_H
 #define __XRX500_CBM_PAE_H
 
+#include <linux/if_arp.h>
+#include <linux/inetdevice.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/math64.h>
@@ -22,13 +24,19 @@
 #include <linux/tc_act/tc_csum.h>
 #include <linux/xrx500_dcdp.h>
 #include <linux/xrx500_pae.h>
+#include <net/arp.h>
 #include <net/dsa.h>
 #include <net/flow_offload.h>
+#if IS_ENABLED(CONFIG_IPV6)
+#include <net/ndisc.h>
+#endif
 #include <net/pkt_cls.h>
 
 /* Implemented in xrx500_cbm_dcdp.h (included later in xrx500-cbm.c) */
 static int xrx500_dcdp_resolve_subif(struct net_device *ndev, const u8 *mac,
 				     u8 *out_ep, u16 *out_subif);
+static void xrx500_dcdp_account_stats(u8 ep_id, u16 subif_id, bool is_tx,
+				      bool update_netdev, u64 pkts, u64 bytes);
 
 struct xrx500_pae_ip_key {
 	u32 addr[4];
@@ -44,11 +52,16 @@ struct xrx500_pae_ft_entry {
 	struct xrx500_pae_ip_key in_ip;
 	struct xrx500_pae_ip_key out_ip;
 	u16 hw_idx;
+	u16 in_subif;
 	u16 out_subif;
+	u16 pppoe_sid;
 	u8 in_ep;
 	u8 out_ep;
 	bool in_is_wlan;
 	bool out_is_wlan;
+	bool in_subif_valid;
+	bool pppoe_en;
+	struct xrx500_pae_ip_key wan_ip;
 };
 
 static const struct rhashtable_params xrx500_pae_ht_params = {
@@ -246,14 +259,19 @@ static void xrx500_pae_ft_flush_ep_subif(u8 ep_id, u16 subif_id, bool all_ep)
 			}
 			if (entry->in_ep != ep_id || !entry->in_is_wlan)
 				continue;
-			in_victim = xrx500_pae_ip_set_contains(victim_ips,
-							       victim_cnt,
-							       &entry->in_ip);
-			in_survivor = xrx500_pae_ip_set_contains(survivor_ips,
-								 survivor_cnt,
-								 &entry->in_ip);
-			if (!victim_overflow && !in_victim && in_survivor)
-				continue;
+			if (entry->in_subif_valid) {
+				if (entry->in_subif != subif_id)
+					continue;
+			} else {
+				in_victim = xrx500_pae_ip_set_contains(victim_ips,
+								       victim_cnt,
+								       &entry->in_ip);
+				in_survivor = xrx500_pae_ip_set_contains(survivor_ips,
+									 survivor_cnt,
+									 &entry->in_ip);
+				if (!victim_overflow && !in_victim && in_survivor)
+					continue;
+			}
 			if (rhashtable_remove_fast(&xrx500_pae_ft, &entry->node,
 						   xrx500_pae_ht_params) == 0)
 				list_add_tail(&entry->flush_list, &doomed);
@@ -412,6 +430,152 @@ struct xrx500_pae_block_ctx {
 	struct net *net;
 };
 
+static bool xrx500_pae_resolve_in_wlan_subif(struct net_device *idev,
+					     const struct xrx500_pae_flow *pf,
+					     u8 in_port,
+					     const struct xrx500_pae_ip_key *in_ip,
+					     u16 *out_subif)
+{
+	struct net_device *lookup_dev;
+	struct neighbour *n = NULL;
+	u8 ha[ETH_ALEN];
+	bool have_ha = false;
+
+	rcu_read_lock();
+	lookup_dev = netdev_master_upper_dev_get_rcu(idev);
+	if (!lookup_dev)
+		lookup_dev = idev;
+	if (!pf->is_ipv6) {
+		__be32 ip4 = htonl(pf->src_ip.ip4);
+
+		n = neigh_lookup(&arp_tbl, &ip4, lookup_dev);
+#if IS_ENABLED(CONFIG_IPV6)
+	} else {
+		struct in6_addr ip6;
+		int k;
+
+		for (k = 0; k < 8; k++)
+			ip6.s6_addr16[k] = htons(pf->src_ip.ip6[k]);
+		n = neigh_lookup(&nd_tbl, &ip6, lookup_dev);
+#endif
+	}
+	if (n) {
+		read_lock_bh(&n->lock);
+		if (n->nud_state & NUD_VALID) {
+			memcpy(ha, n->ha, ETH_ALEN);
+			have_ha = true;
+		}
+		read_unlock_bh(&n->lock);
+		neigh_release(n);
+	}
+	rcu_read_unlock();
+
+	if (have_ha) {
+		u8 ep = 0;
+
+		if (xrx500_dcdp_resolve_subif(idev, ha, &ep, out_subif) == 0 &&
+		    ep == in_port)
+			return true;
+	}
+
+	/* Fallback: borrow out_subif from an existing reverse flow for this STA IP */
+	{
+		struct xrx500_pae_ft_entry *e;
+		struct rhashtable_iter iter;
+		bool found = false;
+
+		rhashtable_walk_enter(&xrx500_pae_ft, &iter);
+		rhashtable_walk_start(&iter);
+		while ((e = rhashtable_walk_next(&iter)) != NULL) {
+			if (IS_ERR(e)) {
+				if (PTR_ERR(e) != -EAGAIN)
+					break;
+				continue;
+			}
+			if (e->out_is_wlan && e->out_ep == in_port &&
+			    xrx500_pae_ip_key_equal(&e->out_ip, in_ip)) {
+				*out_subif = e->out_subif;
+				found = true;
+				break;
+			}
+		}
+		rhashtable_walk_stop(&iter);
+		rhashtable_walk_exit(&iter);
+		return found;
+	}
+}
+
+static bool xrx500_pae_detect_wan_pppoe_ds(struct net *net,
+					   const struct xrx500_pae_flow *pf,
+					   u16 *sid_out)
+{
+	struct xrx500_pae_ip_key dst_key = {};
+	struct xrx500_pae_ft_entry *e;
+	struct rhashtable_iter iter;
+	bool found = false;
+
+	dst_key.is_ipv6 = pf->is_ipv6 ? 1 : 0;
+	if (!pf->is_ipv6) {
+		dst_key.addr[0] = pf->dst_ip.ip4;
+	} else {
+		int k;
+
+		for (k = 0; k < 4; k++)
+			dst_key.addr[k] = ((u32)pf->dst_ip.ip6[2 * k] << 16) |
+					  pf->dst_ip.ip6[2 * k + 1];
+	}
+
+	/* 1. Match an active upstream PPPoE flow with the same WAN IP */
+	rhashtable_walk_enter(&xrx500_pae_ft, &iter);
+	rhashtable_walk_start(&iter);
+	while ((e = rhashtable_walk_next(&iter)) != NULL) {
+		if (IS_ERR(e)) {
+			if (PTR_ERR(e) != -EAGAIN)
+				break;
+			continue;
+		}
+		if (e->pppoe_en && e->out_ep == 15 &&
+		    xrx500_pae_ip_key_equal(&e->wan_ip, &dst_key)) {
+			*sid_out = e->pppoe_sid;
+			found = true;
+			break;
+		}
+	}
+	rhashtable_walk_stop(&iter);
+	rhashtable_walk_exit(&iter);
+	if (found)
+		return true;
+
+	/* 2. For DNAT-first flows, check if pf->dst_ip belongs to a running PPPoE dev */
+	if (!pf->is_ipv6 && net) {
+		struct net_device *d;
+		__be32 dst4 = htonl(pf->dst_ip.ip4);
+
+		rcu_read_lock();
+		for_each_netdev_rcu(net, d) {
+			struct in_device *in_dev;
+			const struct in_ifaddr *ifa;
+
+			if (d->type != ARPHRD_PPP || !netif_running(d))
+				continue;
+			in_dev = __in_dev_get_rcu(d);
+			if (!in_dev)
+				continue;
+			in_dev_for_each_ifa_rcu(ifa, in_dev) {
+				if (ifa->ifa_local == dst4) {
+					*sid_out = 0;
+					found = true;
+					break;
+				}
+			}
+			if (found)
+				break;
+		}
+		rcu_read_unlock();
+	}
+	return found;
+}
+
 static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 					struct xrx500_pae_block_ctx *bctx)
 {
@@ -421,14 +585,19 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 	struct xrx500_pae_ft_entry *entry;
 	const struct flow_action_entry *act;
 	struct net_device *idev = NULL, *odev = NULL;
+	struct net *net = (bctx && bctx->net) ? bctx->net : &init_net;
 	bool in_is_wan = false, out_is_wan = false;
 	bool in_is_wlan = false, out_is_wlan = false;
 	u8 in_port = 0, out_port = 0;
 	bool has_snat = false, has_dnat = false;
 	bool has_snat_ip = false, has_dnat_ip = false;
 	bool has_snat_port = false, has_dnat_port = false;
-	u32 snat_ip = 0, dnat_ip = 0;
-	u16 snat_port = 0, dnat_port = 0;
+	bool has_pppoe_push = false;
+	u32 snat_ip = 0, dnat_ip = 0, in_ifindex = 0;
+	u16 snat_port = 0, dnat_port = 0, pppoe_sid = 0;
+	u16 in_subif = 0;
+	bool in_subif_valid = false;
+	struct xrx500_pae_ip_key in_ip_key = {};
 	u16 addr_type, hw_idx = 0;
 	unsigned long long allowed_keys;
 	int i, err;
@@ -455,17 +624,18 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		return -EOPNOTSUPP;
 	{
 		struct flow_match_meta match;
-		struct net *net = (bctx && bctx->net) ? bctx->net : &init_net;
 
 		flow_rule_match_meta(rule, &match);
 		if (match.mask->ingress_ifindex != 0xFFFFFFFFU)
 			return -EOPNOTSUPP;
-		idev = dev_get_by_index(net, match.key->ingress_ifindex);
+		in_ifindex = match.key->ingress_ifindex;
+		idev = dev_get_by_index(net, in_ifindex);
 		if (!idev)
 			return -EOPNOTSUPP;
 		err = xrx500_pae_resolve_port(idev, NULL, &in_is_wan, &in_is_wlan,
 					      &in_port, NULL);
 		dev_put(idev);
+		idev = NULL;
 		if (err)
 			return err;
 	}
@@ -639,8 +809,35 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 				return -EOPNOTSUPP;
 			break;
 		}
+		case FLOW_ACTION_PPPOE_PUSH:
+			if (has_pppoe_push)
+				return -EOPNOTSUPP;
+			has_pppoe_push = true;
+			pppoe_sid = act->pppoe.sid;
+			break;
 		default:
 			return -EOPNOTSUPP;
+		}
+	}
+
+	if (in_is_wlan) {
+		in_ip_key.is_ipv6 = pf.is_ipv6 ? 1 : 0;
+		if (!pf.is_ipv6) {
+			in_ip_key.addr[0] = pf.src_ip.ip4;
+		} else {
+			int k;
+
+			for (k = 0; k < 4; k++)
+				in_ip_key.addr[k] =
+					((u32)pf.src_ip.ip6[2 * k] << 16) |
+					pf.src_ip.ip6[2 * k + 1];
+		}
+		idev = dev_get_by_index(net, in_ifindex);
+		if (idev) {
+			in_subif_valid = xrx500_pae_resolve_in_wlan_subif(
+				idev, &pf, in_port, &in_ip_key, &in_subif);
+			dev_put(idev);
+			idev = NULL;
 		}
 	}
 
@@ -660,6 +857,20 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 	     in_port == out_port) ||
 	    (has_snat && has_dnat))
 		return -EOPNOTSUPP;
+
+	if (has_pppoe_push) {
+		if (!out_is_wan)
+			return -EOPNOTSUPP;
+		pf.pppoe_en = true;
+		pf.pppoe_sid = pppoe_sid;
+	} else if (in_is_wan) {
+		u16 ds_sid = 0;
+
+		if (xrx500_pae_detect_wan_pppoe_ds(net, &pf, &ds_sid)) {
+			pf.pppoe_en = true;
+			pf.pppoe_sid = ds_sid;
+		}
+	}
 
 	pf.dst_port_map = BIT(out_port);
 	{
@@ -706,22 +917,29 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 	entry->hw_idx = hw_idx;
 	entry->in_ep = in_port;
 	entry->out_ep = out_port;
+	entry->in_subif = in_subif;
+	entry->in_subif_valid = in_subif_valid;
 	entry->out_subif = pf.dst_subif_id;
 	entry->in_is_wlan = in_is_wlan;
 	entry->out_is_wlan = out_is_wlan;
-	if (in_is_wlan) {
-		entry->in_ip.is_ipv6 = pf.is_ipv6 ? 1 : 0;
+	entry->pppoe_en = pf.pppoe_en;
+	entry->pppoe_sid = pf.pppoe_sid;
+	if (out_is_wan) {
+		entry->wan_ip.is_ipv6 = pf.is_ipv6 ? 1 : 0;
 		if (!pf.is_ipv6) {
-			entry->in_ip.addr[0] = pf.src_ip.ip4;
+			entry->wan_ip.addr[0] =
+				has_snat_ip ? snat_ip : pf.src_ip.ip4;
 		} else {
 			int k;
 
 			for (k = 0; k < 4; k++)
-				entry->in_ip.addr[k] =
+				entry->wan_ip.addr[k] =
 					((u32)pf.src_ip.ip6[2 * k] << 16) |
 					pf.src_ip.ip6[2 * k + 1];
 		}
 	}
+	if (in_is_wlan)
+		entry->in_ip = in_ip_key;
 	if (out_is_wlan) {
 		entry->out_ip.is_ipv6 = pf.is_ipv6 ? 1 : 0;
 		if (!pf.is_ipv6) {
@@ -734,6 +952,32 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 				entry->out_ip.addr[k] =
 					((u32)pf.dst_ip.ip6[2 * k] << 16) |
 					pf.dst_ip.ip6[2 * k + 1];
+		}
+		/* Backfill in_subif on any reverse WLAN ingress flow that
+		 * missed neighbor resolution when added first.
+		 */
+		{
+			struct xrx500_pae_ft_entry *rev;
+			struct rhashtable_iter iter;
+
+			rhashtable_walk_enter(&xrx500_pae_ft, &iter);
+			rhashtable_walk_start(&iter);
+			while ((rev = rhashtable_walk_next(&iter)) != NULL) {
+				if (IS_ERR(rev)) {
+					if (PTR_ERR(rev) != -EAGAIN)
+						break;
+					continue;
+				}
+				if (rev->in_is_wlan && !rev->in_subif_valid &&
+				    rev->in_ep == out_port &&
+				    xrx500_pae_ip_key_equal(&rev->in_ip,
+							    &entry->out_ip)) {
+					rev->in_subif = entry->out_subif;
+					rev->in_subif_valid = true;
+				}
+			}
+			rhashtable_walk_stop(&iter);
+			rhashtable_walk_exit(&iter);
 		}
 	}
 
@@ -800,6 +1044,8 @@ static int xrx500_pae_ft_stats_locked(struct flow_cls_offload *f)
 		return err;
 
 	if (st.hit || st.bytes) {
+		u64 est_pkts = st.bytes ? max_t(u64, 1, div_u64(st.bytes + 1399, 1400)) : 1;
+
 		f->stats.bytes += st.bytes;
 		/*
 		 * Silicon constraint (GSWIP-R PAE): each routing session has a
@@ -809,8 +1055,21 @@ static int xrx500_pae_ft_stats_locked(struct flow_cls_offload *f)
 		 * estimate packets from exact hardware byte delta so flowtable
 		 * aging and accounting see non-zero packet activity.
 		 */
-		f->stats.pkts += st.bytes ? max_t(u64, 1, div_u64(st.bytes + 1399, 1400)) : 1;
+		f->stats.pkts += est_pkts;
 		f->stats.lastused = jiffies;
+
+		if (st.bytes) {
+			if (entry->out_is_wlan)
+				xrx500_dcdp_account_stats(entry->out_ep,
+							  entry->out_subif,
+							  true, true,
+							  est_pkts, st.bytes);
+			if (entry->in_is_wlan && entry->in_subif_valid)
+				xrx500_dcdp_account_stats(entry->in_ep,
+							  entry->in_subif,
+							  false, true,
+							  est_pkts, st.bytes);
+		}
 	}
 	return 0;
 }

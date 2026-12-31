@@ -32,6 +32,7 @@
 #define GSWIP_PAE_TBL_SESSION			0x00
 #define GSWIP_PAE_TBL_IP			0x01
 #define GSWIP_PAE_TBL_MAC			0x02
+#define GSWIP_PAE_TBL_PPPOE			0x03
 #define GSWIP_PAE_TBL_MTU			0x06
 
 /* PCE parser flags sub-table address */
@@ -45,6 +46,8 @@
 #define GSWIP_PAE_IP_SIZE			2048
 #define GSWIP_PAE_MAC_SIZE			512
 #define GSWIP_PAE_SRC_MAC_MAX			256 /* val[4][15:8] is 8-bit */
+#define GSWIP_PAE_PPPOE_SIZE			16
+#define GSWIP_PAE_PPPOE_NONE			0xFF
 #define GSWIP_PAE_MTU_SIZE			8
 #define GSWIP_PAE_MAX_CHAIN			16
 
@@ -92,6 +95,11 @@ struct gswip_pae_mtu_entry {
 	u16 mtu; /* raw MTU value; HW programmed with mtu + 1 */
 };
 
+struct gswip_pae_pppoe_entry {
+	u16 refcnt;
+	u16 sid;
+};
+
 struct gswip_pae_node {
 	bool valid;
 	bool in_free;
@@ -113,6 +121,7 @@ struct gswip_pae_node {
 	u16 src_mac_idx;
 	u16 dst_mac_idx;
 	u8 mtu_idx;
+	u8 pppoe_idx;
 	u8 ext_id;
 
 	/* Cached tuple & counter state */
@@ -144,6 +153,7 @@ struct gswip_pae {
 	struct gswip_pae_ip_entry *ip_tbl;
 	struct gswip_pae_mac_entry *mac_tbl;
 	struct gswip_pae_mtu_entry mtu_tbl[GSWIP_PAE_MTU_SIZE];
+	struct gswip_pae_pppoe_entry pppoe_tbl[GSWIP_PAE_PPPOE_SIZE];
 
 	s16 free_head;
 	s16 free_tail;
@@ -588,6 +598,65 @@ static void gswip_pae_mtu_put(struct gswip_pae *pae, u8 idx)
 	}
 }
 
+static int gswip_pae_pppoe_hw_write(struct gswip_pae *pae, u8 idx, u16 sid,
+				    bool clear)
+{
+	struct gswip_pae_rtbl_op op = {
+		.table = GSWIP_PAE_TBL_PPPOE,
+		.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR,
+		.index = idx,
+		.valid = !clear,
+	};
+
+	if (!clear)
+		op.val[0] = sid;
+
+	return gswip_pae_rtbl_write(pae->priv, &op, 0, 1);
+}
+
+static int gswip_pae_pppoe_get(struct gswip_pae *pae, u16 sid)
+{
+	int i, free_idx = -1, err;
+
+	for (i = 0; i < GSWIP_PAE_PPPOE_SIZE; i++) {
+		if (pae->pppoe_tbl[i].refcnt > 0 &&
+		    pae->pppoe_tbl[i].sid == sid) {
+			if (pae->pppoe_tbl[i].refcnt == U16_MAX)
+				return -ENOSPC;
+			pae->pppoe_tbl[i].refcnt++;
+			return i;
+		}
+		if (free_idx < 0 && pae->pppoe_tbl[i].refcnt == 0)
+			free_idx = i;
+	}
+
+	if (free_idx < 0)
+		return -ENOSPC;
+
+	pae->pppoe_tbl[free_idx].sid = sid;
+	err = gswip_pae_pppoe_hw_write(pae, free_idx, sid, false);
+	if (err)
+		return err;
+	pae->pppoe_tbl[free_idx].refcnt = 1;
+	return free_idx;
+}
+
+static void gswip_pae_pppoe_put(struct gswip_pae *pae, u8 idx)
+{
+	int err;
+
+	if (idx >= GSWIP_PAE_PPPOE_SIZE || !pae->pppoe_tbl[idx].refcnt)
+		return;
+	if (--pae->pppoe_tbl[idx].refcnt == 0) {
+		pae->pppoe_tbl[idx].sid = 0;
+		err = gswip_pae_pppoe_hw_write(pae, idx, 0, true);
+		if (err)
+			dev_warn_ratelimited(pae->priv->dev,
+					     "PAE clear PPPoE slot %u failed: %d\n",
+					     idx, err);
+	}
+}
+
 /* Free-list helpers (caller holds pae->lock) */
 
 static void gswip_pae_free_remove(struct gswip_pae *pae, u16 idx)
@@ -726,6 +795,10 @@ static void gswip_pae_pin_subtables(struct gswip_pae *pae,
 	    pae->mtu_tbl[n->mtu_idx].refcnt > 0 &&
 	    pae->mtu_tbl[n->mtu_idx].refcnt < U16_MAX)
 		pae->mtu_tbl[n->mtu_idx].refcnt++;
+	if (n->pppoe_idx < GSWIP_PAE_PPPOE_SIZE &&
+	    pae->pppoe_tbl[n->pppoe_idx].refcnt > 0 &&
+	    pae->pppoe_tbl[n->pppoe_idx].refcnt < U16_MAX)
+		pae->pppoe_tbl[n->pppoe_idx].refcnt++;
 }
 
 static void gswip_pae_release_subtables(struct gswip_pae *pae,
@@ -744,6 +817,8 @@ static void gswip_pae_release_subtables(struct gswip_pae *pae,
 		gswip_pae_mac_put(pae, n->dst_mac_idx);
 	if (n->mtu_idx < GSWIP_PAE_MTU_SIZE)
 		gswip_pae_mtu_put(pae, n->mtu_idx);
+	if (n->pppoe_idx < GSWIP_PAE_PPPOE_SIZE)
+		gswip_pae_pppoe_put(pae, n->pppoe_idx);
 }
 
 #define GSWIP_PAE_RECLAIM_MAX_FAILS		5
@@ -1009,6 +1084,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 	new_n->src_mac_idx = old_n->src_mac_idx;
 	new_n->dst_mac_idx = old_n->dst_mac_idx;
 	new_n->mtu_idx = old_n->mtu_idx;
+	new_n->pppoe_idx = old_n->pppoe_idx;
 	new_n->ext_id = old_n->ext_id;
 	new_n->is_ipv6 = old_n->is_ipv6;
 	new_n->l4proto = old_n->l4proto;
@@ -1079,6 +1155,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 	struct gswip_pae_rtbl_op op = {};
 	int dst_ip_idx = -1, src_ip_idx = -1, nat_ip_idx = GSWIP_PAE_IP_NONE;
 	int src_mac_idx = -1, dst_mac_idx = -1, mtu_idx = -1;
+	int pppoe_idx = GSWIP_PAE_PPPOE_NONE;
 	int slot = -1, stub = -1, tail = -1;
 	s16 handle = -1;
 	bool appended = false, took_free = false, keep_sub = false;
@@ -1231,6 +1308,14 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		err = dst_mac_idx;
 		goto err_sub;
 	}
+	if (flow->pppoe_en) {
+		pppoe_idx = gswip_pae_pppoe_get(pae, flow->pppoe_sid);
+		if (pppoe_idx < 0) {
+			err = pppoe_idx;
+			pppoe_idx = GSWIP_PAE_PPPOE_NONE;
+			goto err_sub;
+		}
+	}
 
 	/* Select session table slot */
 	if (pae->nodes[hval].in_free) {
@@ -1274,13 +1359,14 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 	op.val[3] = (flow->nat_mode == XRX500_PAE_MODE_NAPT) ? flow->nat_port : 0;
 	op.val[4] = (mtu_idx & 0x7) | ((src_mac_idx & 0xFF) << 8);
 	op.val[5] = dst_mac_idx & 0x1FF;
-	op.val[6] = 0; /* no PPPoE / tunnel */
+	op.val[6] = flow->pppoe_en ? (pppoe_idx & 0xF) : 0; /* PPPoE idx / no tunnel */
 	op.val[7] = 0x3F << 8; /* RTP measurement disabled */
 	op.val[8] = 0; /* FID=0, FlowId=0 */
 	op.val[9] = 0; /* DSCP/TC remarking disabled */
 	op.val[10] = 0; /* session byte counter low */
 	op.val[11] = 0; /* session byte counter high */
 	op.val[12] = (flow->upstream ? BIT(0) : 0) |
+		     (flow->pppoe_en ? BIT(1) : 0) |
 		     (((u16)(flow->nat_mode & 0x3)) << 2) |
 		     BIT(12); /* bTTLDecrement = 1 */
 
@@ -1297,6 +1383,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 			qn->src_mac_idx = src_mac_idx;
 			qn->dst_mac_idx = dst_mac_idx;
 			qn->mtu_idx = mtu_idx;
+			qn->pppoe_idx = pppoe_idx;
 			qn->ext_id = ext_id;
 			qn->is_ipv6 = flow->is_ipv6;
 			qn->l4proto = flow->l4proto;
@@ -1377,6 +1464,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 				qn->src_mac_idx = src_mac_idx;
 				qn->dst_mac_idx = dst_mac_idx;
 				qn->mtu_idx = mtu_idx;
+				qn->pppoe_idx = pppoe_idx;
 				qn->ext_id = ext_id;
 				qn->is_ipv6 = flow->is_ipv6;
 				qn->l4proto = flow->l4proto;
@@ -1418,6 +1506,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		n->src_mac_idx = src_mac_idx;
 		n->dst_mac_idx = dst_mac_idx;
 		n->mtu_idx = mtu_idx;
+		n->pppoe_idx = pppoe_idx;
 		n->ext_id = ext_id;
 		n->is_ipv6 = flow->is_ipv6;
 		n->l4proto = flow->l4proto;
@@ -1455,6 +1544,8 @@ err_slot:
 	}
 err_sub:
 	if (!keep_sub) {
+		if (pppoe_idx != GSWIP_PAE_PPPOE_NONE && pppoe_idx >= 0)
+			gswip_pae_pppoe_put(pae, pppoe_idx);
 		if (dst_mac_idx > 0)
 			gswip_pae_mac_put(pae, dst_mac_idx);
 		if (src_mac_idx > 0)
@@ -1583,6 +1674,8 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 	gswip_pae_mac_put(pae, n->src_mac_idx);
 	gswip_pae_mac_put(pae, n->dst_mac_idx);
 	gswip_pae_mtu_put(pae, n->mtu_idx);
+	if (n->pppoe_idx < GSWIP_PAE_PPPOE_SIZE)
+		gswip_pae_pppoe_put(pae, n->pppoe_idx);
 
 	/* Step 3: Unlink non-head node immediately from chain & reclaim it */
 	if (idx != hval) {
@@ -2035,6 +2128,16 @@ static int gswip_pae_hw_clear_all(struct gswip_pae *pae)
 	}
 
 	memset(&op, 0, sizeof(op));
+	op.table = GSWIP_PAE_TBL_PPPOE;
+	op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
+	for (i = 0; i < GSWIP_PAE_PPPOE_SIZE; i++) {
+		op.index = i;
+		err = gswip_pae_rtbl_write(pae->priv, &op, 0, 1);
+		if (err)
+			return err;
+	}
+
+	memset(&op, 0, sizeof(op));
 	op.table = GSWIP_PAE_TBL_MTU;
 	op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
 	for (i = 0; i < GSWIP_PAE_MTU_SIZE; i++) {
@@ -2164,6 +2267,7 @@ static int gswip_xrx500_pae_init(struct gswip_priv *priv,
 		n->hw_next = i;
 		n->chain_prev = -1;
 		n->chain_next = -1;
+		n->pppoe_idx = GSWIP_PAE_PPPOE_NONE;
 		n->free_prev = (i == 0) ? -1 : (s16)(i - 1);
 		n->free_next = (i == GSWIP_PAE_SESS_SIZE - 1) ? -1 : (s16)(i + 1);
 		pae->handle_to_slot[i] = -1;

@@ -25,6 +25,9 @@ struct sk_buff;
 
 typedef int (*xrx500_dcdp_get_subif_fn)(struct net_device *dev, const u8 *mac,
 					u16 *subif_id, bool is_rx);
+typedef void (*xrx500_dcdp_stats_fn)(struct net_device *dev, u16 subif_id,
+				     bool is_tx, bool update_netdev,
+				     u64 pkts, u64 bytes);
 
 struct xrx500_dcdp_ring {
 	void __iomem *virt;
@@ -37,6 +40,7 @@ struct xrx500_dcdp_ring {
 struct xrx500_dcdp_netdev {
 	struct net_device *ndev;
 	xrx500_dcdp_get_subif_fn get_subif;
+	xrx500_dcdp_stats_fn account_stats;
 };
 
 struct xrx500_dcdp_port {
@@ -69,12 +73,14 @@ void xrx500_dcdp_unregister_radio(struct xrx500_dcdp_port *port);
 int xrx500_dcdp_reset_port(struct xrx500_dcdp_port *port);
 int xrx500_dcdp_bind_netdev(struct xrx500_dcdp_port *port,
 			    struct net_device *ndev,
-			    xrx500_dcdp_get_subif_fn get_subif);
+			    xrx500_dcdp_get_subif_fn get_subif,
+			    xrx500_dcdp_stats_fn account_stats);
 void xrx500_dcdp_unbind_netdev(struct net_device *ndev);
 int xrx500_dcdp_setup_tc(enum tc_setup_type type, void *type_data);
 int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 		     struct sk_buff *skb);
 void xrx500_dcdp_flush_subif(struct xrx500_dcdp_port *port, u16 subif_id);
+u32 xrx500_dcdp_get_hw_tx_pkts(struct xrx500_dcdp_port *port);
 void xrx500_dcdp_debug_info(struct xrx500_dcdp_port *port, u64 out[16]);
 
 #endif /* _LINUX_XRX500_DCDP_H */

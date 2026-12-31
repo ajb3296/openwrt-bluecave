@@ -747,6 +747,64 @@ static int wav500_dcdp_get_subif(struct net_device *ndev, const u8 *mac,
 	return 0;
 }
 
+static void wav500_dcdp_account_stats(struct net_device *ndev, u16 subif_id,
+				      bool is_tx, bool update_netdev,
+				      u64 pkts, u64 bytes)
+{
+	struct wav500_vif *vif;
+	struct wav500_priv *priv;
+	u8 vap_id = (subif_id >> 8) & 0xfU;
+	u16 sid = subif_id & 0xffU;
+
+	if (!ndev || (!pkts && !bytes))
+		return;
+
+	vif = netdev_priv(ndev);
+	if (!vif || !vif->priv || vif->vap_id != vap_id)
+		return;
+	priv = vif->priv;
+
+	if (update_netdev && ndev->tstats) {
+		struct pcpu_sw_netstats *tstats;
+
+		local_bh_disable();
+		tstats = this_cpu_ptr(ndev->tstats);
+		u64_stats_update_begin(&tstats->syncp);
+		if (is_tx) {
+			u64_stats_add(&tstats->tx_packets, pkts);
+			u64_stats_add(&tstats->tx_bytes, bytes);
+		} else {
+			u64_stats_add(&tstats->rx_packets, pkts);
+			u64_stats_add(&tstats->rx_bytes, bytes);
+		}
+		u64_stats_update_end(&tstats->syncp);
+		local_bh_enable();
+	}
+
+	if (!is_tx && update_netdev)
+		atomic64_add(pkts, &priv->dc_pae_rx_pkts);
+
+	if (sid < WAV500_MAX_SID) {
+		int idx = READ_ONCE(priv->sta_by_sid[sid]);
+
+		if (idx >= 0 && idx < WAV500_MAX_STAS) {
+			struct wav500_sta_entry *s = &priv->stas[idx];
+
+			if (READ_ONCE(s->used) &&
+			    READ_ONCE(s->vap_id) == vap_id) {
+				if (is_tx) {
+					atomic64_add(bytes, &s->pae_tx_bytes);
+					atomic64_add(pkts, &s->pae_tx_pkts);
+				} else {
+					atomic64_add(bytes, &s->pae_rx_bytes);
+					atomic64_add(pkts, &s->pae_rx_pkts);
+					WRITE_ONCE(s->last_rx, jiffies);
+				}
+			}
+		}
+	}
+}
+
 void wav500_dcdp_bind_vif(struct wav500_vif *vif)
 {
 	struct wav500_priv *priv;
@@ -758,7 +816,8 @@ void wav500_dcdp_bind_vif(struct wav500_vif *vif)
 	dcdp = wav500_dc_port(priv);
 	if (dcdp)
 		xrx500_dcdp_bind_netdev(dcdp, vif->ndev,
-					wav500_dcdp_get_subif);
+					wav500_dcdp_get_subif,
+					wav500_dcdp_account_stats);
 }
 
 void wav500_dcdp_unbind_vif(struct wav500_vif *vif)
@@ -1175,6 +1234,10 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	u64_stats_set(&priv->stas[free_idx].tx_bytes, 0);
 	WRITE_ONCE(priv->stas[free_idx].tx_packets, 0);
 	u64_stats_update_end(&priv->stas[free_idx].tx_syncp);
+	atomic64_set(&priv->stas[free_idx].pae_rx_bytes, 0);
+	atomic64_set(&priv->stas[free_idx].pae_rx_pkts, 0);
+	atomic64_set(&priv->stas[free_idx].pae_tx_bytes, 0);
+	atomic64_set(&priv->stas[free_idx].pae_tx_pkts, 0);
 	WRITE_ONCE(priv->stas[free_idx].last_rssi, 0);
 	smp_store_release(&priv->stas[free_idx].used, true);
 	if (sid < WAV500_MAX_SID)
@@ -1303,11 +1366,15 @@ static void wav500_sta_populate_sinfo(const struct wav500_sta_entry *s,
 		sinfo->rx_packets = READ_ONCE(s->rx_packets);
 		sinfo->rx_bytes = u64_stats_read(&s->rx_bytes);
 	} while (u64_stats_fetch_retry(&s->rx_syncp, start));
+	sinfo->rx_packets += (u32)atomic64_read(&s->pae_rx_pkts);
+	sinfo->rx_bytes += (u64)atomic64_read(&s->pae_rx_bytes);
 	do {
 		start = u64_stats_fetch_begin(&s->tx_syncp);
 		sinfo->tx_packets = READ_ONCE(s->tx_packets);
 		sinfo->tx_bytes = u64_stats_read(&s->tx_bytes);
 	} while (u64_stats_fetch_retry(&s->tx_syncp, start));
+	sinfo->tx_packets += (u32)atomic64_read(&s->pae_tx_pkts);
+	sinfo->tx_bytes += (u64)atomic64_read(&s->pae_tx_bytes);
 	if (rssi) {
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
 		sinfo->signal = rssi;
@@ -2504,7 +2571,9 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 
 	if (priv->dc_enabled) {
 		struct xrx500_dcdp_port *dcdp = wav500_dc_port(priv);
+		u32 dc_len = skb->len;
 		u16 subif_id;
+		int dc_ret;
 
 		/* Never fall through to legacy host tx_ring on a DC_MODE_0
 		 * radio after wav500_dcdp_teardown() (MAC_FATAL / pci_remove).
@@ -2518,7 +2587,21 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 		else
 			subif_id = ((u16)(vap_id & 0xf) << 8) |
 				   (u16)(sid & 0xffU);
-		return xrx500_dcdp_xmit(dcdp, subif_id, skb);
+		dc_ret = xrx500_dcdp_xmit(dcdp, subif_id, skb);
+		if (dc_ret == 0 && !is_mcast && sid < WAV500_MAX_SID) {
+			int idx = READ_ONCE(priv->sta_by_sid[sid]);
+
+			if (idx >= 0 && idx < WAV500_MAX_STAS) {
+				struct wav500_sta_entry *s = &priv->stas[idx];
+
+				if (READ_ONCE(s->used) &&
+				    READ_ONCE(s->vap_id) == vap_id) {
+					atomic64_add(dc_len, &s->pae_tx_bytes);
+					atomic64_inc(&s->pae_tx_pkts);
+				}
+			}
+		}
+		return dc_ret;
 	}
 
 	skb_len = skb->len;

@@ -495,7 +495,8 @@ EXPORT_SYMBOL_GPL(xrx500_dcdp_reset_port);
 
 int xrx500_dcdp_bind_netdev(struct xrx500_dcdp_port *port,
 			    struct net_device *ndev,
-			    xrx500_dcdp_get_subif_fn get_subif)
+			    xrx500_dcdp_get_subif_fn get_subif,
+			    xrx500_dcdp_stats_fn account_stats)
 {
 	int i, free_slot = -1;
 
@@ -510,6 +511,7 @@ int xrx500_dcdp_bind_netdev(struct xrx500_dcdp_port *port,
 	for (i = 0; i < XRX500_DCDP_MAX_NETDEVS; i++) {
 		if (port->netdevs[i].ndev == ndev) {
 			WRITE_ONCE(port->netdevs[i].get_subif, get_subif);
+			WRITE_ONCE(port->netdevs[i].account_stats, account_stats);
 			mutex_unlock(&xrx500_dcdp_lock);
 			return 0;
 		}
@@ -521,6 +523,7 @@ int xrx500_dcdp_bind_netdev(struct xrx500_dcdp_port *port,
 		return -ENOSPC;
 	}
 	WRITE_ONCE(port->netdevs[free_slot].get_subif, get_subif);
+	WRITE_ONCE(port->netdevs[free_slot].account_stats, account_stats);
 	smp_store_release(&port->netdevs[free_slot].ndev, ndev);
 	if (!port->dev)
 		smp_store_release(&port->dev, ndev);
@@ -578,8 +581,10 @@ void xrx500_dcdp_unbind_netdev(struct net_device *ndev)
 			struct xrx500_dcdp_port *p = &xrx500_dcdp_ports[i];
 
 			for (j = 0; j < XRX500_DCDP_MAX_NETDEVS; j++) {
-				if (cleared[i] & BIT(j))
+				if (cleared[i] & BIT(j)) {
 					WRITE_ONCE(p->netdevs[j].get_subif, NULL);
+					WRITE_ONCE(p->netdevs[j].account_stats, NULL);
+				}
 			}
 		}
 	}
@@ -602,6 +607,49 @@ int xrx500_dcdp_setup_tc(enum tc_setup_type type, void *type_data)
 	return xrx500_cbm_setup_tc(priv->ndev, type, type_data);
 }
 EXPORT_SYMBOL_GPL(xrx500_dcdp_setup_tc);
+
+static void xrx500_dcdp_account_stats(u8 ep_id, u16 subif_id, bool is_tx,
+				      bool update_netdev, u64 pkts, u64 bytes)
+{
+	struct xrx500_dcdp_port *p;
+	int j;
+
+	if (ep_id < XRX500_DCDP_EP_WLAN0 || ep_id > XRX500_DCDP_EP_WLAN1 ||
+	    (!pkts && !bytes))
+		return;
+
+	p = &xrx500_dcdp_ports[ep_id - XRX500_DCDP_EP_WLAN0];
+	rcu_read_lock();
+	if (!smp_load_acquire(&p->active)) {
+		rcu_read_unlock();
+		return;
+	}
+	for (j = 0; j < XRX500_DCDP_MAX_NETDEVS; j++) {
+		struct net_device *cand = smp_load_acquire(&p->netdevs[j].ndev);
+		xrx500_dcdp_stats_fn stats_fn = READ_ONCE(p->netdevs[j].account_stats);
+
+		if (cand && stats_fn)
+			stats_fn(cand, subif_id, is_tx, update_netdev, pkts, bytes);
+	}
+	rcu_read_unlock();
+}
+
+u32 xrx500_dcdp_get_hw_tx_pkts(struct xrx500_dcdp_port *port)
+{
+	struct xrx500_cbm *priv = xrx500_dcdp_get_cbm();
+	u32 dqpc = 0;
+
+	if (!priv || !port)
+		return 0;
+
+	rcu_read_lock();
+	if (smp_load_acquire(&port->active))
+		dqpc = cbm_r32(priv->dqm, XRX500_DQM_CPU_DQPC_OFF +
+			       port->tmu_port * XRX500_DQM_CPU_STRIDE);
+	rcu_read_unlock();
+	return dqpc;
+}
+EXPORT_SYMBOL_GPL(xrx500_dcdp_get_hw_tx_pkts);
 
 void xrx500_dcdp_flush_subif(struct xrx500_dcdp_port *port, u16 subif_id)
 {
@@ -771,7 +819,11 @@ static struct net_device *xrx500_dcdp_rx_demux(u8 sppid, const u8 *eth_data,
 			continue;
 		ret = get_subif(cand, eh->h_source, &sid, true);
 		if (ret == 0) {
+			xrx500_dcdp_stats_fn stats_fn = READ_ONCE(p->netdevs[j].account_stats);
+
 			atomic64_inc(&p->rx_slow_pkts);
+			if (stats_fn)
+				stats_fn(cand, sid, false, false, 1, eth_len);
 			return cand;
 		}
 		if (ret == -EACCES) {

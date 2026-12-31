@@ -38,6 +38,8 @@ struct xrx500_pae_flow {
 	u8 src_mac[ETH_ALEN];
 	u8 dst_mac[ETH_ALEN];
 	u16 mtu;
+	bool pppoe_en;    /* true: push PPPoE on upstream, strip PPPoE on downstream */
+	u16 pppoe_sid;    /* host byte order PPPoE session ID */
 };
 
 struct xrx500_pae_stats {

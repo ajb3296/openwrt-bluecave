@@ -131,6 +131,11 @@ struct wav500_sta_entry {
 	u64_stats_t tx_bytes;
 	u32 rx_packets;
 	u32 tx_packets;
+	/* Hardware-offloaded (DC_MODE_0 + PAE) per-STA counters */
+	atomic64_t pae_rx_bytes;
+	atomic64_t pae_rx_pkts;
+	atomic64_t pae_tx_bytes;
+	atomic64_t pae_tx_pkts;
 };
 
 /* Gated per-station link diagnostics (sta_link_debug=1): a small circular log
@@ -354,6 +359,7 @@ struct wav500_priv {
 	u32 rx_data_count;
 	u32 tx_data_count;
 	u32 tx_done_count;
+	atomic64_t dc_pae_rx_pkts;
 	spinlock_t sta_lock;
 	struct wav500_sta_entry stas[WAV500_MAX_STAS];
 	s8 sta_by_sid[WAV500_MAX_SID];
