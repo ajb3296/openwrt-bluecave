@@ -1,0 +1,110 @@
+From: An Jaebeom <ajb8533296@gmail.com>
+Subject: [PATCH] PCI: intel-gw: serialize xRX500 DBI and RC config writes
+
+On xRX500, sub-dword DBI writes in intel_pcie_xrx500_write_dbi() and
+root-complex config writes in intel_pcie_xrx500_own_ops.write perform
+32-bit read-modify-write sequences on shared dwords without locking.
+Concurrent DBI / config writes can lose updates to adjacent lanes.
+
+Add a per-controller raw_spinlock_t dbi_lock initialized in probe and
+serialize intel_pcie_xrx500_write_dbi(), pcie_rc_cfg_wr_mask(), and
+intel_pcie_xrx500_wr_own_conf().
+
+Signed-off-by: An Jaebeom <ajb8533296@gmail.com>
+---
+diff --git a/drivers/pci/controller/dwc/pcie-intel-gw.c b/drivers/pci/controller/dwc/pcie-intel-gw.c
+index 26f7761cc..655eb3da5 100644
+--- a/drivers/pci/controller/dwc/pcie-intel-gw.c
++++ b/drivers/pci/controller/dwc/pcie-intel-gw.c
+@@ -17,6 +17,7 @@
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/spinlock.h>
+ 
+ #include "../../pci.h"
+ #include "pcie-designware.h"
+@@ -104,6 +105,7 @@ struct intel_pcie {
+ 	u32			outbound_shift;
+ 	u32			inbound_swap;
+ 	u32			outbound_swap;
++	raw_spinlock_t		dbi_lock;
+ };
+ 
+ static void pcie_update_bits(void __iomem *base, u32 ofs, u32 mask, u32 val)
+@@ -141,7 +143,11 @@ static inline void pcie_rc_cfg_wr(struct intel_pcie *pcie, u32 ofs, u32 val)
+ static void pcie_rc_cfg_wr_mask(struct intel_pcie *pcie, u32 ofs,
+ 				u32 mask, u32 val)
+ {
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&pcie->dbi_lock, flags);
+ 	pcie_update_bits(pcie->pci.dbi_base, ofs, mask, val);
++	raw_spin_unlock_irqrestore(&pcie->dbi_lock, flags);
+ }
+ 
+ /*
+@@ -165,18 +171,20 @@ static u32 intel_pcie_xrx500_read_dbi(struct dw_pcie *pci, void __iomem *base,
+ static void intel_pcie_xrx500_write_dbi(struct dw_pcie *pci, void __iomem *base,
+ 					u32 reg, size_t size, u32 val)
+ {
++	struct intel_pcie *pcie = dev_get_drvdata(pci->dev);
+ 	void __iomem *addr = base + (reg & ~0x3);
++	unsigned long flags;
+ 	u32 mask, shift;
+ 
++	raw_spin_lock_irqsave(&pcie->dbi_lock, flags);
+ 	if (size == 4) {
+ 		writel(val, addr);
+-		return;
++	} else {
++		shift = (reg & 0x3) * BITS_PER_BYTE;
++		mask = (BIT(size * BITS_PER_BYTE) - 1) << shift;
++		writel((readl(addr) & ~mask) | ((val << shift) & mask), addr);
+ 	}
+-
+-	shift = (reg & 0x3) * BITS_PER_BYTE;
+-	mask = (BIT(size * BITS_PER_BYTE) - 1) << shift;
+-
+-	writel((readl(addr) & ~mask) | ((val << shift) & mask), addr);
++	raw_spin_unlock_irqrestore(&pcie->dbi_lock, flags);
+ }
+ 
+ static const struct dw_pcie_ops intel_pcie_xrx500_ops = {
+@@ -204,10 +212,26 @@ static int intel_pcie_xrx500_rd_own_conf(struct pci_bus *bus, unsigned int devfn
+ 	return pci_generic_config_read32(bus, devfn, where, size, val);
+ }
+ 
++static int intel_pcie_xrx500_wr_own_conf(struct pci_bus *bus, unsigned int devfn,
++					 int where, int size, u32 val)
++{
++	struct dw_pcie_rp *pp = bus->sysdata;
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	struct intel_pcie *pcie = dev_get_drvdata(pci->dev);
++	unsigned long flags;
++	int ret;
++
++	raw_spin_lock_irqsave(&pcie->dbi_lock, flags);
++	ret = pci_generic_config_write32(bus, devfn, where, size, val);
++	raw_spin_unlock_irqrestore(&pcie->dbi_lock, flags);
++
++	return ret;
++}
++
+ static struct pci_ops intel_pcie_xrx500_own_ops = {
+ 	.map_bus	= dw_pcie_own_conf_map_bus,
+ 	.read		= intel_pcie_xrx500_rd_own_conf,
+-	.write		= pci_generic_config_write32,
++	.write		= intel_pcie_xrx500_wr_own_conf,
+ };
+ 
+ static void __iomem *intel_pcie_xrx500_child_map_bus(struct pci_bus *bus,
+@@ -689,6 +713,8 @@ static int intel_pcie_probe(struct platform_device *pdev)
+ 	if (!pcie)
+ 		return -ENOMEM;
+ 
++	raw_spin_lock_init(&pcie->dbi_lock);
++
+ 	pcie->soc = device_get_match_data(dev);
+ 	if (!pcie->soc)
+ 		return -ENODEV;
