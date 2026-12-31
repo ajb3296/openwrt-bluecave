@@ -1,0 +1,229 @@
+From: ASUS Blue Cave OpenWrt <openwrt@bluecave.local>
+Subject: [PATCH] grx500: add UMT clock/driver, HDMA desc info, CBM DCDP bridge, and GSWIP-R WLAN ports
+
+Enable DirectConnect (DC_MODE_0) Wi-Fi hardware flow offload plumbing across
+the GRX500 SoC datapath:
+- Register GCLK_TOE / GCLK_MPE in clk-grx500.c and stop gating MPE off on
+  ASUS Blue Cave so mcpy@a2800000 (UMT) can probe cleanly.
+- Build grx500_umt.o into intel-xrx500-bm.
+- Export ltq_dma_chan_get_desc_info() from hdma.c so DCDP can bind DMA1TX
+  ch 7/8 descriptor rings directly to WAV500 rx_out.
+- Include xrx500_cbm_dcdp.h in xrx500-cbm.c and demux PAE-miss frames from
+  WLAN endpoints (sppid 8/9) directly to the bound VAP netdev.
+- Configure GSWIP-R PMAC ingress (DMA1TX ch 7/8 -> EP 8/9 raw Ethernet) and
+  egress (EP 8/9 -> DMA1RX ch 5 / CBM EQM Port 8 without PMAC header).
+
+--- a/drivers/clk/intel/clk-grx500.c
++++ b/drivers/clk/intel/clk-grx500.c
+@@ -146,6 +146,10 @@ static const struct intel_clk_branch grx
+ 		   G_GPTC2_SHIFT, GATE_CLK_HW, 0),
+ 	INTEL_GATE(GCLK_UART, "g_uart", NULL, CLK_IGNORE_UNUSED, GRX500_CLK_GSR1,
+ 		   G_UART_SHIFT, GATE_CLK_HW, 0),
++	INTEL_GATE(GCLK_TOE, "g_toe", NULL, CLK_IGNORE_UNUSED, GRX500_CLK_GSR1,
++		   G_TOE_SHIFT, GATE_CLK_HW, 0),
++	INTEL_GATE(GCLK_MPE, "g_mpe", NULL, CLK_IGNORE_UNUSED, GRX500_CLK_GSR1,
++		   G_MPE_SHIFT, GATE_CLK_HW, 0),
+ 	INTEL_GATE(GCLK_PCIE0, "g_pcie0", NULL, CLK_IGNORE_UNUSED, GRX500_CLK_GSR2,
+ 		   G_PCIE0_SHIFT, GATE_CLK_HW, 0),
+ 	INTEL_GATE(GCLK_PCIE1, "g_pcie1", NULL, CLK_IGNORE_UNUSED, GRX500_CLK_GSR2,
+@@ -198,7 +202,7 @@ static void __init grx500_clk_init(struc
+ 		regmap_write(map, GRX500_CLK_GSR1 + 0x8,
+ 			     BIT(G_VCODEC_SHIFT) | BIT(G_SPI1_SHIFT) |
+ 			     BIT(G_SPI0_SHIFT) | BIT(G_CPYTO_SHIFT) |
+-			     BIT(G_MPE_SHIFT) | BIT(G_TDM_SHIFT));
++			     BIT(G_TDM_SHIFT));
+ 
+ 	pr_debug("%s clk init done!\n", __func__);
+ }
+--- a/drivers/net/ethernet/lantiq/Makefile
++++ b/drivers/net/ethernet/lantiq/Makefile
+@@ -14,6 +14,7 @@ intel-xrx500-bm-y += cqm/grx500/cbm_intr
+ intel-xrx500-bm-y += cqm/grx500/cbm_ports.o
+ intel-xrx500-bm-y += dma/hdma.o
+ intel-xrx500-bm-y += tmu/tmu_init.o tmu/drv_tmu_ll.o
++intel-xrx500-bm-y += grx500_umt.o
+ 
+ #
+ # The buffer-manager conduit netdev. Built in, never a module: its transmit
+--- a/drivers/net/ethernet/lantiq/dma/lantiq_dmax.h
++++ b/drivers/net/ethernet/lantiq/dma/lantiq_dmax.h
+@@ -299,6 +299,7 @@ int ltq_dma_chan_pseudo_irq_handler_call
+ 						 void *priv);
+ int ltq_dma_chan_desc_cfg(u32 chan, dma_addr_t desc_base, int desc_num);
+ int ltq_dma_chan_desc_clear(u32 chan);
++int ltq_dma_chan_get_desc_info(u32 chan, dma_addr_t *phys, void **va);
+ int ltq_dma_chan_p2p_cfg(u32 rx_chan, u32 tx_chan, u32 pkt_size);
+ int ltq_dma_chan_p2p_clear(u32 tx_chan);
+ dma_addr_t ltq_dma_chan_get_curr_desc_addr(u32 chan);
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1297,6 +1297,9 @@
+ static struct dma_ctrl *dma_lookup_ctrl(int cid)
+ {
++	if (cid == DMA3)
++		return ltq_dma_controller[DMA3].membase ?
++		       &ltq_dma_controller[DMA3] : NULL;
+ 	if (cid <= DMA0 || cid > DMA2RX)
+ 		return NULL;
+ 	if (cid >= DMAMAX)
+ 		return NULL;
+@@ -1941,6 +1944,27 @@ int ltq_dma_chan_desc_clear(u32 chan)
+ }
+ EXPORT_SYMBOL_GPL(ltq_dma_chan_desc_clear);
+ 
++int ltq_dma_chan_get_desc_info(u32 chan, dma_addr_t *phys, void **va)
++{
++	struct dmax_chan *pch = dma_chan_l2p(chan);
++
++	if (WARN_ON(!pch))
++		return -EINVAL;
++
++	mutex_lock(&pch->ch_lock);
++	if (!pch->desc_base || !pch->desc_phys) {
++		mutex_unlock(&pch->ch_lock);
++		return -ENODEV;
++	}
++	if (phys)
++		*phys = pch->desc_phys;
++	if (va)
++		*va = pch->desc_alloc_va;
++	mutex_unlock(&pch->ch_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ltq_dma_chan_get_desc_info);
++
+ int ltq_dma_chan_p2p_cfg(u32 rx_chan, u32 tx_chan, u32 pkt_size)
+ {
+ 	struct dmax_chan *rch = dma_chan_l2p(rx_chan);
+--- a/drivers/net/ethernet/lantiq/xrx500-cbm.c
++++ b/drivers/net/ethernet/lantiq/xrx500-cbm.c
+@@ -2111,6 +2111,8 @@ drop:
+ 	return NETDEV_TX_OK;
+ }
+ 
++#include "xrx500_cbm_dcdp.h"
++
+ /* Receive */
+ 
+ /*
+@@ -2296,6 +2298,29 @@ static bool xrx500_cbm_rx_one(struct xrx
+ 				dst_priv = lan;
+ 				dst_priv->rx.sppid[sppid]++;
+ 				ndev = dst_priv->ndev;
++			} else if (sppid == XRX500_DCDP_EP_WLAN0 ||
++				   sppid == XRX500_DCDP_EP_WLAN1) {
++				struct net_device *wlan_ndev;
++
++				if (unlikely(len <= PMAC_RX_HDR_LEN + ETH_HLEN)) {
++					kfree_skb(skb);
++					return true;
++				}
++				wlan_ndev = xrx500_dcdp_rx_demux(sppid,
++								 frame + PMAC_RX_HDR_LEN,
++								 len - PMAC_RX_HDR_LEN);
++				if (unlikely(!wlan_ndev || !netif_running(wlan_ndev))) {
++					kfree_skb(skb);
++					return true;
++				}
++				skb_reserve(skb, XRX500_CBM_RX_HEADROOM + boff +
++					    PMAC_RX_HDR_LEN);
++				skb_put(skb, len - PMAC_RX_HDR_LEN);
++				dev_sw_netstats_rx_add(wlan_ndev, len - PMAC_RX_HDR_LEN);
++				skb->protocol = eth_type_trans(skb, wlan_ndev);
++				rx->stats.delivered++;
++				napi_gro_receive(&rx->napi, skb);
++				return true;
+ 			} else if (unlikely(!READ_ONCE(priv->rx_up))) {
+ 				dev_core_stats_rx_dropped_inc(ndev);
+ 				kfree_skb(skb);
+@@ -2336,6 +2361,31 @@ static bool xrx500_cbm_rx_one(struct xrx
+ 			dst_priv = lan;
+ 			dst_priv->rx.sppid[sppid]++;
+ 			ndev = dst_priv->ndev;
++		} else if (sppid == XRX500_DCDP_EP_WLAN0 ||
++			   sppid == XRX500_DCDP_EP_WLAN1) {
++			struct net_device *wlan_ndev;
++			unsigned int eth_len;
++
++			if (unlikely(len <= PMAC_RX_HDR_LEN + ETH_HLEN))
++				return false;
++			eth_len = len - PMAC_RX_HDR_LEN;
++			wlan_ndev = xrx500_dcdp_rx_demux(sppid,
++							 frame + PMAC_RX_HDR_LEN,
++							 eth_len);
++			if (unlikely(!wlan_ndev || !netif_running(wlan_ndev)))
++				return false;
++			skb = napi_alloc_skb(&rx->napi, eth_len);
++			if (!skb) {
++				rx->stats.drop_noskb++;
++				dev_core_stats_rx_dropped_inc(wlan_ndev);
++				return false;
++			}
++			memcpy(skb_put(skb, eth_len), frame + PMAC_RX_HDR_LEN, eth_len);
++			dev_sw_netstats_rx_add(wlan_ndev, eth_len);
++			skb->protocol = eth_type_trans(skb, wlan_ndev);
++			rx->stats.delivered++;
++			napi_gro_receive(&rx->napi, skb);
++			return false;
+ 		} else if (unlikely(!READ_ONCE(priv->rx_up))) {
+ 			dev_core_stats_rx_dropped_inc(ndev);
+ 			return false;
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_xrx500.c
+@@ -791,6 +791,20 @@ static int gswip_xrx500_pmac_ingress(str
+ 					 GSWIP_XRX500_PMAC_IG_PMAP_ENA |
+ 					 GSWIP_XRX500_PMAC_IG_PMAP_DEFAULT |
+ 					 GSWIP_XRX500_PMAC_IG_ERR_DISCARD;
++			} else if (chan == 7 || chan == 8) {
++				/* WLAN DCDP ingress (DMA1TX ch 7 -> EP 8,
++				 * ch 8 -> EP 9): raw Ethernet without PMAC
++				 * header from WAV500 DC_MODE_0; stamp default
++				 * sppid = 8/9 and let PCE+PAE run.
++				 */
++				u16 wlan_ep = (chan == 7) ? 8 : 9;
++
++				val[1] = wlan_ep << 12; /* port_map_en=0 */
++				val[3] = 0xFFFF;
++				val[4] = GSWIP_XRX500_PMAC_IG_SPID_DEFAULT |
++					 GSWIP_XRX500_PMAC_IG_PMAP_ENA |
++					 GSWIP_XRX500_PMAC_IG_PMAP_DEFAULT |
++					 GSWIP_XRX500_PMAC_IG_ERR_DISCARD;
+ 			} else {
+ 				val[1] = (chan << 12); /* port_map_en=0 */
+ 				val[3] = 0xFFFF;
+@@ -851,11 +865,20 @@ static int gswip_xrx500_pmac_egress(stru
+ 				 * destinations (ports 2..5) go to DMA1RX ch 5
+ 				 * (CBM EQM Port 8 -> DMA2TX ch 2..5 -> GSWIP-L).
+ 				 */
+-				if (model->enable_all_ports &&
+-				    ((port >= 2 && port <= 5) || port >= 14))
++				if (model->enable_all_ports &&
++				    (port == 8 || port == 9)) {
++					/* PAE-hit WLAN destinations (EP 8/9)
++					 * go to CBM EQM Port 8 without a PMAC
++					 * header (WAV500 DC_MODE_0 raw eth).
++					 */
+ 					val[1] = 5;
+-
+-				val[2] = GSWIP_XRX500_PMAC_EG_PMAC_ENA;
++					val[2] = 0;
++				} else {
++					if (model->enable_all_ports &&
++					    ((port >= 2 && port <= 5) || port >= 14))
++						val[1] = 5;
++					val[2] = GSWIP_XRX500_PMAC_EG_PMAC_ENA;
++				}
+ 
+ 				err = gswip_xrx500_pmac_write(priv,
+ 							      GSWIP_XRX500_PMAC_TABLE_EGRESS,
+@@ -1056,6 +1079,10 @@ static int gswip_xrx500_setup(struct dsa
+ 			 */
+ 			regmap_set_bits(priv->gswip, GSWIP_PCE_PCTRL_3p(port),
+ 					GSWIP_PCE_PCTRL_3_LNDIS);
++			if (port == 8 || port == 9)
++				regmap_set_bits(priv->gswip,
++						GSWIP_PCE_PCTRL_3p(port),
++						BIT(14));
+ 			regmap_write_bits(priv->gswip, GSWIP_PCE_VCTRL(port),
+ 					  GSWIP_PCE_VCTRL_VINR |
+ 					  GSWIP_PCE_VCTRL_UVR |

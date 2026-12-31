@@ -222,7 +222,20 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 
 	ret = wav500_dma_tx_data(priv, vif->vap_id, skb, xmit_more);
 	if (ret == -EBUSY) {
+		bool is_dc = wav500_dc_active(priv);
+		bool is_eapol = wav500_skb_is_eapol(skb);
 		u32 wake_thresh;
+
+		/* In DC_MODE_0, normal data TX goes through CBM EQM (not the
+		 * host tx_ring); CBM pool exhaustion has no host TX-completion
+		 * IRQ to wake a stopped queue, so drop cleanly like
+		 * xrx500_cbm_xmit() instead of spinning on NETDEV_TX_BUSY.
+		 */
+		if (is_dc && !is_eapol) {
+			dev_core_stats_tx_dropped_inc(ndev);
+			dev_kfree_skb_any(skb);
+			return NETDEV_TX_OK;
+		}
 
 		wav500_dma_tx_flush_db(priv);
 		wake_thresh = priv->tx_ring.count > WAV500_TX_WAKE_HEADROOM ?
@@ -240,8 +253,11 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 		 */
 		netif_stop_queue(ndev);
 		smp_mb();
-		if (READ_ONCE(priv->tx_ring.in_use_cnt) <= wake_thresh &&
-		    READ_ONCE(priv->bss_tx_ring.in_use_cnt) < priv->bss_tx_ring.count)
+		if ((!is_dc &&
+		     READ_ONCE(priv->tx_ring.in_use_cnt) <= wake_thresh &&
+		     READ_ONCE(priv->bss_tx_ring.in_use_cnt) < priv->bss_tx_ring.count) ||
+		    (is_dc &&
+		     READ_ONCE(priv->bss_tx_ring.in_use_cnt) < priv->bss_tx_ring.count))
 			netif_wake_queue(ndev);
 		return NETDEV_TX_BUSY;
 	}
@@ -257,7 +273,8 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 	/* Proactively pause before the ring completely fills so backpressure
 	 * engages smoothly without hitting the -EBUSY slow path.
 	 */
-	if (READ_ONCE(priv->tx_ring.in_use_cnt) + WAV500_TX_STOP_HEADROOM >=
+	if (!wav500_dc_active(priv) &&
+	    READ_ONCE(priv->tx_ring.in_use_cnt) + WAV500_TX_STOP_HEADROOM >=
 	    priv->tx_ring.count) {
 		u32 wake_thresh = priv->tx_ring.count > WAV500_TX_WAKE_HEADROOM ?
 				  priv->tx_ring.count - WAV500_TX_WAKE_HEADROOM :
@@ -312,6 +329,17 @@ static int wav500_ndo_fill_forward_path(struct net_device_path_ctx *ctx,
 	return 0;
 }
 
+static int wav500_ndo_setup_tc(struct net_device *ndev,
+			       enum tc_setup_type type, void *type_data)
+{
+	struct wav500_vif *vif = netdev_priv(ndev);
+
+	if (!vif || !vif->priv || !vif->priv->dc_enabled)
+		return -EOPNOTSUPP;
+
+	return xrx500_dcdp_setup_tc(type, type_data);
+}
+
 static const struct net_device_ops wav500_netdev_ops = {
 	.ndo_open = wav500_ndo_open,
 	.ndo_stop = wav500_ndo_stop,
@@ -320,6 +348,7 @@ static const struct net_device_ops wav500_netdev_ops = {
 	.ndo_set_mac_address = eth_mac_addr,
 	.ndo_validate_addr = eth_validate_addr,
 	.ndo_fill_forward_path = wav500_ndo_fill_forward_path,
+	.ndo_setup_tc = wav500_ndo_setup_tc,
 };
 
 static u8 wav500_nl_width_to_umi(enum nl80211_chan_width w)
@@ -898,6 +927,7 @@ wav500_cfg_add_virtual_intf(struct wiphy *wiphy, const char *name,
 	WRITE_ONCE(priv->vifs[vap_id], vif);
 	if (!READ_ONCE(priv->primary_vif))
 		WRITE_ONCE(priv->primary_vif, vif);
+	wav500_dcdp_bind_vif(vif);
 
 	dev_info(&priv->pdev->dev, "added vif %s (vap=%u MAC=%pM)\n",
 		 ndev->name, vap_id, mac);
@@ -988,6 +1018,7 @@ static int wav500_cfg_del_virtual_intf(struct wiphy *wiphy,
 		napi_synchronize(&priv->napi);
 	mutex_unlock(&priv->napi_lock);
 
+	wav500_dcdp_unbind_vif(vif);
 	wav500_vif_clear_igtk(vif);
 	wav500_vif_free_beacon(vif);
 	dev_info(&priv->pdev->dev, "removed vif %s (vap=%u)\n",
@@ -1200,6 +1231,10 @@ static void wav500_del_one_sta(struct wav500_priv *priv, u8 vap_id,
 	 * HDs after UMI_STOP_TRAFFIC.
 	 */
 	wav500_sta_unregister(priv, vap_id, mac);
+	if (wav500_dc_active(priv))
+		xrx500_dcdp_flush_subif(priv->dcdp_port,
+					((u16)(vap_id & 0xf) << 8) |
+					(sid & 0xffU));
 	if (priv->fw_ready) {
 		wav500_umi_stop_sid(priv, sid);
 		wav500_umi_remove_sta(priv, sid);
@@ -3018,8 +3053,9 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 		return;
 	}
 
-	if (priv->is_5ghz) {
+	if (priv->is_5ghz || wav500_dc_active(priv)) {
 		bool has_sta = false;
+		u8 idle_mask = priv->is_5ghz ? 0x03 : 0x01;
 		int i;
 
 		for (i = 0; i < WAV500_MAX_STAS; i++) {
@@ -3032,18 +3068,22 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 			priv->coc_idle_ticks = 0;
 			if (priv->cur_tx_ant != 0x0f || priv->cur_rx_ant != 0x0f) {
 				if (wav500_umi_set_antennas(priv, 0x0f, 0x0f) == 0)
-					dev_info(dev, "CoC: 5GHz STA active -> 4x4 full-power (0x0f/0x0f)\n");
+					dev_info(dev, "CoC: %s STA active -> 4x4 full-power (0x0f/0x0f)\n",
+						 priv->is_5ghz ? "5GHz" : "2.4GHz");
 			}
 			wiphy_delayed_work_queue(priv->wiphy, &priv->coc_work,
 						 WAV500_COC_POLL_INTERVAL);
 			return;
 		}
-		/* No 5GHz STAs: step down to 2x2 only (never 1x1 on 5GHz). */
-		if (priv->cur_tx_ant == 0x0f && priv->cur_rx_ant == 0x0f) {
+		/* No STAs: step down to 2x2 on 5GHz (never 1x1) or 1x1 on 2.4GHz. */
+		if (priv->cur_tx_ant != idle_mask || priv->cur_rx_ant != idle_mask) {
 			if (++priv->coc_idle_ticks >= WAV500_COC_IDLE_TICKS) {
 				priv->coc_idle_ticks = 0;
-				if (wav500_umi_set_antennas(priv, 0x03, 0x03) == 0)
-					dev_info(dev, "CoC: 5GHz idle (0 STA) -> 2x2 mid-power (0x03/0x03)\n");
+				if (wav500_umi_set_antennas(priv, idle_mask, idle_mask) == 0)
+					dev_info(dev, "CoC: %s idle (0 STA) -> %s (0x%02x/0x%02x)\n",
+						 priv->is_5ghz ? "5GHz" : "2.4GHz",
+						 priv->is_5ghz ? "2x2 mid-power" : "1x1 power-save",
+						 idle_mask, idle_mask);
 			}
 		}
 		wiphy_delayed_work_queue(priv->wiphy, &priv->coc_work,
@@ -3407,6 +3447,7 @@ void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv)
 		if (vif && vif->ndev) {
 			struct net_device *ndev = vif->ndev;
 
+			wav500_dcdp_unbind_vif(vif);
 			WRITE_ONCE(priv->vifs[i], NULL);
 			cfg80211_unregister_netdevice(ndev);
 			wav500_vif_clear_igtk(vif);

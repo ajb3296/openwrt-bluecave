@@ -651,8 +651,12 @@ static void wav500_sta_link_timer(struct timer_list *t)
 	bool kick_work = false;
 	int i;
 
-	if (sta_link_watchdog_enable && READ_ONCE(priv->fw_ready) &&
-	    READ_ONCE(priv->radio_on)) {
+	/* In DC_MODE_0, unicast RX/TX traffic bypasses the host data rings
+	 * (handled directly by DMA1TX/GSWIP-R PAE/CBM DQM), so host-ring
+	 * last_rx/tx_pkts_since_rx counters do not reflect real link activity.
+	 */
+	if (sta_link_watchdog_enable && !wav500_dc_active(priv) &&
+	    READ_ONCE(priv->fw_ready) && READ_ONCE(priv->radio_on)) {
 		spin_lock_irqsave(&priv->sta_lock, flags);
 		if (priv->link_wd_cand_cnt == 0) {
 			for (i = 0; i < WAV500_MAX_STAS; i++) {
@@ -707,6 +711,47 @@ static void wav500_sta_link_timer(struct timer_list *t)
 
 	if (READ_ONCE(priv->sta_link_timer_on) && !READ_ONCE(priv->removing))
 		mod_timer(&priv->sta_link_timer, jiffies + msecs_to_jiffies(1000));
+}
+
+static int wav500_dcdp_get_subif(struct net_device *ndev, const u8 *mac,
+				 u16 *subif_id)
+{
+	struct wav500_vif *vif;
+	u16 sid = 0;
+	bool authorized = false;
+
+	if (!ndev || !mac || !subif_id)
+		return -EINVAL;
+
+	vif = netdev_priv(ndev);
+	if (!vif || !vif->priv || !READ_ONCE(vif->ap_started))
+		return -ENOENT;
+
+	if (wav500_sta_find_tx(vif->priv, vif->vap_id, mac, &sid,
+			       &authorized) != 0 || !authorized)
+		return -ENOENT;
+
+	*subif_id = ((u16)(vif->vap_id & 0xf) << 8) | (sid & 0xffU);
+	return 0;
+}
+
+void wav500_dcdp_bind_vif(struct wav500_vif *vif)
+{
+	struct wav500_priv *priv;
+
+	if (!vif || !vif->ndev || !vif->priv)
+		return;
+	priv = vif->priv;
+	if (wav500_dc_active(priv))
+		xrx500_dcdp_bind_netdev(priv->dcdp_port, vif->ndev,
+					wav500_dcdp_get_subif);
+}
+
+void wav500_dcdp_unbind_vif(struct wav500_vif *vif)
+{
+	if (!vif || !vif->ndev)
+		return;
+	xrx500_dcdp_unbind_netdev(vif->ndev);
 }
 
 int wav500_dma_init_rings(struct wav500_priv *priv)
@@ -793,7 +838,10 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	 * page_ref_count() drops back to 1.
 	 */
 	priv->tx_ring.buf_stride = WAV500_RX_BUF_SIZE;
-	if (rx_cbm_enable && priv->is_5ghz && xrx500_cbm_zc_available()) {
+	if (priv->dc_enabled) {
+		/* DC_MODE_0: fixed streaming RX pages owned by WAV500 + DMA1TX */
+		ret = wav500_ring_alloc_rx_pages(priv, &priv->rx_ring, data_rd_cnt);
+	} else if (rx_cbm_enable && priv->is_5ghz && xrx500_cbm_zc_available()) {
 		ret = wav500_ring_alloc_rx_cbm(priv, &priv->rx_ring, data_rd_cnt);
 		if (ret)
 			ret = wav500_ring_alloc_rx_pages(priv, &priv->rx_ring, data_rd_cnt);
@@ -809,6 +857,34 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	if (ret)
 		goto err_free;
 
+	if (priv->dc_enabled) {
+		u32 ep = priv->is_5ghz ? XRX500_DCDP_EP_WLAN0 :
+					 XRX500_DCDP_EP_WLAN1;
+		u32 umt_dst;
+
+		if (!priv->bar0_phys || !priv->rx_ring.doorbell_off ||
+		    priv->tx_ring.doorbell_off != priv->rx_ring.doorbell_off + 4U) {
+			dev_err(dev,
+				"DC_MODE_0 counter layout mismatch: bar0=%pa rx_db=0x%x tx_db=0x%x\n",
+				&priv->bar0_phys, priv->rx_ring.doorbell_off,
+				priv->tx_ring.doorbell_off);
+			ret = -EINVAL;
+			goto err_free;
+		}
+		umt_dst = (u32)(priv->bar0_phys + priv->rx_ring.doorbell_off);
+		ret = xrx500_dcdp_register_radio(ep,
+						 priv->primary_vif ?
+						 priv->primary_vif->ndev : NULL,
+						 umt_dst, data_rd_cnt,
+						 &priv->dcdp_port);
+		if (ret) {
+			dev_err(dev,
+				"DC_MODE_0 register_radio(ep=%u, umt_dst=0x%08x) failed: %d\n",
+				ep, umt_dst, ret);
+			goto err_free;
+		}
+	}
+
 	/* Populate SHRAM RD pool with coherent RX data & BSS/mgmt buffers */
 	if (rd_base && rd_esz) {
 		wav500_populate_rd_pool(priv, rd_base, rd_esz, rd_dma_off,
@@ -821,6 +897,17 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 	ret = wav500_umi_data_path_init(priv);
 	if (ret)
 		goto err_free;
+
+	if (wav500_dc_active(priv)) {
+		int v;
+
+		for (v = 0; v < WAV500_MAX_VAPS; v++) {
+			struct wav500_vif *vif = READ_ONCE(priv->vifs[v]);
+
+			if (vif)
+				wav500_dcdp_bind_vif(vif);
+		}
+	}
 
 	dev_info(dev,
 		 "DP rings ready: tx_db=0x%x rx_db=0x%x bss_tx_db=0x%x bss_rx_db=0x%x\n",
@@ -883,6 +970,19 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 		napi_synchronize(&priv->napi);
 	mutex_unlock(&priv->napi_lock);
 
+	if (priv->dcdp_port) {
+		int v;
+
+		for (v = 0; v < WAV500_MAX_VAPS; v++) {
+			struct wav500_vif *vif = READ_ONCE(priv->vifs[v]);
+
+			if (vif)
+				wav500_dcdp_unbind_vif(vif);
+		}
+		xrx500_dcdp_unregister_radio(priv->dcdp_port);
+		priv->dcdp_port = NULL;
+	}
+
 	{
 		u32 i;
 
@@ -922,7 +1022,8 @@ void wav500_dma_enable_irqs(struct wav500_priv *priv)
 	if (READ_ONCE(priv->dp_inited) && READ_ONCE(priv->fw_ready) &&
 	    READ_ONCE(priv->irq_requested)) {
 		priv->dp_irq_enabled = true;
-		wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
+		wav500_w32(priv, WAV500_IRQ_MASK,
+			   0x20U | wav500_dp_irq_bits(priv));
 	}
 	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
 }
@@ -1166,6 +1267,8 @@ int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 			  struct station_info *sinfo)
 {
 	unsigned long flags;
+	bool need_poll = false;
+	u16 poll_sid = 0;
 	int i;
 
 	spin_lock_irqsave(&priv->sta_lock, flags);
@@ -1173,12 +1276,46 @@ int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
 		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
 			wav500_sta_populate_sinfo(&priv->stas[i], sinfo);
+			if (wav500_dc_active(priv) &&
+			    READ_ONCE(priv->stas[i].authorized) &&
+			    sinfo->inactive_time >= 5000U) {
+				need_poll = true;
+				poll_sid = priv->stas[i].sid;
+			}
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
-			return 0;
+			goto maybe_poll;
 		}
 	}
 	spin_unlock_irqrestore(&priv->sta_lock, flags);
 	return -ENOENT;
+
+maybe_poll:
+	/*
+	 * In DC_MODE_0, unicast RX traffic bypasses the host RX ring so
+	 * s->last_rx does not advance during hardware-offloaded flows.
+	 * Probe the STA at L2 via UMI_MAN_POLL_CLIENT_REQ when hostapd
+	 * queries inactivity; refresh last_rx only if the STA ACKs.
+	 */
+	if (need_poll && READ_ONCE(priv->fw_ready) && READ_ONCE(priv->radio_on)) {
+		u8 alive = 0;
+
+		if (wav500_umi_poll_client(priv, vap_id, poll_sid, &alive) == 0 &&
+		    alive) {
+			spin_lock_irqsave(&priv->sta_lock, flags);
+			for (i = 0; i < WAV500_MAX_STAS; i++) {
+				if (priv->stas[i].used &&
+				    priv->stas[i].vap_id == vap_id &&
+				    priv->stas[i].sid == poll_sid &&
+				    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
+					WRITE_ONCE(priv->stas[i].last_rx, jiffies);
+					wav500_sta_populate_sinfo(&priv->stas[i], sinfo);
+					break;
+				}
+			}
+			spin_unlock_irqrestore(&priv->sta_lock, flags);
+		}
+	}
+	return 0;
 }
 
 int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
@@ -1972,9 +2109,9 @@ static bool wav500_dp_rings_have_work(struct wav500_priv *priv)
 		&priv->bss_tx_ring,
 		&priv->bss_rx_ring,
 	};
-	int i;
+	int i = wav500_dc_active(priv) ? 2 : 0;
 
-	for (i = 0; i < 4; i++) {
+	for (; i < 4; i++) {
 		struct wav500_dp_ring *r = rings[i];
 		u32 idx = READ_ONCE(r->read_idx);
 
@@ -1996,24 +2133,19 @@ static void wav500_clear_stuck_dp_irqs(struct wav500_priv *priv,
 	u32 tx_gh = 0, rx_gh = 0, btx_gh = 0, brx_gh = 0;
 	unsigned long flags;
 
-	/*
-	 * WAV500's hardware ring interrupt counters (get_hds) can occasionally
-	 * drift above the number of descriptors with OWN_BIT set. If left
-	 * unacknowledged, WAV500_IRQ_STATUS stays high and the edge-MSI recheck
-	 * would reschedule NAPI endlessly at 100% CPU in ksoftirqd. Clear any
-	 * stuck counter whose head HD has OWN_BIT == 0.
-	 */
-	spin_lock_irqsave(&priv->tx_lock, flags);
-	tx_gh = wav500_ring_get_hds(priv, tx);
-	if (tx_gh && tx->hds &&
-	    !(le32_to_cpu(READ_ONCE(tx->hds[tx->read_idx].w[3])) & WAV500_HD_OWN_BIT))
-		wav500_ring_clear_int(priv, tx, tx_gh);
-	spin_unlock_irqrestore(&priv->tx_lock, flags);
+	if (!wav500_dc_active(priv)) {
+		spin_lock_irqsave(&priv->tx_lock, flags);
+		tx_gh = wav500_ring_get_hds(priv, tx);
+		if (tx_gh && tx->hds &&
+		    !(le32_to_cpu(READ_ONCE(tx->hds[tx->read_idx].w[3])) & WAV500_HD_OWN_BIT))
+			wav500_ring_clear_int(priv, tx, tx_gh);
+		spin_unlock_irqrestore(&priv->tx_lock, flags);
 
-	rx_gh = wav500_ring_get_hds(priv, rx);
-	if (rx_gh && rx->hds &&
-	    !(le32_to_cpu(READ_ONCE(rx->hds[rx->read_idx].w[3])) & WAV500_HD_OWN_BIT))
-		wav500_ring_clear_int(priv, rx, rx_gh);
+		rx_gh = wav500_ring_get_hds(priv, rx);
+		if (rx_gh && rx->hds &&
+		    !(le32_to_cpu(READ_ONCE(rx->hds[rx->read_idx].w[3])) & WAV500_HD_OWN_BIT))
+			wav500_ring_clear_int(priv, rx, rx_gh);
+	}
 
 	spin_lock_bh(&priv->dp_lock);
 	/* BSS TX completions are signaled via get_hds only (OWN_BIT stays 0),
@@ -2058,15 +2190,24 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	bss_tx_work = wav500_drain_bss_tx(priv);
 	spin_unlock_bh(&priv->dp_lock);
 
-	tx_work = wav500_drain_data_tx(priv, budget);
-	wav500_maybe_wake_queues(priv);
-	rx_work = wav500_drain_data_rx(priv, budget);
+	if (wav500_dc_active(priv)) {
+		tx_work = 0;
+		rx_work = 0;
+		if (bss_tx_work)
+			wav500_maybe_wake_queues(priv);
+	} else {
+		tx_work = wav500_drain_data_tx(priv, budget);
+		wav500_maybe_wake_queues(priv);
+		rx_work = wav500_drain_data_rx(priv, budget);
+	}
 	total_work = bss_rx_work + bss_tx_work + tx_work + (u32)rx_work;
 
 	if (total_work) {
 		priv->napi_empty_polls = 0;
 	} else if (++priv->napi_empty_polls >= 3) {
-		stuck_stat = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
+		u32 dp_bits = wav500_dp_irq_bits(priv);
+
+		stuck_stat = wav500_r32(priv, WAV500_IRQ_STATUS) & dp_bits;
 
 		priv->napi_empty_polls = 0;
 		if (stuck_stat) {
@@ -2079,7 +2220,7 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 			 */
 			wav500_clear_stuck_dp_irqs(priv, &tx_gh, &rx_gh,
 						   &btx_gh, &brx_gh);
-			still_stuck = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
+			still_stuck = wav500_r32(priv, WAV500_IRQ_STATUS) & dp_bits;
 			cleared_stuck = true;
 		}
 	}
@@ -2090,9 +2231,10 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 
 		spin_lock_irqsave(&priv->irq_mask_lock, flags);
 		if (priv->dp_irq_enabled) {
+			u32 dp_bits = wav500_dp_irq_bits(priv);
 			u32 stat;
 
-			wav500_w32(priv, WAV500_IRQ_MASK, 0x2f);
+			wav500_w32(priv, WAV500_IRQ_MASK, 0x20U | dp_bits);
 			/*
 			 * Re-check status after unmasking: under edge-triggered
 			 * MSI, packets arriving before unmask will not trigger
@@ -2101,7 +2243,7 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 			 * from preempting between unmask and recheck, and
 			 * prevents re-enabling DP IRQs after MAC_FATAL/teardown.
 			 */
-			stat = wav500_r32(priv, WAV500_IRQ_STATUS) & 0x0f;
+			stat = wav500_r32(priv, WAV500_IRQ_STATUS) & dp_bits;
 			if (stat && (!cleared_stuck || (stat & ~still_stuck) ||
 				     wav500_dp_rings_have_work(priv))) {
 				if (napi_schedule_prep(napi)) {
@@ -2267,6 +2409,18 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 
 	tid = cfg80211_classify8021d(skb, NULL) & 0x7;
 	ac = tid_to_ac[tid];
+
+	if (wav500_dc_active(priv)) {
+		u16 subif_id;
+
+		if (is_mcast)
+			subif_id = ((u16)(vap_id & 0xf) << 8) | 0x4000U |
+				   (u16)(ac & 0x7fU);
+		else
+			subif_id = ((u16)(vap_id & 0xf) << 8) |
+				   (u16)(sid & 0xffU);
+		return xrx500_dcdp_xmit(priv->dcdp_port, subif_id, skb);
+	}
 
 	skb_len = skb->len;
 	dma = dma_map_single(&priv->pdev->dev, skb->data, skb_len,

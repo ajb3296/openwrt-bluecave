@@ -29,7 +29,8 @@ struct xrx500_pae_flow {
 	u16 dst_port;
 
 	/* Forwarding & rewrite action */
-	u16 dst_port_map; /* GSWIP-R port bitmask: BIT(15)=WAN, BIT(2..5)=LAN */
+	u16 dst_port_map; /* GSWIP-R port bitmask: BIT(15)=WAN, BIT(2..5)=LAN, BIT(8..9)=WLAN */
+	u16 dst_subif_id; /* 13-bit DstSubIfId for WLAN DCDP ((vap_id << 8) | sid); 0 for wired */
 	u8 nat_mode;      /* enum xrx500_pae_nat_mode */
 	bool upstream;    /* true: SNAT/LAN->WAN; false: DNAT/WAN->LAN */
 	u32 nat_ip4;      /* host byte order (valid when !is_ipv6 && nat_mode >= NAT) */

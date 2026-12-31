@@ -18,10 +18,16 @@
 #include <linux/module.h>
 #include <linux/rhashtable.h>
 #include <linux/tc_act/tc_csum.h>
+#include <linux/xrx500_dcdp.h>
 #include <linux/xrx500_pae.h>
 #include <net/dsa.h>
 #include <net/flow_offload.h>
 #include <net/pkt_cls.h>
+
+/* Implemented in xrx500_cbm_dcdp.h (included later in xrx500-cbm.c) */
+static bool xrx500_dcdp_find_netdev(struct net_device *ndev,
+				    struct xrx500_dcdp_port **out_port,
+				    xrx500_dcdp_get_subif_fn *out_get_subif);
 
 struct xrx500_pae_ft_entry {
 	unsigned long cookie;
@@ -30,6 +36,9 @@ struct xrx500_pae_ft_entry {
 	struct list_head flush_list;
 	struct rcu_head rcu;
 	u16 hw_idx;
+	u16 out_subif;
+	u8 in_ep;
+	u8 out_ep;
 };
 
 static const struct rhashtable_params xrx500_pae_ht_params = {
@@ -97,6 +106,53 @@ static void xrx500_pae_ft_flush_locked(void)
 	xrx500_pae_ft_flush_block_locked(NULL, true);
 }
 
+static void xrx500_pae_ft_flush_ep_subif(u8 ep_id, u16 subif_id, bool all_ep)
+{
+	struct xrx500_pae_ft_entry *entry, *tmp;
+	struct rhashtable_iter iter;
+	LIST_HEAD(doomed);
+	bool call_hw;
+
+	mutex_lock(&xrx500_pae_lock);
+	if (!xrx500_pae_ft_ready) {
+		mutex_unlock(&xrx500_pae_lock);
+		return;
+	}
+
+	rhashtable_walk_enter(&xrx500_pae_ft, &iter);
+	rhashtable_walk_start(&iter);
+	while ((entry = rhashtable_walk_next(&iter)) != NULL) {
+		if (IS_ERR(entry)) {
+			if (PTR_ERR(entry) != -EAGAIN)
+				break;
+			continue;
+		}
+		bool out_match = (entry->out_ep == ep_id) &&
+				 (all_ep || entry->out_subif == subif_id);
+		bool in_match = (entry->in_ep == ep_id);
+
+		if (!out_match && !in_match)
+			continue;
+		if (rhashtable_remove_fast(&xrx500_pae_ft, &entry->node,
+					   xrx500_pae_ht_params) == 0)
+			list_add_tail(&entry->flush_list, &doomed);
+	}
+	rhashtable_walk_stop(&iter);
+	rhashtable_walk_exit(&iter);
+
+	call_hw = xrx500_pae_ops && xrx500_pae_ops->flow_del &&
+		  try_module_get(xrx500_pae_ops->owner);
+	list_for_each_entry_safe(entry, tmp, &doomed, flush_list) {
+		list_del(&entry->flush_list);
+		if (call_hw)
+			xrx500_pae_ops->flow_del(xrx500_pae_ctx, entry->hw_idx);
+		kfree_rcu(entry, rcu);
+	}
+	if (call_hw)
+		module_put(xrx500_pae_ops->owner);
+	mutex_unlock(&xrx500_pae_lock);
+}
+
 int xrx500_cbm_register_pae_ops(const struct xrx500_pae_ops *ops, void *ctx)
 {
 	int err = 0;
@@ -140,32 +196,53 @@ void xrx500_cbm_unregister_pae_ops(void *ctx)
 }
 EXPORT_SYMBOL_GPL(xrx500_cbm_unregister_pae_ops);
 
-static int xrx500_pae_resolve_wired_port(struct net_device *dev,
-					 bool *is_wan, u8 *port)
+static int xrx500_pae_resolve_port(struct net_device *dev,
+				   bool *is_wan, bool *is_wlan, u8 *port,
+				   xrx500_dcdp_get_subif_fn *out_get_subif)
 {
-#if IS_ENABLED(CONFIG_NET_DSA)
-	struct xrx500_cbm *lan = READ_ONCE(xrx500_cbm_lan_priv);
-	struct xrx500_cbm *wan = READ_ONCE(xrx500_cbm_wan_priv);
-	struct net_device *conduit;
-	struct dsa_port *dp;
+	struct xrx500_dcdp_port *dcdp_port = NULL;
+	xrx500_dcdp_get_subif_fn get_subif = NULL;
+
+	if (is_wlan)
+		*is_wlan = false;
+	if (out_get_subif)
+		*out_get_subif = NULL;
 
 	if (!dev)
 		return -EOPNOTSUPP;
 
-	dp = dsa_port_from_netdev(dev);
-	if (IS_ERR(dp))
-		return -EOPNOTSUPP;
-
-	conduit = dsa_port_to_conduit(dp);
-	if (lan && conduit == lan->ndev && dp->index >= 2 && dp->index <= 5) {
+	if (xrx500_dcdp_find_netdev(dev, &dcdp_port, &get_subif)) {
 		*is_wan = false;
-		*port = dp->index;
+		if (is_wlan)
+			*is_wlan = true;
+		*port = (u8)dcdp_port->ep_id;
+		if (out_get_subif)
+			*out_get_subif = get_subif;
 		return 0;
 	}
-	if (wan && conduit == wan->ndev && dp->index == 15) {
-		*is_wan = true;
-		*port = 15;
-		return 0;
+
+#if IS_ENABLED(CONFIG_NET_DSA)
+	{
+		struct xrx500_cbm *lan = READ_ONCE(xrx500_cbm_lan_priv);
+		struct xrx500_cbm *wan = READ_ONCE(xrx500_cbm_wan_priv);
+		struct net_device *conduit;
+		struct dsa_port *dp;
+
+		dp = dsa_port_from_netdev(dev);
+		if (IS_ERR(dp))
+			return -EOPNOTSUPP;
+
+		conduit = dsa_port_to_conduit(dp);
+		if (lan && conduit == lan->ndev && dp->index >= 2 && dp->index <= 5) {
+			*is_wan = false;
+			*port = dp->index;
+			return 0;
+		}
+		if (wan && conduit == wan->ndev && dp->index == 15) {
+			*is_wan = true;
+			*port = 15;
+			return 0;
+		}
 	}
 #endif
 	return -EOPNOTSUPP;
@@ -224,6 +301,8 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 	const struct flow_action_entry *act;
 	struct net_device *idev = NULL, *odev = NULL;
 	bool in_is_wan = false, out_is_wan = false;
+	bool in_is_wlan = false, out_is_wlan = false;
+	xrx500_dcdp_get_subif_fn out_get_subif = NULL;
 	u8 in_port = 0, out_port = 0;
 	bool has_snat = false, has_dnat = false;
 	bool has_snat_ip = false, has_dnat_ip = false;
@@ -251,7 +330,7 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 	if (dissector->used_keys & ~allowed_keys)
 		return -EOPNOTSUPP;
 
-	/* Ingress interface must be a wired GSWIP DSA user port */
+	/* Ingress interface must be a wired GSWIP DSA user port or DCDP WLAN VAP */
 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
 		return -EOPNOTSUPP;
 	{
@@ -264,7 +343,8 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		idev = dev_get_by_index(net, match.key->ingress_ifindex);
 		if (!idev)
 			return -EOPNOTSUPP;
-		err = xrx500_pae_resolve_wired_port(idev, &in_is_wan, &in_port);
+		err = xrx500_pae_resolve_port(idev, &in_is_wan, &in_is_wlan,
+					      &in_port, NULL);
 		dev_put(idev);
 		if (err)
 			return err;
@@ -444,20 +524,30 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		}
 	}
 
-	/* Egress interface must also be a wired GSWIP DSA user port */
+	/* Egress interface must be a wired GSWIP DSA user port or DCDP WLAN VAP */
 	if (!odev)
 		return -EOPNOTSUPP;
-	err = xrx500_pae_resolve_wired_port(odev, &out_is_wan, &out_port);
+	err = xrx500_pae_resolve_port(odev, &out_is_wan, &out_is_wlan,
+				      &out_port, &out_get_subif);
 	if (err)
 		return err;
 
 	/* Reject hairpin out the same port or simultaneous SNAT+DNAT */
-	if ((in_is_wan == out_is_wan && in_port == out_port) ||
+	if ((in_is_wan == out_is_wan && in_is_wlan == out_is_wlan &&
+	     in_port == out_port) ||
 	    (has_snat && has_dnat))
 		return -EOPNOTSUPP;
 
 	if (!is_valid_ether_addr(pf.src_mac) || !is_valid_ether_addr(pf.dst_mac))
 		return -EINVAL;
+
+	if (out_is_wlan) {
+		if (!out_get_subif)
+			return -EOPNOTSUPP;
+		err = out_get_subif(odev, pf.dst_mac, &pf.dst_subif_id);
+		if (err)
+			return -EOPNOTSUPP;
+	}
 
 	pf.dst_port_map = BIT(out_port);
 	{
@@ -502,6 +592,9 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 	entry->cookie = f->cookie;
 	entry->block = bctx ? bctx->block : NULL;
 	entry->hw_idx = hw_idx;
+	entry->in_ep = in_port;
+	entry->out_ep = out_port;
+	entry->out_subif = pf.dst_subif_id;
 
 	err = rhashtable_insert_fast(&xrx500_pae_ft, &entry->node,
 				     xrx500_pae_ht_params);

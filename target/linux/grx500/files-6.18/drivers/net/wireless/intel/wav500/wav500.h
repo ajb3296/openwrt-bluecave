@@ -22,6 +22,7 @@
 #include <linux/interrupt.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
+#include <linux/xrx500_dcdp.h>
 #include <net/cfg80211.h>
 
 #include "wav500_regs.h"
@@ -224,9 +225,12 @@ struct wav500_priv {
 	struct mutex napi_lock;
 	u8 open_vifs;
 	void __iomem *bar0;
+	phys_addr_t bar0_phys;
 	resource_size_t bar0_len;
 	u8 radio_idx;		/* 0 = 2.4GHz (domain 0), 1 = 5GHz (domain 1) */
 	bool is_5ghz;
+	bool dc_enabled;
+	struct xrx500_dcdp_port *dcdp_port;
 	u16 chip_id;
 	u8 hw_type;
 	u8 hw_rev;
@@ -411,6 +415,16 @@ static inline void wav500_w32(struct wav500_priv *priv, u32 reg, u32 val)
 	writel(val, priv->bar0 + reg);
 }
 
+static inline bool wav500_dc_active(const struct wav500_priv *priv)
+{
+	return priv->dcdp_port && READ_ONCE(priv->dcdp_port->active);
+}
+
+static inline u32 wav500_dp_irq_bits(const struct wav500_priv *priv)
+{
+	return wav500_dc_active(priv) ? 0x0cU : 0x0fU;
+}
+
 /* wav500_ipc.c */
 int wav500_chi_parse(struct wav500_priv *priv);
 void wav500_ipc_poll_rx(struct wav500_priv *priv);
@@ -480,6 +494,8 @@ int wav500_boot_fw(struct wav500_priv *priv);
 
 /* wav500_dma.c */
 int wav500_dma_init_rings(struct wav500_priv *priv);
+void wav500_dcdp_bind_vif(struct wav500_vif *vif);
+void wav500_dcdp_unbind_vif(struct wav500_vif *vif);
 void wav500_dma_stop_watchdog(struct wav500_priv *priv);
 void wav500_dma_cleanup_rings(struct wav500_priv *priv);
 void wav500_dma_enable_irqs(struct wav500_priv *priv);

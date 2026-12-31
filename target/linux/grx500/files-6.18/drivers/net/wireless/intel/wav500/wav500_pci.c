@@ -18,9 +18,19 @@
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/thermal.h>
+#include <linux/xrx500_dcdp.h>
 #include <net/cfg80211.h>
 
 #include "wav500.h"
+
+/* DirectConnect (DC_MODE_0) hardware offload bitmask:
+ *   bit 0 (1): 2.4 GHz radio (EP 9 / DQM24 / DMA1TX ch 8 / UMT1)
+ *   bit 1 (2): 5 GHz radio   (EP 8 / DQM4  / DMA1TX ch 7 / UMT0)
+ *   0 = legacy host rings, 2 = 5GHz DC only, 3 = both radios DC
+ */
+static unsigned int dc_mode = 3;
+module_param(dc_mode, uint, 0444);
+MODULE_PARM_DESC(dc_mode, "DirectConnect DC_MODE_0 bitmask (0=off, 1=2.4G, 2=5G, 3=both; default=3)");
 
 struct wav500_fw_region {
 	const char *filename;
@@ -82,7 +92,7 @@ static irqreturn_t wav500_irq_handler(int irq, void *data)
 	}
 
 	/* Mask data-path ring IRQs until NAPI poll drains & clears them */
-	if (stat & 0x0f) {
+	if (stat & wav500_dp_irq_bits(priv)) {
 		spin_lock_irqsave(&priv->irq_mask_lock, flags);
 		if (priv->dp_irq_enabled) {
 			wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
@@ -178,19 +188,23 @@ static int wav500_load_fw_regions(struct wav500_priv *priv)
 
 	for (idx = 0; idx < count; idx++) {
 		const struct wav500_fw_region *r = &table[idx];
+		const char *filename = r->filename;
 		const struct firmware *fw;
 		const __le32 *src;
 		u32 words, i;
 
-		ret = request_firmware(&fw, r->filename, dev);
+		if (priv->dc_enabled && r->bar0_off == WAV500_HOST_IF_OFF)
+			filename = "wav500/host_interface_gen5b_dc_mode0.bin";
+
+		ret = request_firmware(&fw, filename, dev);
 		if (ret) {
 			dev_err(dev, "missing firmware '%s' (%d)\n",
-				r->filename, ret);
+				filename, ret);
 			return ret;
 		}
 		if (fw->size == 0 || fw->size > r->max_size || (fw->size & 3)) {
 			dev_err(dev, "invalid size %zu for '%s' (max %u)\n",
-				fw->size, r->filename, r->max_size);
+				fw->size, filename, r->max_size);
 			release_firmware(fw);
 			return -EINVAL;
 		}
@@ -202,7 +216,7 @@ static int wav500_load_fw_regions(struct wav500_priv *priv)
 		wmb();
 
 		dev_info(dev, "loaded '%s' (%zu B) -> BAR0+0x%06x\n",
-			 r->filename, fw->size, r->bar0_off);
+			 filename, fw->size, r->bar0_off);
 		release_firmware(fw);
 	}
 	return 0;
@@ -686,12 +700,52 @@ static ssize_t temp_raw_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(temp_raw);
 
+static ssize_t dc_diag_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct wav500_priv *priv = pci_get_drvdata(to_pci_dev(dev));
+	int len = 0;
+
+	wiphy_lock(priv->wiphy);
+	mutex_lock(&priv->fw_boot_lock);
+	len += sysfs_emit_at(buf, len,
+			     "dc_enabled=%u dc_active=%u radio=%u (%s) bar0_phys=0x%llx rx_db=0x%x tx_db=0x%x irq_cnt=%u irq_mask=0x%08x\n",
+			     priv->dc_enabled ? 1 : 0,
+			     wav500_dc_active(priv) ? 1 : 0,
+			     priv->radio_idx,
+			     priv->is_5ghz ? "5GHz" : "2.4GHz",
+			     (unsigned long long)priv->bar0_phys,
+			     priv->rx_ring.doorbell_off,
+			     priv->tx_ring.doorbell_off,
+			     READ_ONCE(priv->irq_count),
+			     wav500_r32(priv, WAV500_IRQ_MASK));
+	if (priv->dcdp_port) {
+		u32 d[16];
+
+		xrx500_dcdp_debug_info(priv->dcdp_port, d);
+		len += sysfs_emit_at(buf, len,
+				     "dqm: cfg=0x%08x dqpc=%u dptr=0x%08x bprc=%u dma_cdba=0x%08x\n"
+				     "sw_dp: tx_pkts=%u tx_drops=%u rx_slow=%u\n"
+				     "umt_hw: gctrl=0x%08x mux=0x%08x dst=0x%08x msg0=%u\n"
+				     "umt_sw: dq_idx=%u writes=%u total_pkts=%u last_dqpc=%u\n",
+				     d[0], d[1], d[2], d[3], d[4],
+				     d[5], d[6], d[7],
+				     d[8], d[9], d[10], d[11],
+				     d[12], d[13], d[14], d[15]);
+	}
+	mutex_unlock(&priv->fw_boot_lock);
+	wiphy_unlock(priv->wiphy);
+	return len;
+}
+static DEVICE_ATTR_RO(dc_diag);
+
 static struct attribute *wav500_attrs[] = {
 	&dev_attr_fw_boot.attr,
 	&dev_attr_test_ap.attr,
 	&dev_attr_coc_enable.attr,
 	&dev_attr_coc_state.attr,
 	&dev_attr_temp_raw.attr,
+	&dev_attr_dc_diag.attr,
 	NULL,
 };
 
@@ -897,9 +951,11 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	priv->pdev = pdev;
 	priv->wiphy = wiphy;
 	priv->bar0 = pcim_iomap_table(pdev)[0];
+	priv->bar0_phys = pci_resource_start(pdev, 0);
 	priv->bar0_len = pci_resource_len(pdev, 0);
 	priv->radio_idx = pci_domain_nr(pdev->bus) ? 1 : 0;
 	priv->is_5ghz = (priv->radio_idx == 1);
+	priv->dc_enabled = !!(dc_mode & (priv->is_5ghz ? BIT(1) : BIT(0)));
 	spin_lock_init(&priv->ring_lock);
 	spin_lock_init(&priv->ind_lock);
 	spin_lock_init(&priv->irq_mask_lock);
@@ -943,8 +999,9 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	}
 
 	dev_info(&pdev->dev,
-		 "WAV500 gen5b (%s) probed: BAR0=%pR chip_id=0x%04x (raw=0x%08x) prog_ver=0x%08x irq=%d (%s)\n",
+		 "WAV500 gen5b (%s, dc=%u) probed: BAR0=%pR chip_id=0x%04x (raw=0x%08x) prog_ver=0x%08x irq=%d (%s)\n",
 		 priv->is_5ghz ? "5GHz" : "2.4GHz",
+		 priv->dc_enabled ? 1 : 0,
 		 &pdev->resource[0], priv->chip_id, chip_raw, prog_ver,
 		 priv->irq, pdev->msi_enabled ? "MSI" : "INTx");
 

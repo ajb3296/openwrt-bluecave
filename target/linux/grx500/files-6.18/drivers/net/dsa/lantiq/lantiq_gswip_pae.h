@@ -125,6 +125,7 @@ struct gswip_pae_node {
 	u16 src_port;
 	u16 dst_port;
 	u16 dst_port_map;
+	u16 dst_subif_id;
 	u32 last_bytes;
 	u64 pending_bytes;
 	u64 total_bytes;
@@ -1009,6 +1010,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 	new_n->src_port = old_n->src_port;
 	new_n->dst_port = old_n->dst_port;
 	new_n->dst_port_map = old_n->dst_port_map;
+	new_n->dst_subif_id = old_n->dst_subif_id;
 	new_n->last_bytes = old_n->last_bytes;
 	new_n->pending_bytes = old_n->pending_bytes;
 	new_n->total_bytes = old_n->total_bytes;
@@ -1260,7 +1262,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 	op.key[5] = pae->nodes[slot].hw_next;
 
 	op.val[0] = flow->dst_port_map;
-	op.val[1] = 0; /* DstSubIfId = 0 for wired */
+	op.val[1] = (flow->dst_subif_id & 0x1FFFU) << 3; /* DstSubIfId (0 for wired) */
 	op.val[2] = nat_ip_idx & 0x7FF;
 	op.val[3] = (flow->nat_mode == XRX500_PAE_MODE_NAPT) ? flow->nat_port : 0;
 	op.val[4] = (mtu_idx & 0x7) | ((src_mac_idx & 0xFF) << 8);
@@ -1399,6 +1401,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		n->src_port = flow->src_port;
 		n->dst_port = flow->dst_port;
 		n->dst_port_map = flow->dst_port_map;
+		n->dst_subif_id = flow->dst_subif_id;
 		n->last_bytes = 0;
 		n->pending_bytes = 0;
 		n->total_bytes = 0;
