@@ -1,0 +1,259 @@
+From: An Jaebeom <ajb8533296@gmail.com>
+Subject: [PATCH] net: ethernet: lantiq: cbm: use chiptop syscon, align physical pool base, and unwind probe errors
+
+1. cbm_hw_init(): access chiptop (0x16080000) via
+   syscon_regmap_lookup_by_compatible("intel,grx500-chiptop") so
+   IFMUX_CFG (0x120) RMWs are serialized with phy-intel-grx500-pcie.c
+   (keeping an ioremap fallback for legacy DTBs).
+2. cbm_buf.c: check IS_ERR_OR_NULL() on devm_memremap() (which returns
+   ERR_PTR on failure) and align the physical rmem->base address (what
+   FSQM/DMA hardware indexes) rather than the virtual address.
+3. cbm_xrx500_probe(): propagate hdma_port_enable() and
+   cbm_eqm_rx_chan_open() failures instead of continuing with broken DMA,
+   and stop/free opened EQM RX channels on devm_of_platform_populate()
+   failure.
+
+Signed-off-by: An Jaebeom <ajb8533296@gmail.com>
+---
+diff --git a/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c b/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
+index d9b07f1bf..8c5f2645a 100644
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm.c
+@@ -25,6 +25,8 @@
+ #include <linux/interrupt.h>
+ #include <linux/bits.h>
+ #include <linux/cpumask.h>
++#include <linux/mfd/syscon.h>
++#include <linux/regmap.h>
+ #include <asm/io.h>
+ #include <asm/page.h>
+ 
+@@ -158,17 +160,27 @@ int cbm_hw_init(struct platform_device *pdev)
+ 	 * cleared as the vendor's own chiptop setup does.
+ 	 */
+ 	{
+-		void __iomem *ct = ioremap(0x16080000, 0x200);
+-
+-		if (ct) {
+-			u32 pre;
+-
+-			__raw_writel(0x0000c221, ct + 0x4C);
+-			pre = __raw_readl(ct + 0x120);
+-			__raw_writel(pre & ~(BIT(22) | BIT(18)), ct + 0x120);
+-			iounmap(ct);
++		struct regmap *chiptop;
++
++		chiptop = syscon_regmap_lookup_by_compatible("intel,grx500-chiptop");
++		if (!IS_ERR(chiptop)) {
++			regmap_write(chiptop, 0x4C, 0x0000c221);
++			regmap_update_bits(chiptop, 0x120,
++					   BIT(22) | BIT(18), 0);
++			pr_info("cbm: chiptop parity applied via syscon (ipt_endian, ifmux)\n");
++		} else {
++			void __iomem *ct = ioremap(0x16080000, 0x200);
++
++			if (ct) {
++				u32 pre;
++
++				__raw_writel(0x0000c221, ct + 0x4C);
++				pre = __raw_readl(ct + 0x120);
++				__raw_writel(pre & ~(BIT(22) | BIT(18)), ct + 0x120);
++				iounmap(ct);
++			}
++			pr_info("cbm: chiptop parity applied (ipt_endian, ifmux)\n");
+ 		}
+-		pr_info("cbm: chiptop parity applied (ipt_endian, ifmux)\n");
+ 	}
+ 
+ 	(void)pdev;
+@@ -605,47 +617,80 @@ static int cbm_xrx500_probe(struct platform_device *pdev)
+ 	dqm_intr_ctrl(0);
+ 
+ 	{
++		static const struct {
++			int chan;
++			int port;
++			u32 buf_type;
++		} cbm_eqm_rx_chans[] = {
++			{ DMA2RX_CBMP5_CLASS14, 5, CBM_PORT_F_STANDARD_BUF },
++			{ DMA2RX_CBMP6_CLASS15, 6, CBM_PORT_F_STANDARD_BUF },
++			{ DMA2RX_CBMP5_CLASS30_JUMBO, 5, CBM_PORT_F_JUMBO_BUF },
++			{ DMA2RX_CBMP6_CLASS31_JUMBO, 6, CBM_PORT_F_JUMBO_BUF },
++			{ DMA1RX_TMU_CLASS0, 7, CBM_PORT_F_STANDARD_BUF },
++			{ DMA1RX_CBM_P8_CLASS5, 8, CBM_PORT_F_STANDARD_BUF },
++			{ DMA1RX_CBM_P7_CLASS6_JUMBO, 7, CBM_PORT_F_JUMBO_BUF },
++			{ DMA1RX_CBM_P8_CLASS11_JUMBO, 8, CBM_PORT_F_JUMBO_BUF },
++		};
+ 		u32 dp_ports[CBM_MAX_DP_PORTS];
+ 		int n = cbm_dt_dp_ports(dp_ports, ARRAY_SIZE(dp_ports));
+-		int i;
++		int i, eqm_opened;
+ 
+ 		for (i = 0; i < n; i++) {
+ 			struct cbm_dp_egress_res res;
+ 			int hret;
+ 
+-			if (cbm_dp_egress_res_get(dp_ports[i], &res))
+-				continue;
++			hret = cbm_dp_egress_res_get(dp_ports[i], &res);
++			if (hret) {
++				dev_err(dev, "cbm: egress res lookup failed for dp %u: %d\n",
++					dp_ports[i], hret);
++				ret = hret;
++				goto err_clk;
++			}
+ 
+ 			hret = hdma_port_enable((int)res.deq_port);
+-			if (hret)
+-				dev_warn(dev, "cbm: probe-time hdma_port_enable(%u) = %d\n",
+-					 res.deq_port, hret);
+-			else
+-				pr_info("cbm: DMA%uTX ch%u opened at probe-end for deq %u (AVM order)\n",
+-					res.dma_ctrl, res.dma_chan, res.deq_port);
++			if (hret) {
++				dev_err(dev, "cbm: probe-time hdma_port_enable(%u) failed: %d\n",
++					res.deq_port, hret);
++				ret = hret;
++				goto err_clk;
++			}
++			pr_info("cbm: DMA%uTX ch%u opened at probe-end for deq %u (AVM order)\n",
++				res.dma_ctrl, res.dma_chan, res.deq_port);
+ 		}
+-	}
+-
+-	cbm_eqm_rx_chan_open(DMA2RX_CBMP5_CLASS14, 5, CBM_PORT_F_STANDARD_BUF);
+-	cbm_eqm_rx_chan_open(DMA2RX_CBMP6_CLASS15, 6, CBM_PORT_F_STANDARD_BUF);
+-	cbm_eqm_rx_chan_open(DMA2RX_CBMP5_CLASS30_JUMBO, 5, CBM_PORT_F_JUMBO_BUF);
+-	cbm_eqm_rx_chan_open(DMA2RX_CBMP6_CLASS31_JUMBO, 6, CBM_PORT_F_JUMBO_BUF);
+ 
+-	cbm_eqm_rx_chan_open(DMA1RX_TMU_CLASS0, 7, CBM_PORT_F_STANDARD_BUF);
+-	cbm_eqm_rx_chan_open(DMA1RX_CBM_P8_CLASS5, 8, CBM_PORT_F_STANDARD_BUF);
++		for (eqm_opened = 0; eqm_opened < ARRAY_SIZE(cbm_eqm_rx_chans); eqm_opened++) {
++			ret = cbm_eqm_rx_chan_open(cbm_eqm_rx_chans[eqm_opened].chan,
++						   cbm_eqm_rx_chans[eqm_opened].port,
++						   cbm_eqm_rx_chans[eqm_opened].buf_type);
++			if (ret) {
++				while (--eqm_opened >= 0) {
++					u32 chan = (u32)cbm_eqm_rx_chans[eqm_opened].chan;
++
++					if (ltq_dma_chan_off(chan) && ltq_dma_chan_reset(chan))
++						continue;
++					ltq_free_dma(chan);
++				}
++				goto err_clk;
++			}
++		}
+ 
+-	cbm_eqm_rx_chan_open(DMA1RX_CBM_P7_CLASS6_JUMBO, 7, CBM_PORT_F_JUMBO_BUF);
+-	cbm_eqm_rx_chan_open(DMA1RX_CBM_P8_CLASS11_JUMBO, 8, CBM_PORT_F_JUMBO_BUF);
++		/*
++		 * A processor's end of a switch macro's datapath owns no window of its
++		 * own and is described as a child of this node, so the children get
++		 * their devices once the manager is up.
++		 */
++		ret = devm_of_platform_populate(dev);
++		if (ret) {
++			dev_err(dev, "cbm: cannot populate the conduits: %d\n", ret);
++			while (--eqm_opened >= 0) {
++				u32 chan = (u32)cbm_eqm_rx_chans[eqm_opened].chan;
+ 
+-	/*
+-	 * A processor's end of a switch macro's datapath owns no window of its
+-	 * own and is described as a child of this node, so the children get
+-	 * their devices once the manager is up.
+-	 */
+-	ret = devm_of_platform_populate(dev);
+-	if (ret) {
+-		dev_err(dev, "cbm: cannot populate the conduits: %d\n", ret);
+-		goto err_clk;
++				if (ltq_dma_chan_off(chan) && ltq_dma_chan_reset(chan))
++					continue;
++				ltq_free_dma(chan);
++			}
++			goto err_clk;
++		}
+ 	}
+ 
+ 	dev_info(dev,
+diff --git a/drivers/net/ethernet/lantiq/cqm/grx500/cbm_buf.c b/drivers/net/ethernet/lantiq/cqm/grx500/cbm_buf.c
+index 3c552a969..16b666d70 100644
+--- a/drivers/net/ethernet/lantiq/cqm/grx500/cbm_buf.c
++++ b/drivers/net/ethernet/lantiq/cqm/grx500/cbm_buf.c
+@@ -100,32 +100,6 @@ struct cbm_buff g_cbm_buff = {
+ };
+ EXPORT_SYMBOL_GPL(g_cbm_buff);
+ 
+-/*
+- * buf_addr_adjust - round a raw allocator return up to the frame-size
+- * alignment.
+- *
+- * The contract is unchanged — only the dead-code marker dropped.
+- */
+-static void *buf_addr_adjust(void *raw, u32 frm_size)
+-{
+-	uintptr_t a = (uintptr_t)raw;
+-	uintptr_t fs;
+-
+-	if (!frm_size)
+-		return raw;
+-
+-	fs = (uintptr_t)frm_size;
+-	if ((a % fs) == 0)
+-		return raw;
+-
+-	/* Otherwise align UP to the next frm_size multiple. Generic
+-	 * arithmetic (no power-of-two mask shortcut) keeps the carve
+-	 * allocator correct even if frm_size is not a power of two.
+-	 */
+-	a = a + (fs - (a % fs));
+-	return (void *)a;
+-}
+-
+ /*
+  * carve_pool_build_freelist — populate @pool->free_head with frm_num
+  * frm_size-aligned chunks reachable via embedded next pointers.
+@@ -223,25 +197,35 @@ static int carve_pool_init_one(struct device *dev,
+ 
+ 	/* (4) Establish a kernel-virtual mapping. devm-managed. */
+ 	virt = devm_memremap(dev, rmem->base, rmem->size, MEMREMAP_WB);
+-	if (!virt) {
++	if (IS_ERR_OR_NULL(virt)) {
+ 		dev_err(dev,
+ 			"cbm: %s: devm_memremap(phys=%pa size=%pa) failed\n",
+ 			pool->name, &rmem->base, &rmem->size);
+-		return -ENOMEM;
++		return IS_ERR(virt) ? PTR_ERR(virt) : -ENOMEM;
+ 	}
+ 
+ 	/*
+-	 * Compute the same shift on both the kernel-virt pointer and the
+-	 * physical address so the two stay in lockstep.
++	 * Align the physical base address (what FSQM/DMA hardware indexes) to
++	 * frm_size using generic arithmetic (frm_size may not be power-of-two)
++	 * and advance virt by the same offset.
+ 	 */
+-	aligned_virt = buf_addr_adjust(virt, frm_size);
+-	aligned_phys = rmem->base +
+-		       ((phys_addr_t)((u8 *)aligned_virt - (u8 *)virt));
++	{
++		phys_addr_t rem = rmem->base % (phys_addr_t)frm_size;
++
++		aligned_phys = rem ? rmem->base + ((phys_addr_t)frm_size - rem)
++				   : rmem->base;
++	}
++	if (aligned_phys - rmem->base >= rmem->size) {
++		dev_err(dev,
++			"cbm: %s: physical alignment shift exceeds region size %pa\n",
++			pool->name, &rmem->size);
++		return -EINVAL;
++	}
++	aligned_virt = (u8 *)virt + (size_t)(aligned_phys - rmem->base);
+ 
+ 	/* (7) Frame count after alignment. */
+ 	pool->phys_base = aligned_phys;
+-	pool->size      = rmem->size -
+-			  (size_t)((u8 *)aligned_virt - (u8 *)virt);
++	pool->size      = rmem->size - (size_t)(aligned_phys - rmem->base);
+ 	pool->virt_base = aligned_virt;
+ 	pool->frm_size  = frm_size;
+ 	pool->frm_num   = pool->size / frm_size;
