@@ -1,0 +1,23 @@
+From: An Jaebeom <ajb8533296@gmail.com>
+Subject: [PATCH] MIPS: mm: guard arch_dma_set_uncached() against address wrap-around
+
+On 32-bit MIPS, pa + size can overflow if size is large, and addresses
+below PHYS_OFFSET are outside the KSEG1 DRAM alias window. Check bounds
+with subtraction instead of addition.
+
+Signed-off-by: An Jaebeom <ajb8533296@gmail.com>
+---
+diff --git a/arch/mips/mm/dma-noncoherent.c b/arch/mips/mm/dma-noncoherent.c
+index 1d9a05e43..ff32c4be4 100644
+--- a/arch/mips/mm/dma-noncoherent.c
++++ b/arch/mips/mm/dma-noncoherent.c
+@@ -69,7 +69,8 @@ void *arch_dma_set_uncached(void *addr, size_t size)
+ 	unsigned long pa = __pa(addr);
+ 
+ 	if (IS_ENABLED(CONFIG_INTEL_MIPS) &&
+-	    pa + size > INTEL_MIPS_UNCAC_DRAM_LIMIT) {
++	    (pa < PHYS_OFFSET || pa >= INTEL_MIPS_UNCAC_DRAM_LIMIT ||
++	     size > INTEL_MIPS_UNCAC_DRAM_LIMIT - pa)) {
+ 		/*
+ 		 * Say so. dma_direct_alloc() discards this errno and hands
+ 		 * the caller a plain NULL, so a refusal reads as ordinary
