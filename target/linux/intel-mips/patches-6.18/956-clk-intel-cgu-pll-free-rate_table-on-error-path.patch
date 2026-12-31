@@ -1,0 +1,22 @@
+From: An Jaebeom <ajb8533296@gmail.com>
+Subject: [PATCH] clk: intel: cgu-pll: free rate_table on clk_hw_register() failure
+
+If clk_hw_register() fails in intel_clk_register_pll(), the kmemdup()'d
+pll->rate_table is leaked because err_free_pll only frees pll.
+
+Free pll->rate_table before freeing pll.
+
+Signed-off-by: An Jaebeom <ajb8533296@gmail.com>
+---
+diff --git a/drivers/clk/intel/clk-cgu-pll.c b/drivers/clk/intel/clk-cgu-pll.c
+index fa9552753..9edd30964 100644
+--- a/drivers/clk/intel/clk-cgu-pll.c
++++ b/drivers/clk/intel/clk-cgu-pll.c
+@@ -140,6 +140,7 @@ static struct clk_hw
+ 	return hw;
+ 
+ err_free_pll:
++	kfree(pll->rate_table);
+ 	kfree(pll);
+ 	return ERR_PTR(ret);
+ }
