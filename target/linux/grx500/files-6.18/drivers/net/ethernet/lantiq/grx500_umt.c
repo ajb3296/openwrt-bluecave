@@ -579,8 +579,12 @@ static void xrx500_umt_cleanup_mcpy_dma(struct xrx500_umt_ctx *ctx)
 	for (pid = 0; pid < GRX500_MCPY_PORTS_NUM; pid++) {
 		if (!(ctx->mcpy_port_map & BIT(pid)))
 			continue;
-		ltq_dma_chan_off(ctx->mcpy_rx_ch[pid]);
-		ltq_dma_chan_off(ctx->mcpy_tx_ch[pid]);
+		if (ltq_dma_chan_off(ctx->mcpy_rx_ch[pid]))
+			ltq_dma_chan_reset(ctx->mcpy_rx_ch[pid]);
+		if (ltq_dma_chan_off(ctx->mcpy_tx_ch[pid]))
+			ltq_dma_chan_reset(ctx->mcpy_tx_ch[pid]);
+		ltq_dma_chan_desc_clear(ctx->mcpy_rx_ch[pid]);
+		ltq_dma_chan_desc_clear(ctx->mcpy_tx_ch[pid]);
 		ltq_free_dma(ctx->mcpy_rx_ch[pid]);
 		ltq_free_dma(ctx->mcpy_tx_ch[pid]);
 	}
@@ -616,26 +620,33 @@ static int xrx500_umt_init_mcpy_dma(struct xrx500_umt_ctx *ctx)
 
 		ret = ltq_request_dma(tx_ch, "mcpy-tx");
 		if (ret) {
+			ltq_dma_chan_desc_clear(rx_ch);
 			ltq_free_dma(rx_ch);
 			goto err_cleanup;
 		}
 		ret = ltq_dma_chan_desc_cfg(tx_ch, (dma_addr_t)tch_dbase, 2);
 		if (ret) {
 			ltq_free_dma(tx_ch);
+			ltq_dma_chan_desc_clear(rx_ch);
 			ltq_free_dma(rx_ch);
 			goto err_cleanup;
 		}
 
 		ret = ltq_dma_chan_on(rx_ch);
 		if (ret) {
+			ltq_dma_chan_desc_clear(tx_ch);
 			ltq_free_dma(tx_ch);
+			ltq_dma_chan_desc_clear(rx_ch);
 			ltq_free_dma(rx_ch);
 			goto err_cleanup;
 		}
 		ret = ltq_dma_chan_on(tx_ch);
 		if (ret) {
-			ltq_dma_chan_off(rx_ch);
+			if (ltq_dma_chan_off(rx_ch))
+				ltq_dma_chan_reset(rx_ch);
+			ltq_dma_chan_desc_clear(tx_ch);
 			ltq_free_dma(tx_ch);
+			ltq_dma_chan_desc_clear(rx_ch);
 			ltq_free_dma(rx_ch);
 			goto err_cleanup;
 		}

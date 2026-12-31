@@ -1517,12 +1517,16 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 	pae->stat_dels++;
 
 	/* Step 1: Invalidate entry in HW first while preserving hw_next link */
-	op.table = GSWIP_PAE_TBL_SESSION;
-	op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
-	op.index = idx;
-	op.valid = false;
-	op.key[5] = n->hw_next;
-	err = gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+	if (!pae->ready) {
+		err = -EIO;
+	} else {
+		op.table = GSWIP_PAE_TBL_SESSION;
+		op.opmod = GSWIP_PAE_RTBL_CTRL_OPMOD_ADWR;
+		op.index = idx;
+		op.valid = false;
+		op.key[5] = n->hw_next;
+		err = gswip_pae_rtbl_write(pae->priv, &op, 6, 13);
+	}
 	if (err) {
 		/*
 		 * HW may still hold a live session in this slot referencing its

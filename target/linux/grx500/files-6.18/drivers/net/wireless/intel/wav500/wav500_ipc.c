@@ -477,7 +477,7 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 			    void *rsp, size_t rsp_len, unsigned int timeout_ms)
 {
 	struct wav500_chi *chi = &priv->chi;
-	u8 aligned_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
+	u8 *aligned_buf = priv->man_req_aligned_buf;
 	u32 slot_off, ring_word;
 	u16 slot_idx;
 	unsigned long deadline, flags;
@@ -585,13 +585,15 @@ int wav500_ipc_send_man_req(struct wav500_priv *priv, u16 msg_id, u8 vap_idx,
 	wav500_w32(priv, slot_off + 0x08, 0);
 	wav500_w32(priv, slot_off + 0x0c, 0);
 
-	/* Write 32-bit aligned LE payload and scrub stack copy immediately */
-	memset(aligned_buf, 0, sizeof(aligned_buf));
+	/* Write 32-bit aligned LE payload and scrub buffer immediately
+	 * (serialized exclusively by priv->man_lock).
+	 */
+	memset(aligned_buf, 0, WAV500_MAN_REQ_PAYLOAD_MAX);
 	if (req && req_len)
 		memcpy(aligned_buf, req, req_len);
 	wav500_shram_write_bytes(priv, slot_off + WAV500_MAN_REQ_HDR_SIZE,
 				 aligned_buf, ALIGN(max_t(size_t, req_len, 4), 4));
-	memzero_explicit(aligned_buf, sizeof(aligned_buf));
+	memzero_explicit(aligned_buf, WAV500_MAN_REQ_PAYLOAD_MAX);
 
 	spin_lock_irqsave(&priv->ind_lock, flags);
 	if (!priv->ipc_ready || priv->removing) {

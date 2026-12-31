@@ -11,6 +11,7 @@
 #include <linux/clk-provider.h>
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/regmap.h>
@@ -42,6 +43,7 @@ struct grx500_cpu_clk {
 	struct clk_hw hw;
 	struct regmap *cgu_map;
 	void __iomem *reg;
+	struct mutex set_lock;
 	spinlock_t lock;
 };
 
@@ -141,15 +143,23 @@ static int grx500_cpu_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 	if (c->cgu_map) {
 		int ret;
 
+		mutex_lock(&c->set_lock);
 		ret = regmap_read(c->cgu_map, GRX500_PLL0A_CFG1, &val);
-		if (ret)
+		if (ret) {
+			mutex_unlock(&c->set_lock);
 			return ret;
-		if (val & GRX500_CPU_MUX_BIT)
+		}
+		if (val & GRX500_CPU_MUX_BIT) {
+			mutex_unlock(&c->set_lock);
 			return -EOPNOTSUPP;
+		}
 		ret = regmap_update_bits(c->cgu_map, GRX500_PLL0A_CFG1, mask, bits);
-		if (ret)
+		if (ret) {
+			mutex_unlock(&c->set_lock);
 			return ret;
+		}
 		(void)grx500_pll0a_read(c, &val);
+		mutex_unlock(&c->set_lock);
 		return 0;
 	}
 
@@ -187,6 +197,7 @@ static void __init grx500_cpu_clk_init(struct device_node *np)
 
 	c->cgu_map = syscon_regmap_lookup_by_compatible("intel,grx500-cgu");
 	if (IS_ERR(c->cgu_map)) {
+		/* Legacy fallback for DTBs lacking an intel,grx500-cgu syscon */
 		c->cgu_map = NULL;
 		c->reg = of_iomap(np, 0);
 		if (!c->reg) {
@@ -195,6 +206,7 @@ static void __init grx500_cpu_clk_init(struct device_node *np)
 		}
 	}
 
+	mutex_init(&c->set_lock);
 	spin_lock_init(&c->lock);
 	init.name = np->name;
 	init.ops = &grx500_cpu_clk_ops;

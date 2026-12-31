@@ -24,8 +24,16 @@ mkdir -p /var/lock 2>/dev/null
 			;;
 	esac
 
-	if [ "$(uci -q get network.@globals[0].packet_steering)" = "0" ]; then
+	steering="$(uci -q get network.@globals[0].packet_steering)"
+	flows="$(uci -q get network.@globals[0].steering_flows)"
+	case "$flows" in
+		''|*[!0-9]*) flows=0 ;;
+	esac
+
+	if [ "$steering" = "0" ]; then
 		mask=0
+	elif [ "$steering" = "2" ]; then
+		mask=f
 	else
 		pdev="$(readlink -f "/sys/class/net/$INTERFACE/device" 2>/dev/null)"
 		case "$pdev" in
@@ -44,5 +52,30 @@ mkdir -p /var/lock 2>/dev/null
 	for q in /sys/class/net/"$INTERFACE"/queues/rx-*; do
 		[ -e "$q/rps_cpus" ] || continue
 		echo "$mask" > "$q/rps_cpus" 2>/dev/null
+		if [ -e "$q/rps_flow_cnt" ]; then
+			if [ "$steering" = "0" ] || [ "$flows" -le 0 ]; then
+				echo 0 > "$q/rps_flow_cnt" 2>/dev/null
+			else
+				echo "$flows" > "$q/rps_flow_cnt" 2>/dev/null
+			fi
+		fi
 	done
+
+	if [ -w /proc/sys/net/core/rps_sock_flow_entries ]; then
+		sock_flows=0
+		if [ "$steering" != "0" ] && [ "$flows" -gt 0 ]; then
+			for q in /sys/class/net/*/queues/rx-*; do
+				[ -e "$q/rps_flow_cnt" ] || continue
+				dev=${q#/sys/class/net/}
+				dev=${dev%%/*}
+				[ "$dev" = "lo" ] && continue
+				cnt="$(cat "$q/rps_flow_cnt" 2>/dev/null)"
+				case "$cnt" in
+					''|*[!0-9]*) cnt=0 ;;
+				esac
+				sock_flows=$((sock_flows + cnt))
+			done
+		fi
+		echo "$sock_flows" > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null
+	fi
 ) 9>/var/lock/grx500-rps.lock

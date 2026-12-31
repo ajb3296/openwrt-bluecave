@@ -315,7 +315,7 @@ platform_do_upgrade() {
 
 		CI_UBIPART="system_sw"
 
-		if [ -n "$UPGRADE_OPT_USE_CURR_PART" ]; then
+		if [ "${USE_CURR_PART:-0}" = "1" ] || [ -n "$UPGRADE_OPT_USE_CURR_PART" ]; then
 			echo "Unsupported option -s (use_curr_part): ASUS Blue Cave always flashes the inactive A/B bank to protect the running firmware"
 			nand_do_upgrade_failed
 		fi

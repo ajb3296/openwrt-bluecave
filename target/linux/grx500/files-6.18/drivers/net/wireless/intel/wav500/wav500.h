@@ -401,6 +401,7 @@ struct wav500_priv {
 	u16 man_slot_msg_ids[WAV500_MAN_REQ_MAX_SLOTS][WAV500_MAN_SLOT_MAX_INFLIGHT];
 	unsigned long man_slot_quarantine_until[WAV500_MAN_REQ_MAX_SLOTS];
 	int man_err;
+	u8 man_req_aligned_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
 	u8 man_cfm_buf[WAV500_MAN_REQ_PAYLOAD_MAX];
 	u32 man_cfm_count;
 	u32 man_ind_count;
@@ -510,6 +511,7 @@ void wav500_dcdp_unbind_vif(struct wav500_vif *vif);
 void wav500_dcdp_teardown(struct wav500_priv *priv);
 void wav500_dma_start_watchdog(struct wav500_priv *priv);
 void wav500_dma_stop_watchdog(struct wav500_priv *priv);
+void wav500_dma_quiesce(struct wav500_priv *priv);
 void wav500_dma_cleanup_rings(struct wav500_priv *priv);
 void wav500_dma_enable_irqs(struct wav500_priv *priv);
 int wav500_napi_poll(struct napi_struct *napi, int budget);

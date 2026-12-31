@@ -205,6 +205,18 @@ static int grx500_thermal_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "failed to initialize thermal sensor\n");
 
+	ret = grx500_thermal_read_mc(priv, &temp_mc);
+	if (!ret) {
+		unsigned int abs_mc = (unsigned int)abs(temp_mc);
+
+		dev_info(dev, "GRX500 SoC thermal sensor ready (%s%u.%u C)\n",
+			 temp_mc < 0 ? "-" : "",
+			 abs_mc / 1000, (abs_mc % 1000) / 100);
+	} else {
+		dev_warn(dev, "GRX500 SoC thermal sensor initial read failed: %d\n",
+			 ret);
+	}
+
 	tz = devm_thermal_of_zone_register(dev, 0, priv, &grx500_thermal_ops);
 	if (IS_ERR(tz))
 		return dev_err_probe(dev, PTR_ERR(tz),
@@ -213,17 +225,6 @@ static int grx500_thermal_probe(struct platform_device *pdev)
 	ret = devm_thermal_add_hwmon_sysfs(dev, tz);
 	if (ret)
 		dev_warn(dev, "failed to add hwmon sysfs: %d\n", ret);
-
-	ret = grx500_thermal_read_mc(priv, &temp_mc);
-	if (!ret) {
-		unsigned int abs_mc = (unsigned int)abs(temp_mc);
-
-		dev_info(dev, "GRX500 SoC thermal sensor ready (%s%u.%u C)\n",
-			 temp_mc < 0 ? "-" : "",
-			 abs_mc / 1000, (abs_mc % 1000) / 100);
-	} else
-		dev_warn(dev, "GRX500 SoC thermal sensor initial read failed: %d\n",
-			 ret);
 
 	return 0;
 }

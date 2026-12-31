@@ -968,11 +968,9 @@ void wav500_dma_stop_watchdog(struct wav500_priv *priv)
 	}
 }
 
-void wav500_dma_cleanup_rings(struct wav500_priv *priv)
+void wav500_dma_quiesce(struct wav500_priv *priv)
 {
 	unsigned long flags;
-
-	wav500_dma_stop_watchdog(priv);
 
 	/* Serialize dp_irq_enabled=false & IRQ_MASK update against hardirq and
 	 * NAPI poll completion, then serialize dp_inited=false against TX/BSS-TX.
@@ -985,6 +983,7 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 
 	spin_lock_irqsave(&priv->tx_lock, flags);
 	WRITE_ONCE(priv->dp_inited, false);
+	priv->tx_ring.tx_pending_db = 0;
 	spin_unlock_irqrestore(&priv->tx_lock, flags);
 
 	spin_lock_bh(&priv->dp_lock);
@@ -998,7 +997,12 @@ void wav500_dma_cleanup_rings(struct wav500_priv *priv)
 	if (priv->napi_dev && priv->open_vifs > 0)
 		napi_synchronize(&priv->napi);
 	mutex_unlock(&priv->napi_lock);
+}
 
+void wav500_dma_cleanup_rings(struct wav500_priv *priv)
+{
+	wav500_dma_stop_watchdog(priv);
+	wav500_dma_quiesce(priv);
 	wav500_dcdp_teardown(priv);
 
 	{
@@ -2401,7 +2405,9 @@ void wav500_dma_tx_flush_db(struct wav500_priv *priv)
 	if (!READ_ONCE(ring->tx_pending_db))
 		return;
 	spin_lock_irqsave(&priv->tx_lock, flags);
-	if (ring->tx_pending_db) {
+	if (!READ_ONCE(priv->dp_inited)) {
+		ring->tx_pending_db = 0;
+	} else if (ring->tx_pending_db) {
 		wav500_ring_doorbell_n(priv, ring, ring->tx_pending_db);
 		ring->tx_pending_db = 0;
 	}

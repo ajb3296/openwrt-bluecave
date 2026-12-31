@@ -59,6 +59,7 @@ struct xrx500_dcdp_port {
 	atomic64_t rx_slow_pkts;
 	bool active;
 	bool unregistering;
+	bool dma_stuck;
 };
 
 int xrx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,

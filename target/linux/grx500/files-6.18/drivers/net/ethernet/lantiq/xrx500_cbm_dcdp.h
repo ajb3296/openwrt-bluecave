@@ -192,7 +192,7 @@ int xrx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 
 	mutex_lock(&xrx500_dcdp_lock);
 	port = &xrx500_dcdp_ports[slot];
-	if (port->active || port->unregistering) {
+	if (port->active || port->unregistering || port->dma_stuck) {
 		mutex_unlock(&xrx500_dcdp_lock);
 		return -EBUSY;
 	}
@@ -344,14 +344,21 @@ static void xrx500_dcdp_release_hw_locked(struct xrx500_cbm *priv,
 					  struct xrx500_dcdp_port *port,
 					  u32 ep_id)
 {
+	bool stuck = port->dma_stuck;
+
 	if (priv)
 		xrx500_cbm_qidt_set(priv, ep_id, 255);
 
 	xrx500_umt_enable(port->umt_id, ep_id, false);
 	if (port->dma_ch_open) {
-		if (ltq_dma_chan_off(port->dma_ch))
-			ltq_dma_chan_reset(port->dma_ch);
-		port->dma_ch_open = false;
+		if (ltq_dma_chan_off(port->dma_ch) &&
+		    ltq_dma_chan_reset(port->dma_ch)) {
+			pr_err("xrx500-dcdp: ep=%u DMA1TX ch%u failed to stop/reset; quarantining ring\n",
+			       ep_id, port->dma_cid);
+			stuck = true;
+		} else {
+			port->dma_ch_open = false;
+		}
 	}
 	if (priv) {
 		u32 off = port->tmu_port * XRX500_DQM_CPU_STRIDE;
@@ -359,10 +366,21 @@ static void xrx500_dcdp_release_hw_locked(struct xrx500_cbm *priv,
 		cbm_w32(priv->dqm, XRX500_DQM_CPU_CFG_OFF + off, 0);
 		wmb();
 	}
+	xrx500_umt_release(port->umt_id, ep_id);
+	if (stuck) {
+		/* Preserve coherent DMA ring & channel reservation to prevent
+		 * DMA-after-free while the stuck channel may still access RAM.
+		 */
+		memset(port->netdevs, 0, sizeof(port->netdevs));
+		port->dev = NULL;
+		WRITE_ONCE(port->active, false);
+		port->unregistering = false;
+		port->dma_stuck = true;
+		return;
+	}
 	ltq_dma_chan_desc_clear(port->dma_ch);
 	ltq_dma_chan_desc_free(port->dma_ch);
 	ltq_free_dma(port->dma_ch);
-	xrx500_umt_release(port->umt_id, ep_id);
 	memset(port, 0, sizeof(*port));
 }
 
@@ -427,8 +445,14 @@ int xrx500_dcdp_reset_port(struct xrx500_dcdp_port *port)
 	mutex_lock(&xrx500_dcdp_lock);
 	xrx500_umt_enable(port->umt_id, ep_id, false);
 	if (port->dma_ch_open) {
-		if (ltq_dma_chan_off(port->dma_ch))
-			ltq_dma_chan_reset(port->dma_ch);
+		if (ltq_dma_chan_off(port->dma_ch) &&
+		    ltq_dma_chan_reset(port->dma_ch)) {
+			pr_err("xrx500-dcdp: reset ep=%u DMA1TX ch%u stuck; quarantining ring\n",
+			       ep_id, port->dma_cid);
+			port->dma_stuck = true;
+			ret = -ETIMEDOUT;
+			goto err_release;
+		}
 		port->dma_ch_open = false;
 	}
 	xrx500_dcdp_init_dqm_port(priv, port->tmu_port);

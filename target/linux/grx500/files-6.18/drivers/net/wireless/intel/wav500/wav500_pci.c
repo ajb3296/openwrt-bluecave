@@ -1180,14 +1180,18 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	/* Drain any in-flight process-context UMI poll before teardown */
 	mutex_lock(&priv->man_lock);
 	mutex_unlock(&priv->man_lock);
-	/* Stop DCDP/UMT/DMA1TX and flush PAE BEFORE putting WAV500 CPUs into
-	 * reset so no hardware DMA or UMT doorbell targets a reset radio.
+	/* Stop DCDP/UMT/DMA1TX, flush PAE, and quiesce host DP/NAPI/TX rings
+	 * BEFORE putting WAV500 CPUs into reset so neither HW DMA/UMT nor
+	 * in-flight NAPI/EAPOL/non-DC TX touches BAR0 on a reset radio.
 	 */
 	wiphy_lock(priv->wiphy);
 	mutex_lock(&priv->fw_boot_lock);
 	wav500_dcdp_teardown(priv);
 	mutex_unlock(&priv->fw_boot_lock);
 	wiphy_unlock(priv->wiphy);
+	if (priv->irq_requested)
+		synchronize_irq(priv->irq);
+	wav500_dma_quiesce(priv);
 	wav500_put_cpus_to_reset(priv);
 	if (priv->irq_requested) {
 		devm_free_irq(&pdev->dev, priv->irq, priv);
