@@ -694,24 +694,34 @@ static struct net_device *xrx500_dcdp_rx_demux(u8 sppid, const u8 *eth_data,
 
 	eh = (const struct ethhdr *)eth_data;
 
-	/* Pass 1: exact destination MAC match (frames addressed to a local VAP) */
-	for (j = 0; j < XRX500_DCDP_MAX_NETDEVS; j++) {
-		cand = smp_load_acquire(&p->netdevs[j].ndev);
-		if (cand && ether_addr_equal(eh->h_dest, cand->dev_addr)) {
-			atomic64_inc(&p->rx_slow_pkts);
-			return cand;
-		}
-	}
-
-	/* Pass 2: match source STA MAC against VAP station table */
+	/*
+	 * Pass 1: match source STA MAC against VAP station tables first so a
+	 * guest-VAP STA targeting another VAP's MAC cannot bypass bridge/VAP
+	 * isolation. Drop immediately if the STA is registered but not yet
+	 * authorized (-EACCES).
+	 */
 	for (j = 0; j < XRX500_DCDP_MAX_NETDEVS; j++) {
 		xrx500_dcdp_get_subif_fn get_subif;
 		u16 sid = 0;
+		int ret;
 
 		cand = smp_load_acquire(&p->netdevs[j].ndev);
 		get_subif = READ_ONCE(p->netdevs[j].get_subif);
-		if (cand && get_subif &&
-		    get_subif(cand, eh->h_source, &sid) == 0) {
+		if (!cand || !get_subif)
+			continue;
+		ret = get_subif(cand, eh->h_source, &sid);
+		if (ret == 0) {
+			atomic64_inc(&p->rx_slow_pkts);
+			return cand;
+		}
+		if (ret == -EACCES)
+			return NULL;
+	}
+
+	/* Pass 2: exact destination MAC match (e.g. 4-addr / bridge-behind-STA) */
+	for (j = 0; j < XRX500_DCDP_MAX_NETDEVS; j++) {
+		cand = smp_load_acquire(&p->netdevs[j].ndev);
+		if (cand && ether_addr_equal(eh->h_dest, cand->dev_addr)) {
 			atomic64_inc(&p->rx_slow_pkts);
 			return cand;
 		}

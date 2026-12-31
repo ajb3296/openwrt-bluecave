@@ -223,7 +223,7 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 
 	ret = wav500_dma_tx_data(priv, vif->vap_id, skb, xmit_more);
 	if (ret == -EBUSY) {
-		bool is_dc = wav500_dc_active(priv);
+		bool is_dc = priv->dc_enabled;
 		bool is_eapol = wav500_skb_is_eapol(skb);
 		u32 wake_thresh;
 
@@ -274,7 +274,7 @@ static netdev_tx_t wav500_ndo_start_xmit(struct sk_buff *skb,
 	/* Proactively pause before the ring completely fills so backpressure
 	 * engages smoothly without hitting the -EBUSY slow path.
 	 */
-	if (!wav500_dc_active(priv) &&
+	if (!priv->dc_enabled &&
 	    READ_ONCE(priv->tx_ring.in_use_cnt) + WAV500_TX_STOP_HEADROOM >=
 	    priv->tx_ring.count) {
 		u32 wake_thresh = priv->tx_ring.count > WAV500_TX_WAKE_HEADROOM ?

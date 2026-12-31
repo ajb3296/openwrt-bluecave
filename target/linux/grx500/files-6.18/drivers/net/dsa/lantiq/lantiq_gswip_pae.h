@@ -843,8 +843,15 @@ static void gswip_pae_reclaim_quarantined_locked(struct gswip_pae *pae)
 				hn->chain_prev = -1;
 				hn->chain_next = -1;
 				hn->hw_next = hval;
-				if (gswip_pae_hw_update_next(pae, hval) == 0)
+				if (gswip_pae_hw_update_next(pae, hval) == 0) {
 					gswip_pae_free_push_tail(pae, hval);
+				} else {
+					hn->quarantined = true;
+					pae->quarantined_cnt++;
+					pae->stat_quarantined++;
+					had_error = true;
+					break;
+				}
 			}
 		} else if (n->chain_next < 0 &&
 			   pae->bucket_valid_cnt[idx] == 0) {

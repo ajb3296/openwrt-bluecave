@@ -728,8 +728,10 @@ static int wav500_dcdp_get_subif(struct net_device *ndev, const u8 *mac,
 		return -ENOENT;
 
 	if (wav500_sta_find_tx(vif->priv, vif->vap_id, mac, &sid,
-			       &authorized) != 0 || !authorized)
+			       &authorized) != 0)
 		return -ENOENT;
+	if (!authorized)
+		return -EACCES;
 
 	*subif_id = ((u16)(vif->vap_id & 0xf) << 8) | (sid & 0xffU);
 	return 0;
@@ -935,18 +937,23 @@ int wav500_dma_init_rings(struct wav500_priv *priv)
 		 "DP rings ready: tx_db=0x%x rx_db=0x%x bss_tx_db=0x%x bss_rx_db=0x%x\n",
 		 priv->tx_ring.doorbell_off, priv->rx_ring.doorbell_off,
 		 priv->bss_tx_ring.doorbell_off, priv->bss_rx_ring.doorbell_off);
+	return 0;
 
+err_free:
+	wav500_dma_cleanup_rings(priv);
+	return ret;
+}
+
+void wav500_dma_start_watchdog(struct wav500_priv *priv)
+{
+	if (READ_ONCE(priv->link_wd_work_on))
+		return;
 	INIT_WORK(&priv->link_wd_work, wav500_link_wd_work);
 	priv->link_wd_cand_cnt = 0;
 	WRITE_ONCE(priv->link_wd_work_on, true);
 	WRITE_ONCE(priv->sta_link_timer_on, true);
 	timer_setup(&priv->sta_link_timer, wav500_sta_link_timer, 0);
 	mod_timer(&priv->sta_link_timer, jiffies + msecs_to_jiffies(1000));
-	return 0;
-
-err_free:
-	wav500_dma_cleanup_rings(priv);
-	return ret;
 }
 
 void wav500_dma_stop_watchdog(struct wav500_priv *priv)
@@ -2147,7 +2154,7 @@ static bool wav500_dp_rings_have_work(struct wav500_priv *priv)
 		&priv->bss_tx_ring,
 		&priv->bss_rx_ring,
 	};
-	int i = wav500_dc_active(priv) ? 2 : 0;
+	int i = priv->dc_enabled ? 2 : 0;
 
 	for (; i < 4; i++) {
 		struct wav500_dp_ring *r = rings[i];
@@ -2171,7 +2178,7 @@ static void wav500_clear_stuck_dp_irqs(struct wav500_priv *priv,
 	u32 tx_gh = 0, rx_gh = 0, btx_gh = 0, brx_gh = 0;
 	unsigned long flags;
 
-	if (!wav500_dc_active(priv)) {
+	if (!priv->dc_enabled) {
 		spin_lock_irqsave(&priv->tx_lock, flags);
 		tx_gh = wav500_ring_get_hds(priv, tx);
 		if (tx_gh && tx->hds &&
@@ -2228,7 +2235,7 @@ int wav500_napi_poll(struct napi_struct *napi, int budget)
 	bss_tx_work = wav500_drain_bss_tx(priv);
 	spin_unlock_bh(&priv->dp_lock);
 
-	if (wav500_dc_active(priv)) {
+	if (priv->dc_enabled) {
 		tx_work = 0;
 		rx_work = 0;
 		if (bss_tx_work)
@@ -2448,20 +2455,23 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 	tid = cfg80211_classify8021d(skb, NULL) & 0x7;
 	ac = tid_to_ac[tid];
 
-	{
+	if (priv->dc_enabled) {
 		struct xrx500_dcdp_port *dcdp = wav500_dc_port(priv);
+		u16 subif_id;
 
-		if (dcdp) {
-			u16 subif_id;
+		/* Never fall through to legacy host tx_ring on a DC_MODE_0
+		 * radio after wav500_dcdp_teardown() (MAC_FATAL / pci_remove).
+		 */
+		if (!dcdp)
+			return -ENODEV;
 
-			if (is_mcast)
-				subif_id = ((u16)(vap_id & 0xf) << 8) | 0x4000U |
-					   (u16)(ac & 0x7fU);
-			else
-				subif_id = ((u16)(vap_id & 0xf) << 8) |
-					   (u16)(sid & 0xffU);
-			return xrx500_dcdp_xmit(dcdp, subif_id, skb);
-		}
+		if (is_mcast)
+			subif_id = ((u16)(vap_id & 0xf) << 8) | 0x4000U |
+				   (u16)(ac & 0x7fU);
+		else
+			subif_id = ((u16)(vap_id & 0xf) << 8) |
+				   (u16)(sid & 0xffU);
+		return xrx500_dcdp_xmit(dcdp, subif_id, skb);
 	}
 
 	skb_len = skb->len;

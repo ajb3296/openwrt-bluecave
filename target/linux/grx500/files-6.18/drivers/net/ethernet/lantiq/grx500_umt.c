@@ -51,6 +51,7 @@
 #define GRX500_MCPY_MIPS_CFG(x)		(0x240U + (x) * 0x10U)
 #define GRX500_MCPY_UMT_XBASE		0x400U
 #define GRX500_MCPY_UMT_XOFFSET		0x100U
+#define GRX500_MCPY_UMT_XMSG(x)		((x) * 4U)
 #define GRX500_MCPY_UMT_XPERIOD		0x020U
 #define GRX500_MCPY_UMT_XDEST		0x030U
 #define GRX500_MCPY_UMT_XSW_MODE	0x034U
@@ -258,26 +259,29 @@ int xrx500_umt_request(u32 ep_id, u32 cbm_pid, u32 *dma_ctrlid,
 	    !dma_ctrlid || !dma_cid || !umt_id)
 		return -EINVAL;
 
-	spin_lock_irqsave(&ctx->lock, flags);
 	/*
 	 * Pin UMT port index to cbm_pid (0 -> UMT0/DMA1TX ch 7 for EP 8,
 	 * 1 -> UMT1/DMA1TX ch 8 for EP 9) so parallel radio bring-up never
 	 * swaps DMA1TX channels against GSWIP-R's static chan->EP ingress map.
+	 * Lock hierarchy across all UMT ops is strictly port->lock -> ctx->lock.
 	 */
 	pid = (int)cbm_pid;
 	port = &ctx->ports[pid];
+	spin_lock_irqsave(&port->lock, flags);
 	if (port->ep_id && port->ep_id != ep_id) {
-		spin_unlock_irqrestore(&ctx->lock, flags);
+		spin_unlock_irqrestore(&port->lock, flags);
 		return -EBUSY;
 	}
 
 	port->ep_id = ep_id;
 	port->cbm_pid = cbm_pid;
+	spin_lock(&ctx->lock);
 	xrx500_umt_hw_set_mux(ctx, port->umt_pid, port->cbm_pid, port->dma_cid);
+	spin_unlock(&ctx->lock);
 	*dma_ctrlid = DMA1TX;
 	*dma_cid = port->dma_cid;
 	*umt_id = port->umt_pid;
-	spin_unlock_irqrestore(&ctx->lock, flags);
+	spin_unlock_irqrestore(&port->lock, flags);
 
 	return 0;
 }
@@ -500,8 +504,12 @@ void xrx500_umt_debug_info(u32 umt_id, u32 out[8])
 				 GRX500_MCPY_X_ADDR(umt_id, GRX500_MCPY_UMT_XSW_MODE) :
 				 GRX500_MCPY_UMT_SW_MODE);
 	out[5] = xrx500_umt_read(ctx, GRX500_MCPY_UMT_CNT_CTRL);
-	out[6] = xrx500_umt_read(ctx, GRX500_MCPY_UMT_MSG(0));
-	out[7] = xrx500_umt_read(ctx, GRX500_MCPY_UMT_MSG(1));
+	out[6] = xrx500_umt_read(ctx, umt_id ?
+				 GRX500_MCPY_X_ADDR(umt_id, GRX500_MCPY_UMT_XMSG(0)) :
+				 GRX500_MCPY_UMT_MSG(0));
+	out[7] = xrx500_umt_read(ctx, umt_id ?
+				 GRX500_MCPY_X_ADDR(umt_id, GRX500_MCPY_UMT_XMSG(1)) :
+				 GRX500_MCPY_UMT_MSG(1));
 }
 EXPORT_SYMBOL_GPL(xrx500_umt_debug_info);
 

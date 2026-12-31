@@ -474,6 +474,11 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 			ret = -ENODEV;
 			goto err_fw_init;
 		}
+		/* Start link watchdog only after FW boot fully succeeds so
+		 * err_fw_init (under wiphy_lock) never runs cancel_work_sync()
+		 * on link_wd_work (which takes wiphy_lock).
+		 */
+		wav500_dma_start_watchdog(priv);
 		return 0;
 
 err_fw_init:

@@ -433,7 +433,7 @@ static inline bool wav500_dc_active(const struct wav500_priv *priv)
 
 static inline u32 wav500_dp_irq_bits(const struct wav500_priv *priv)
 {
-	return wav500_dc_active(priv) ? 0x0cU : 0x0fU;
+	return priv->dc_enabled ? 0x0cU : 0x0fU;
 }
 
 /* wav500_ipc.c */
@@ -508,6 +508,7 @@ int wav500_dma_init_rings(struct wav500_priv *priv);
 void wav500_dcdp_bind_vif(struct wav500_vif *vif);
 void wav500_dcdp_unbind_vif(struct wav500_vif *vif);
 void wav500_dcdp_teardown(struct wav500_priv *priv);
+void wav500_dma_start_watchdog(struct wav500_priv *priv);
 void wav500_dma_stop_watchdog(struct wav500_priv *priv);
 void wav500_dma_cleanup_rings(struct wav500_priv *priv);
 void wav500_dma_enable_irqs(struct wav500_priv *priv);

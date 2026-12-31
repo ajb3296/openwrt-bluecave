@@ -1030,42 +1030,43 @@ int wav500_umi_data_path_init(struct wav500_priv *priv)
 	if (priv->dp_inited)
 		return 0;
 
-	{
+	if (priv->dc_enabled) {
 		struct xrx500_dcdp_port *port = wav500_dc_port(priv);
 
-		if (port) {
-			/* DirectConnect HW_MODE0 (DC_MODE_0):
-			 *   tx_in  = CBM DQM4/24 desc0 (32 x 16B)
-			 *   tx_out = CBM DQM4/24 ptr_rtn (32 x 4B)
-			 *   rx_in  = 0 (RD buffers seeded directly in SHRAM RD pool)
-			 *   rx_out = DMA1TX ch 7/8 ring (N x 16B)
-			 */
-			dc_tx_in_pa = port->tx_in.phys;
-			dc_rx_out_pa = port->rx_out.phys;
-			put_unaligned_le32((u32)port->tx_in.phys, &req[0x00]);
-			put_unaligned_le32(port->tx_in.entries * port->tx_in.entry_size,
-					   &req[0x04]);
-			put_unaligned_le32((u32)port->tx_out.phys, &req[0x08]);
-			put_unaligned_le32(port->tx_out.entries * port->tx_out.entry_size,
-					   &req[0x0c]);
-			put_unaligned_le32(0, &req[0x10]);
-			put_unaligned_le32(0, &req[0x14]);
-			put_unaligned_le32((u32)port->rx_out.phys, &req[0x18]);
-			put_unaligned_le32(port->rx_out.entries * port->rx_out.entry_size,
-					   &req[0x1c]);
-			req[0x40] = 1; /* HW_MODE0 */
-		} else {
-			/* SW internal rings mode (mode 0): TX in/out, RX in/out */
-			put_unaligned_le32((u32)priv->tx_ring.hds_dma, &req[0x00]);
-			put_unaligned_le32(ring_bytes,                 &req[0x04]);
-			put_unaligned_le32((u32)priv->tx_ring.hds_dma, &req[0x08]);
-			put_unaligned_le32(ring_bytes,                 &req[0x0c]);
-			put_unaligned_le32((u32)priv->rx_ring.hds_dma, &req[0x10]);
-			put_unaligned_le32(ring_bytes,                 &req[0x14]);
-			put_unaligned_le32((u32)priv->rx_ring.hds_dma, &req[0x18]);
-			put_unaligned_le32(ring_bytes,                 &req[0x1c]);
-			req[0x40] = 0; /* PCI SW internal rings mode */
-		}
+		if (!port)
+			return -ENODEV;
+
+		/* DirectConnect HW_MODE0 (DC_MODE_0):
+		 *   tx_in  = CBM DQM4/24 desc0 (32 x 16B)
+		 *   tx_out = CBM DQM4/24 ptr_rtn (32 x 4B)
+		 *   rx_in  = 0 (RD buffers seeded directly in SHRAM RD pool)
+		 *   rx_out = DMA1TX ch 7/8 ring (N x 16B)
+		 */
+		dc_tx_in_pa = port->tx_in.phys;
+		dc_rx_out_pa = port->rx_out.phys;
+		put_unaligned_le32((u32)port->tx_in.phys, &req[0x00]);
+		put_unaligned_le32(port->tx_in.entries * port->tx_in.entry_size,
+				   &req[0x04]);
+		put_unaligned_le32((u32)port->tx_out.phys, &req[0x08]);
+		put_unaligned_le32(port->tx_out.entries * port->tx_out.entry_size,
+				   &req[0x0c]);
+		put_unaligned_le32(0, &req[0x10]);
+		put_unaligned_le32(0, &req[0x14]);
+		put_unaligned_le32((u32)port->rx_out.phys, &req[0x18]);
+		put_unaligned_le32(port->rx_out.entries * port->rx_out.entry_size,
+				   &req[0x1c]);
+		req[0x40] = 1; /* HW_MODE0 */
+	} else {
+		/* SW internal rings mode (mode 0): TX in/out, RX in/out */
+		put_unaligned_le32((u32)priv->tx_ring.hds_dma, &req[0x00]);
+		put_unaligned_le32(ring_bytes,                 &req[0x04]);
+		put_unaligned_le32((u32)priv->tx_ring.hds_dma, &req[0x08]);
+		put_unaligned_le32(ring_bytes,                 &req[0x0c]);
+		put_unaligned_le32((u32)priv->rx_ring.hds_dma, &req[0x10]);
+		put_unaligned_le32(ring_bytes,                 &req[0x14]);
+		put_unaligned_le32((u32)priv->rx_ring.hds_dma, &req[0x18]);
+		put_unaligned_le32(ring_bytes,                 &req[0x1c]);
+		req[0x40] = 0; /* PCI SW internal rings mode */
 	}
 	put_unaligned_le32((u32)priv->bss_tx_ring.hds_dma, &req[0x20]);
 	put_unaligned_le32(bss_ring_bytes,                 &req[0x24]);
