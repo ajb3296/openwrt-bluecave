@@ -75,6 +75,15 @@ module_param(umt_byte_swap, bool, 0444);
 MODULE_PARM_DESC(umt_byte_swap,
 		 "Enable HW UMT byte swap (MCPY_GCTRL bit 28) on BE MIPS (default 0)");
 
+static unsigned int umt_sw_idle_us = 2000;
+module_param(umt_sw_idle_us, uint, 0644);
+MODULE_PARM_DESC(umt_sw_idle_us,
+		 "Idle SW UMT MSG1 polling period in us (0=fixed period_us, max 10000, default 2000)");
+
+#define GRX500_UMT_SW_IDLE_STAGE1_TICKS	250U	/* ~50 ms at 200 us before 1 ms backoff */
+#define GRX500_UMT_SW_IDLE_STAGE2_TICKS	450U	/* +~200 ms at 1 ms before idle_us backoff */
+#define GRX500_UMT_SW_IDLE_MAX_US	10000U
+
 struct xrx500_umt_port {
 	spinlock_t lock;
 	u32 umt_pid;
@@ -94,6 +103,7 @@ struct xrx500_umt_port {
 	u32 sw_last_cnt;
 	u32 sw_last_dqpc;
 	u32 sw_total_pkts;
+	u32 sw_idle_ticks;
 	struct hrtimer sw_timer;
 	bool sw_timer_init;
 };
@@ -220,10 +230,17 @@ static enum hrtimer_restart xrx500_umt_sw_timer_cb(struct hrtimer *t)
 						    sw_timer);
 	void __iomem *dqpc_reg = READ_ONCE(port->dqpc_reg);
 	void __iomem *dst_iomem = READ_ONCE(port->dst_iomem);
-	u32 dq_ptr, dq_cnt;
+	u32 base_us = READ_ONCE(port->period_us);
+	u32 idle_max_us = READ_ONCE(umt_sw_idle_us);
+	u32 dq_ptr, dq_cnt, next_us;
 
 	if (!READ_ONCE(port->enabled) || !dqpc_reg || !dst_iomem)
 		return HRTIMER_NORESTART;
+
+	if (!base_us)
+		base_us = 200U;
+	if (idle_max_us > GRX500_UMT_SW_IDLE_MAX_US)
+		idle_max_us = GRX500_UMT_SW_IDLE_MAX_US;
 
 	dq_ptr = __raw_readl(dqpc_reg);
 	dq_cnt = dq_ptr - port->dq_idx;
@@ -239,11 +256,30 @@ static enum hrtimer_restart xrx500_umt_sw_timer_cb(struct hrtimer *t)
 		port->sw_writes++;
 		port->sw_last_cnt = dq_cnt;
 		port->sw_total_pkts += dq_cnt;
+		port->sw_idle_ticks = 0;
+		next_us = base_us;
+	} else if (idle_max_us <= base_us) {
+		port->sw_idle_ticks = 0;
+		next_us = base_us;
+	} else {
+		if (port->sw_idle_ticks < GRX500_UMT_SW_IDLE_STAGE2_TICKS)
+			port->sw_idle_ticks++;
+		if (port->sw_idle_ticks < GRX500_UMT_SW_IDLE_STAGE1_TICKS) {
+			next_us = base_us;
+		} else if (port->sw_idle_ticks < GRX500_UMT_SW_IDLE_STAGE2_TICKS) {
+			if (base_us > U32_MAX / 5U)
+				next_us = idle_max_us;
+			else
+				next_us = min(idle_max_us,
+					      max(base_us * 5U, 1000U));
+		} else {
+			next_us = idle_max_us;
+		}
 	}
 	port->sw_last_dqpc = dq_ptr;
 	port->sw_ticks++;
 
-	hrtimer_forward_now(t, ns_to_ktime((u64)port->period_us * 1000ULL));
+	hrtimer_forward_now(t, ns_to_ktime((u64)next_us * 1000ULL));
 	return HRTIMER_RESTART;
 }
 
@@ -391,7 +427,8 @@ int xrx500_umt_set_mode(u32 umt_id, u32 ep_id, enum xrx500_umt_mode umt_mode,
 	xrx500_umt_hw_reset_cnt(ctx, umt_id, umt_mode);
 	port->umt_mode = umt_mode;
 	port->dst_phys = phy_dst;
-	port->period_us = period_us;
+	WRITE_ONCE(port->period_us, period_us);
+	port->sw_idle_ticks = 0;
 	WRITE_ONCE(port->enabled, enable);
 
 	xrx500_umt_hw_set_msgmode(ctx, umt_id, msg_mode);
@@ -439,6 +476,7 @@ int xrx500_umt_enable(u32 umt_id, u32 ep_id, bool enable)
 	}
 
 	WRITE_ONCE(port->enabled, enable);
+	port->sw_idle_ticks = 0;
 	if (enable && port->dqpc_reg) {
 		port->dq_idx = __raw_readl(port->dqpc_reg);
 		port->sw_last_dqpc = port->dq_idx;
@@ -491,7 +529,8 @@ int xrx500_umt_release(u32 umt_id, u32 ep_id)
 	port->ep_id = 0;
 	port->cbm_pid = 0;
 	port->dst_phys = 0;
-	port->period_us = 0;
+	WRITE_ONCE(port->period_us, 0);
+	port->sw_idle_ticks = 0;
 	WRITE_ONCE(port->enabled, false);
 	cancel_timer = port->sw_timer_init;
 	spin_unlock_irqrestore(&port->lock, flags);
