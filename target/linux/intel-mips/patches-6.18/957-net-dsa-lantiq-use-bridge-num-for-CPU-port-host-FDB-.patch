@@ -1,0 +1,77 @@
+From: An Jaebeom <ajb8533296@gmail.com>
+Subject: [PATCH] net: dsa: lantiq: use bridge.num for CPU port host FDB FID
+
+When DSA installs or removes a host FDB entry on the CPU port, the CPU
+port has no dp->bridge pointer, so gswip_port_fid(priv, port) returns
+GSWIP_FID_STANDALONE_BASE + port (0x20) instead of the bridge's
+forwarding domain (db.bridge.num).
+
+Pass struct dsa_bridge directly into gswip_port_fdb() and use
+bridge.num when port_set_fid is implemented.
+
+Signed-off-by: An Jaebeom <ajb8533296@gmail.com>
+---
+diff --git a/drivers/net/dsa/lantiq/lantiq_gswip_common.c b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+index 70bef689d..21e7be8d4 100644
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -1384,7 +1384,7 @@ static void gswip_port_stp_state_set(struct dsa_switch *ds, int port, u8 state)
+ }
+ 
+ static int gswip_port_fdb(struct dsa_switch *ds, int port,
+-			  struct net_device *bridge, const unsigned char *addr,
++			  struct dsa_bridge bridge, const unsigned char *addr,
+ 			  u16 vid, bool add)
+ {
+ 	struct gswip_priv *priv = ds->priv;
+@@ -1394,16 +1394,17 @@ static int gswip_port_fdb(struct dsa_switch *ds, int port,
+ 	int err;
+ 
+ 	/* Where the model confines the destination lookup to a forwarding
+-	 * domain, the entry has to be planted in the domain that lookup runs
+-	 * in - the port's own - rather than in the one the VLAN tables carry,
+-	 * or it is never found. The port is in @bridge here, so the two ways
+-	 * of naming the domain agree.
++	 * domain, the entry has to be planted in the bridge's forwarding
++	 * domain (bridge.num). Using gswip_port_fid(priv, port) fails for
++	 * host FDB entries on the CPU port because the CPU port has no
++	 * dp->bridge pointer and would fall into GSWIP_FID_STANDALONE_BASE.
+ 	 */
+ 	if (priv->hw_info->port_set_fid) {
+-		fid = gswip_port_fid(priv, port);
++		if (bridge.num)
++			fid = bridge.num;
+ 	} else {
+ 		for (i = gswip_vlan_bridge_start(priv); i < ARRAY_SIZE(priv->vlans); i++) {
+-			if (priv->vlans[i].bridge == bridge) {
++			if (priv->vlans[i].bridge == bridge.dev) {
+ 				fid = priv->vlans[i].fid;
+ 				break;
+ 			}
+@@ -1412,7 +1413,7 @@ static int gswip_port_fdb(struct dsa_switch *ds, int port,
+ 
+ 	if (fid == -1) {
+ 		dev_err(priv->dev, "no FID found for bridge %s\n",
+-			bridge->name);
++			bridge.dev ? bridge.dev->name : "(null)");
+ 		return -EINVAL;
+ 	}
+ 
+@@ -1445,7 +1446,7 @@ static int gswip_port_fdb_add(struct dsa_switch *ds, int port,
+ 	if (db.type != DSA_DB_BRIDGE)
+ 		return -EOPNOTSUPP;
+ 
+-	return gswip_port_fdb(ds, port, db.bridge.dev, addr, vid, true);
++	return gswip_port_fdb(ds, port, db.bridge, addr, vid, true);
+ }
+ 
+ static int gswip_port_fdb_del(struct dsa_switch *ds, int port,
+@@ -1455,7 +1456,7 @@ static int gswip_port_fdb_del(struct dsa_switch *ds, int port,
+ 	if (db.type != DSA_DB_BRIDGE)
+ 		return -EOPNOTSUPP;
+ 
+-	return gswip_port_fdb(ds, port, db.bridge.dev, addr, vid, false);
++	return gswip_port_fdb(ds, port, db.bridge, addr, vid, false);
+ }
+ 
+ static int gswip_port_fdb_dump(struct dsa_switch *ds, int port,
