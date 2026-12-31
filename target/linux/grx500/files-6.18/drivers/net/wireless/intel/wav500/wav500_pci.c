@@ -1176,15 +1176,6 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	{
 		unsigned long iflags;
 
-		spin_lock_irqsave(&priv->irq_mask_lock, iflags);
-		priv->dp_irq_enabled = false;
-		wav500_w32(priv, WAV500_IRQ_MASK, 0);
-		(void)wav500_r32(priv, WAV500_IRQ_MASK); /* flush PCIe posted write */
-		spin_unlock_irqrestore(&priv->irq_mask_lock, iflags);
-	}
-	{
-		unsigned long iflags;
-
 		spin_lock_irqsave(&priv->ind_lock, iflags);
 		priv->removing = true;
 		priv->ipc_ready = false;
@@ -1195,6 +1186,15 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 			complete(&priv->man_cfm);
 		}
 		spin_unlock_irqrestore(&priv->ind_lock, iflags);
+	}
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&priv->irq_mask_lock, iflags);
+		priv->dp_irq_enabled = false;
+		wav500_w32(priv, WAV500_IRQ_MASK, 0);
+		(void)wav500_r32(priv, WAV500_IRQ_MASK); /* flush PCIe posted write */
+		spin_unlock_irqrestore(&priv->irq_mask_lock, iflags);
 	}
 	/* Serialize against any concurrent wav500_boot_fw() before CPU reset/IRQ free */
 	mutex_lock(&priv->fw_boot_lock);

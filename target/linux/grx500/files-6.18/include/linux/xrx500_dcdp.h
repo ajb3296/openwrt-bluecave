@@ -24,7 +24,7 @@ struct sk_buff;
 #define XRX500_DCDP_DEFAULT_UMT_US	200U
 
 typedef int (*xrx500_dcdp_get_subif_fn)(struct net_device *dev, const u8 *mac,
-					u16 *subif_id);
+					u16 *subif_id, bool is_rx);
 
 struct xrx500_dcdp_ring {
 	void __iomem *virt;

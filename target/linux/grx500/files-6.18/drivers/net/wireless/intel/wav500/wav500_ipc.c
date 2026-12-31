@@ -2778,7 +2778,7 @@ int wav500_umi_poll_client(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	put_unaligned_le16(sid, &req[0]);
 	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_POLL_CLIENT_REQ,
 				      vap_id, req, sizeof(req), rsp, sizeof(rsp),
-				      500);
+				      1500);
 	if (!ret && alive_out)
 		*alive_out = rsp[1];
 	return ret;

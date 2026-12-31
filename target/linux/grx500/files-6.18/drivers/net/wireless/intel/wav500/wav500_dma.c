@@ -714,9 +714,10 @@ static void wav500_sta_link_timer(struct timer_list *t)
 }
 
 static int wav500_dcdp_get_subif(struct net_device *ndev, const u8 *mac,
-				 u16 *subif_id)
+				 u16 *subif_id, bool is_rx)
 {
 	struct wav500_vif *vif;
+	struct wav500_priv *priv;
 	u16 sid = 0;
 	bool authorized = false;
 
@@ -726,12 +727,21 @@ static int wav500_dcdp_get_subif(struct net_device *ndev, const u8 *mac,
 	vif = netdev_priv(ndev);
 	if (!vif || !vif->priv || !READ_ONCE(vif->ap_started))
 		return -ENOENT;
+	priv = vif->priv;
 
-	if (wav500_sta_find_tx(vif->priv, vif->vap_id, mac, &sid,
+	if (wav500_sta_find_tx(priv, vif->vap_id, mac, &sid,
 			       &authorized) != 0)
 		return -ENOENT;
 	if (!authorized)
 		return -EACCES;
+
+	if (is_rx && sid < WAV500_MAX_SID) {
+		int idx = READ_ONCE(priv->sta_by_sid[sid]);
+
+		if (idx >= 0 && idx < WAV500_MAX_STAS &&
+		    READ_ONCE(priv->stas[idx].used))
+			WRITE_ONCE(priv->stas[idx].last_rx, jiffies);
+	}
 
 	*subif_id = ((u16)(vif->vap_id & 0xf) << 8) | (sid & 0xffU);
 	return 0;
@@ -1304,6 +1314,66 @@ static void wav500_sta_populate_sinfo(const struct wav500_sta_entry *s,
 	}
 }
 
+/*
+ * In DC_MODE_0, unicast RX traffic bypasses the host RX ring so s->last_rx
+ * does not advance during purely hardware-offloaded flows. Both get_station()
+ * and dump_station() (OpenWrt hostapd queries inactivity via NLM_F_DUMP on
+ * NL80211_CMD_GET_STATION!) must probe the STA at L2 via POLL_CLIENT when
+ * inactive_time >= 60s and refresh last_rx if the STA ACKs.
+ */
+static bool wav500_sta_should_dc_poll_locked(struct wav500_priv *priv,
+					     struct wav500_sta_entry *s,
+					     const struct station_info *sinfo,
+					     u16 *poll_sid_out)
+{
+	unsigned long now = jiffies;
+
+	if (!wav500_dc_active(priv) || !READ_ONCE(s->authorized) ||
+	    sinfo->inactive_time < 60000U)
+		return false;
+
+	if (s->last_poll_jiffies &&
+	    time_before(now, s->last_poll_jiffies + msecs_to_jiffies(5000U)))
+		return false;
+
+	s->last_poll_jiffies = now ? now : 1UL;
+	*poll_sid_out = s->sid;
+	return true;
+}
+
+static void wav500_sta_dc_poll_refresh(struct wav500_priv *priv, u8 vap_id,
+				       const u8 *mac, u16 poll_sid,
+				       struct station_info *sinfo)
+{
+	unsigned long flags;
+	u8 alive = 0;
+	int i;
+
+	if (!READ_ONCE(priv->fw_ready) || !READ_ONCE(priv->radio_on))
+		return;
+
+	if (wav500_umi_poll_client(priv, vap_id, poll_sid, &alive) == 0 &&
+	    alive) {
+		unsigned long now = jiffies;
+
+		spin_lock_irqsave(&priv->sta_lock, flags);
+		for (i = 0; i < WAV500_MAX_STAS; i++) {
+			if (priv->stas[i].used &&
+			    priv->stas[i].vap_id == vap_id &&
+			    priv->stas[i].sid == poll_sid &&
+			    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
+				WRITE_ONCE(priv->stas[i].last_rx, now);
+				/* Back off 30s after a successful probe */
+				priv->stas[i].last_poll_jiffies =
+					(now + msecs_to_jiffies(25000U)) ?: 1UL;
+				wav500_sta_populate_sinfo(&priv->stas[i], sinfo);
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&priv->sta_lock, flags);
+	}
+}
+
 int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 			  struct station_info *sinfo)
 {
@@ -1317,60 +1387,25 @@ int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
 		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
 			wav500_sta_populate_sinfo(&priv->stas[i], sinfo);
-			if (wav500_dc_active(priv) &&
-			    READ_ONCE(priv->stas[i].authorized) &&
-			    sinfo->inactive_time >= 60000U &&
-			    (!priv->stas[i].last_poll_jiffies ||
-			     time_after(jiffies,
-					priv->stas[i].last_poll_jiffies +
-					msecs_to_jiffies(30000U)))) {
-				unsigned long nstamp = jiffies;
-
-				priv->stas[i].last_poll_jiffies =
-					nstamp ? nstamp : 1UL;
-				need_poll = true;
-				poll_sid = priv->stas[i].sid;
-			}
+			need_poll = wav500_sta_should_dc_poll_locked(
+				priv, &priv->stas[i], sinfo, &poll_sid);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
-			goto maybe_poll;
+			if (need_poll)
+				wav500_sta_dc_poll_refresh(priv, vap_id, mac,
+							   poll_sid, sinfo);
+			return 0;
 		}
 	}
 	spin_unlock_irqrestore(&priv->sta_lock, flags);
 	return -ENOENT;
-
-maybe_poll:
-	/*
-	 * In DC_MODE_0, unicast RX traffic bypasses the host RX ring so
-	 * s->last_rx does not advance during hardware-offloaded flows.
-	 * Probe the STA at L2 via UMI_MAN_POLL_CLIENT_REQ when hostapd
-	 * queries inactivity; refresh last_rx only if the STA ACKs.
-	 */
-	if (need_poll && READ_ONCE(priv->fw_ready) && READ_ONCE(priv->radio_on)) {
-		u8 alive = 0;
-
-		if (wav500_umi_poll_client(priv, vap_id, poll_sid, &alive) == 0 &&
-		    alive) {
-			spin_lock_irqsave(&priv->sta_lock, flags);
-			for (i = 0; i < WAV500_MAX_STAS; i++) {
-				if (priv->stas[i].used &&
-				    priv->stas[i].vap_id == vap_id &&
-				    priv->stas[i].sid == poll_sid &&
-				    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
-					WRITE_ONCE(priv->stas[i].last_rx, jiffies);
-					wav500_sta_populate_sinfo(&priv->stas[i], sinfo);
-					break;
-				}
-			}
-			spin_unlock_irqrestore(&priv->sta_lock, flags);
-		}
-	}
-	return 0;
 }
 
 int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
 			u8 *mac_out, struct station_info *sinfo)
 {
 	unsigned long flags;
+	bool need_poll = false;
+	u16 poll_sid = 0;
 	int i, seen = 0;
 
 	spin_lock_irqsave(&priv->sta_lock, flags);
@@ -1380,7 +1415,13 @@ int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
 		if (seen == idx) {
 			memcpy(mac_out, priv->stas[i].mac, ETH_ALEN);
 			wav500_sta_populate_sinfo(&priv->stas[i], sinfo);
+			need_poll = wav500_sta_should_dc_poll_locked(
+				priv, &priv->stas[i], sinfo, &poll_sid);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
+			if (need_poll)
+				wav500_sta_dc_poll_refresh(priv, vap_id,
+							   mac_out, poll_sid,
+							   sinfo);
 			return 0;
 		}
 		seen++;

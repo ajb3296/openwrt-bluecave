@@ -149,7 +149,7 @@ static int xrx500_dcdp_resolve_subif(struct net_device *ndev, const u8 *mac,
 					ret = -EOPNOTSUPP;
 					goto out;
 				}
-				ret = get_subif(ndev, mac, out_subif);
+				ret = get_subif(ndev, mac, out_subif, false);
 				if (ret)
 					ret = -EOPNOTSUPP;
 				goto out;
@@ -769,7 +769,7 @@ static struct net_device *xrx500_dcdp_rx_demux(u8 sppid, const u8 *eth_data,
 		get_subif = READ_ONCE(p->netdevs[j].get_subif);
 		if (!cand || !get_subif)
 			continue;
-		ret = get_subif(cand, eh->h_source, &sid);
+		ret = get_subif(cand, eh->h_source, &sid, true);
 		if (ret == 0) {
 			atomic64_inc(&p->rx_slow_pkts);
 			return cand;
