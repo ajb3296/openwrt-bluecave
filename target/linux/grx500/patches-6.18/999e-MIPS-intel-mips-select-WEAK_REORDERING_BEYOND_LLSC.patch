@@ -1,0 +1,28 @@
+From: Blue Cave OpenWrt <bluecave@openwrt.org>
+Subject: MIPS: intel-mips: select WEAK_REORDERING_BEYOND_LLSC for interAptiv SMP
+
+Intel GRX350/xRX500 (MIPS interAptiv dual-core 4-VPE CPS with L2 Coherence
+Manager) selects CONFIG_WEAK_ORDERING via CONFIG_MIPS_CPS, but does not
+select CONFIG_WEAK_REORDERING_BEYOND_LLSC.
+
+Without CONFIG_WEAK_REORDERING_BEYOND_LLSC, smp_llsc_mb() and
+smp_mb__before_llsc() compile to no-ops in arch/mips/include/asm/barrier.h,
+causing arch_cmpxchg() and the qspinlock fast path (_raw_spin_lock) to
+execute ll/sc loops with no sync memory barrier before or after sc. On
+dual-core interAptiv SMP under frequent NO_HZ_IDLE timer migration (tmigr),
+missing LL/SC ordering barriers across cores corrupts tmigr_root->events
+(observed as a 2-node RB-tree cycle and rb_erase NULL dereference panic).
+
+Select WEAK_REORDERING_BEYOND_LLSC under config INTEL_MIPS so all LL/SC
+atomics, cmpxchg, and spinlocks emit full sync barriers across cores.
+
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -506,6 +506,7 @@ config INTEL_MIPS
+ 	select SYS_SUPPORTS_ZBOOT
+ 	select TIMER_OF
+ 	select USE_OF
++	select WEAK_REORDERING_BEYOND_LLSC
+ 
+ config MACH_LOONGSON32
+ 	bool "Loongson 32-bit family of machines"

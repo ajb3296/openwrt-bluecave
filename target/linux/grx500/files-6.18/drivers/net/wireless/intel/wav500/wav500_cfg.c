@@ -3047,7 +3047,7 @@ wav500_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 #define WAV500_COC_MID_WAKE_PPS		50
 #define WAV500_COC_HIGH_DROP_PPS	400
 #define WAV500_COC_HIGH_WAKE_PPS	800
-#define WAV500_COC_IDLE_TICKS		10
+#define WAV500_COC_IDLE_TICKS		30
 
 static u32 wav500_coc_read_pkts(struct wav500_priv *priv)
 {
@@ -3101,8 +3101,8 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 				if (++priv->coc_idle_ticks >= WAV500_COC_IDLE_TICKS) {
 					if (wav500_umi_set_antennas(priv, 0x03, 0x03) == 0) {
 						priv->coc_idle_ticks = 0;
-						dev_info(dev, "CoC: 5GHz light (%u pps) -> 2x2 mid-power (0x03/0x03)\n",
-							 pps);
+						dev_dbg(dev, "CoC: 5GHz light (%u pps) -> 2x2 mid-power (0x03/0x03)\n",
+							pps);
 					}
 				}
 			} else {
@@ -3112,8 +3112,8 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 			if (pps >= WAV500_COC_HIGH_WAKE_PPS) {
 				if (wav500_umi_set_antennas(priv, 0x0f, 0x0f) == 0) {
 					priv->coc_idle_ticks = 0;
-					dev_info(dev, "CoC: 5GHz heavy (%u pps) -> 4x4 full-power (0x0f/0x0f)\n",
-						 pps);
+					dev_dbg(dev, "CoC: 5GHz heavy (%u pps) -> 4x4 full-power (0x0f/0x0f)\n",
+						pps);
 				}
 			}
 		} else {
@@ -3133,8 +3133,8 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 			if (++priv->coc_idle_ticks >= WAV500_COC_IDLE_TICKS) {
 				if (wav500_umi_set_antennas(priv, 0x03, 0x03) == 0) {
 					priv->coc_idle_ticks = 0;
-					dev_info(dev, "CoC: light (%u pps) -> 2x2 mid-power (0x03/0x03)\n",
-						 pps);
+					dev_dbg(dev, "CoC: light (%u pps) -> 2x2 mid-power (0x03/0x03)\n",
+						pps);
 				}
 			}
 		} else {
@@ -3144,15 +3144,15 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 		if (pps >= WAV500_COC_HIGH_WAKE_PPS) {
 			if (wav500_umi_set_antennas(priv, 0x0f, 0x0f) == 0) {
 				priv->coc_idle_ticks = 0;
-				dev_info(dev, "CoC: heavy (%u pps) -> 4x4 full-power (0x0f/0x0f)\n",
-					 pps);
+				dev_dbg(dev, "CoC: heavy (%u pps) -> 4x4 full-power (0x0f/0x0f)\n",
+					pps);
 			}
 		} else if (pps < WAV500_COC_IDLE_PPS_THRESH) {
 			if (++priv->coc_idle_ticks >= WAV500_COC_IDLE_TICKS) {
 				if (wav500_umi_set_antennas(priv, 0x01, 0x01) == 0) {
 					priv->coc_idle_ticks = 0;
-					dev_info(dev, "CoC: idle (%u pps) -> 1x1 power-save (0x01/0x01)\n",
-						 pps);
+					dev_dbg(dev, "CoC: idle (%u pps) -> 1x1 power-save (0x01/0x01)\n",
+						pps);
 				}
 			}
 		} else {
@@ -3162,14 +3162,14 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 		if (pps >= WAV500_COC_HIGH_WAKE_PPS) {
 			if (wav500_umi_set_antennas(priv, 0x0f, 0x0f) == 0) {
 				priv->coc_idle_ticks = 0;
-				dev_info(dev, "CoC: heavy (%u pps) -> 4x4 full-power (0x0f/0x0f)\n",
-					 pps);
+				dev_dbg(dev, "CoC: heavy (%u pps) -> 4x4 full-power (0x0f/0x0f)\n",
+					pps);
 			}
 		} else if (pps >= WAV500_COC_MID_WAKE_PPS) {
 			if (wav500_umi_set_antennas(priv, 0x03, 0x03) == 0) {
 				priv->coc_idle_ticks = 0;
-				dev_info(dev, "CoC: active (%u pps) -> 2x2 mid-power (0x03/0x03)\n",
-					 pps);
+				dev_dbg(dev, "CoC: active (%u pps) -> 2x2 mid-power (0x03/0x03)\n",
+					pps);
 			}
 		}
 	} else {
