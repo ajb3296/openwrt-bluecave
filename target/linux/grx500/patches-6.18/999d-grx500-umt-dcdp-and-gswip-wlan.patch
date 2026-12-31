@@ -67,7 +67,39 @@ the GRX500 SoC datapath:
  		return NULL;
  	if (cid >= DMAMAX)
  		return NULL;
-@@ -1941,6 +1944,27 @@ int ltq_dma_chan_desc_clear(u32 chan)
+@@ -1833,8 +1836,11 @@ int ltq_dma_chan_desc_free(u32 chan)
+ 		return 0;
+ 	}
+ 
+-	bytes = (size_t)pch->desc_len * pctrl->desc_size;
+-	dma_free_coherent(pctrl->dev, bytes, pch->desc_alloc_va, pch->desc_phys);
++	if (pch->desc_len && pch->desc_phys) {
++		bytes = (size_t)pch->desc_len * pctrl->desc_size;
++		dma_free_coherent(pctrl->dev, bytes, pch->desc_alloc_va,
++				  pch->desc_phys);
++	}
+ 	pch->desc_alloc_va = NULL;
+ 	pch->desc_base = 0;
+ 	pch->desc_phys = 0;
+@@ -1927,20 +1933,43 @@ int ltq_dma_chan_desc_clear(u32 chan)
+ 	mutex_lock(&pch->ch_lock);
+ 	pch->flags &= ~DMA_HW_DESC;
+-	pch->desc_len = 0;
+-	pch->desc_phys = 0;
++	if (!pch->desc_alloc_va) {
++		pch->desc_len = 0;
++		pch->desc_phys = 0;
++	}
+ 	pch->desc_configured = false;
+ 
+ 	spin_lock_irqsave(&pctrl->ctrl_lock, flags);
+ 	ltq_dma_w32(pctrl, pch->nr, DMA_CS);
+ 	ltq_dma_w32(pctrl, 0, DMA_CDBA);
+ 	ltq_dma_w32(pctrl, 0, DMA_CDLEN);
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+ 
+ 	mutex_unlock(&pch->ch_lock);
+ 	return 0;
  }
  EXPORT_SYMBOL_GPL(ltq_dma_chan_desc_clear);
  

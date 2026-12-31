@@ -668,6 +668,22 @@ int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 }
 EXPORT_SYMBOL_GPL(xrx500_dcdp_xmit);
 
+static bool xrx500_dcdp_eth_is_eapol(const u8 *eth_data, unsigned int eth_len)
+{
+	__be16 proto;
+	unsigned int off = 2 * ETH_ALEN;
+
+	if (eth_len < ETH_HLEN)
+		return false;
+	memcpy(&proto, eth_data + off, sizeof(proto));
+	while ((proto == htons(ETH_P_8021Q) || proto == htons(ETH_P_8021AD)) &&
+	       off + 4 + sizeof(proto) <= eth_len) {
+		off += 4;
+		memcpy(&proto, eth_data + off, sizeof(proto));
+	}
+	return proto == htons(ETH_P_PAE);
+}
+
 /*
  * Slow-path Wi-Fi -> CPU RX demux for PAE-miss frames arriving on GSWIP-R
  * shared CPU RX with sppid == 8 (WLAN0) or sppid == 9 (WLAN1).
@@ -697,8 +713,9 @@ static struct net_device *xrx500_dcdp_rx_demux(u8 sppid, const u8 *eth_data,
 	/*
 	 * Pass 1: match source STA MAC against VAP station tables first so a
 	 * guest-VAP STA targeting another VAP's MAC cannot bypass bridge/VAP
-	 * isolation. Drop immediately if the STA is registered but not yet
-	 * authorized (-EACCES).
+	 * isolation. For registered but unauthorized STAs (-EACCES), allow
+	 * 802.1X EAPOL (for 4-way handshake M2/M4 on DC_MODE_0 rx_out) to
+	 * reach the STA's own VAP and drop all other data frames immediately.
 	 */
 	for (j = 0; j < XRX500_DCDP_MAX_NETDEVS; j++) {
 		xrx500_dcdp_get_subif_fn get_subif;
@@ -714,8 +731,13 @@ static struct net_device *xrx500_dcdp_rx_demux(u8 sppid, const u8 *eth_data,
 			atomic64_inc(&p->rx_slow_pkts);
 			return cand;
 		}
-		if (ret == -EACCES)
+		if (ret == -EACCES) {
+			if (xrx500_dcdp_eth_is_eapol(eth_data, eth_len)) {
+				atomic64_inc(&p->rx_slow_pkts);
+				return cand;
+			}
 			return NULL;
+		}
 	}
 
 	/* Pass 2: exact destination MAC match (e.g. 4-addr / bridge-behind-STA) */
