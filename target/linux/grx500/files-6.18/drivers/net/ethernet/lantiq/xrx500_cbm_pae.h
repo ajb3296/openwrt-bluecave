@@ -147,7 +147,8 @@ static void xrx500_pae_ip_set_add(struct xrx500_pae_ip_key *set,
 	if (xrx500_pae_ip_set_contains(set, *cnt, key))
 		return;
 	if (*cnt >= cap) {
-		*overflow = true;
+		if (overflow)
+			*overflow = true;
 		return;
 	}
 	set[(*cnt)++] = *key;
@@ -160,7 +161,7 @@ static void xrx500_pae_ft_flush_ep_subif(u8 ep_id, u16 subif_id, bool all_ep)
 	struct xrx500_pae_ip_key victim_ips[8];
 	struct xrx500_pae_ip_key survivor_ips[24];
 	unsigned int victim_cnt = 0, survivor_cnt = 0;
-	bool victim_overflow = false, survivor_overflow = false;
+	bool victim_overflow = false;
 	LIST_HEAD(doomed);
 	bool call_hw;
 
@@ -219,7 +220,7 @@ static void xrx500_pae_ft_flush_ep_subif(u8 ep_id, u16 subif_id, bool all_ep)
 				xrx500_pae_ip_set_add(survivor_ips,
 						      &survivor_cnt,
 						      ARRAY_SIZE(survivor_ips),
-						      &survivor_overflow,
+						      NULL,
 						      &entry->out_ip);
 			}
 		}

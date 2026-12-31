@@ -480,6 +480,8 @@ err_fw_init:
 		WRITE_ONCE(priv->ipc_ready, false);
 		WRITE_ONCE(priv->fw_ready, false);
 		wav500_w32(priv, WAV500_IRQ_MASK, 0);
+		/* Stop DCDP/UMT/DMA1TX before putting WAV500 CPUs into reset */
+		wav500_dcdp_teardown(priv);
 		wav500_put_cpus_to_reset(priv);
 		if (priv->irq_requested)
 			synchronize_irq(priv->irq);

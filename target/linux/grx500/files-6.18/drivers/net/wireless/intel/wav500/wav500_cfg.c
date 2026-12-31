@@ -2711,6 +2711,8 @@ void wav500_fatal_work(struct work_struct *w)
 	if (!READ_ONCE(priv->fw_ready)) {
 		/* Stop DCDP/UMT/DMA1TX and flush PAE before clearing VIF state
 		 * so the dead radio receives no further HW DMA or doorbells.
+		 * SW rings & link_wd_work stay for pci_remove() (cancelling
+		 * link_wd_work under wiphy_lock would AB-BA deadlock).
 		 */
 		wav500_dcdp_teardown(priv);
 		priv->radio_on = false;

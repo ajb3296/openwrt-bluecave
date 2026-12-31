@@ -336,6 +336,8 @@ int xrx500_umt_set_mode(u32 umt_id, u32 ep_id, enum xrx500_umt_mode umt_mode,
 	sw_pa = phy_dst + 4U;
 
 	port = &ctx->ports[umt_id];
+	if (!ep_id || READ_ONCE(port->ep_id) != ep_id)
+		return -EINVAL;
 	if (READ_ONCE(port->sw_timer_init))
 		hrtimer_cancel(&port->sw_timer);
 
@@ -405,7 +407,9 @@ int xrx500_umt_enable(u32 umt_id, u32 ep_id, bool enable)
 		return -EINVAL;
 
 	port = &ctx->ports[umt_id];
-	if (READ_ONCE(port->sw_timer_init) && !enable)
+	if (!ep_id || READ_ONCE(port->ep_id) != ep_id)
+		return -EINVAL;
+	if (READ_ONCE(port->sw_timer_init))
 		hrtimer_cancel(&port->sw_timer);
 
 	spin_lock_irqsave(&port->lock, flags);
@@ -446,7 +450,9 @@ int xrx500_umt_release(u32 umt_id, u32 ep_id)
 		return -EINVAL;
 
 	port = &ctx->ports[umt_id];
-	if (port->sw_timer_init)
+	if (!ep_id || READ_ONCE(port->ep_id) != ep_id)
+		return -EINVAL;
+	if (READ_ONCE(port->sw_timer_init))
 		hrtimer_cancel(&port->sw_timer);
 
 	spin_lock_irqsave(&port->lock, flags);

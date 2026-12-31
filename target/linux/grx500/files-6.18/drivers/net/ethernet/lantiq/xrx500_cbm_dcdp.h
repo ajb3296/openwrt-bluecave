@@ -339,6 +339,33 @@ err_unlock:
 }
 EXPORT_SYMBOL_GPL(xrx500_dcdp_register_radio);
 
+/* Caller must hold xrx500_dcdp_lock after synchronize_net() + PAE flush. */
+static void xrx500_dcdp_release_hw_locked(struct xrx500_cbm *priv,
+					  struct xrx500_dcdp_port *port,
+					  u32 ep_id)
+{
+	if (priv)
+		xrx500_cbm_qidt_set(priv, ep_id, 255);
+
+	xrx500_umt_enable(port->umt_id, ep_id, false);
+	if (port->dma_ch_open) {
+		if (ltq_dma_chan_off(port->dma_ch))
+			ltq_dma_chan_reset(port->dma_ch);
+		port->dma_ch_open = false;
+	}
+	if (priv) {
+		u32 off = port->tmu_port * XRX500_DQM_CPU_STRIDE;
+
+		cbm_w32(priv->dqm, XRX500_DQM_CPU_CFG_OFF + off, 0);
+		wmb();
+	}
+	ltq_dma_chan_desc_clear(port->dma_ch);
+	ltq_dma_chan_desc_free(port->dma_ch);
+	ltq_free_dma(port->dma_ch);
+	xrx500_umt_release(port->umt_id, ep_id);
+	memset(port, 0, sizeof(*port));
+}
+
 void xrx500_dcdp_unregister_radio(struct xrx500_dcdp_port *port)
 {
 	struct xrx500_cbm *priv = xrx500_dcdp_get_cbm();
@@ -367,26 +394,7 @@ void xrx500_dcdp_unregister_radio(struct xrx500_dcdp_port *port)
 	xrx500_pae_ft_flush_ep_subif((u8)ep_id, 0, true);
 
 	mutex_lock(&xrx500_dcdp_lock);
-	if (priv)
-		xrx500_cbm_qidt_set(priv, ep_id, 255);
-
-	xrx500_umt_enable(port->umt_id, ep_id, false);
-	if (port->dma_ch_open) {
-		if (ltq_dma_chan_off(port->dma_ch))
-			ltq_dma_chan_reset(port->dma_ch);
-		port->dma_ch_open = false;
-	}
-	if (priv) {
-		u32 off = port->tmu_port * XRX500_DQM_CPU_STRIDE;
-
-		cbm_w32(priv->dqm, XRX500_DQM_CPU_CFG_OFF + off, 0);
-		wmb();
-	}
-	ltq_dma_chan_desc_clear(port->dma_ch);
-	ltq_dma_chan_desc_free(port->dma_ch);
-	ltq_free_dma(port->dma_ch);
-	xrx500_umt_release(port->umt_id, ep_id);
-	memset(port, 0, sizeof(*port));
+	xrx500_dcdp_release_hw_locked(priv, port, ep_id);
 	mutex_unlock(&xrx500_dcdp_lock);
 
 	pr_info("xrx500-dcdp: unregistered ep=%u\n", ep_id);
@@ -433,7 +441,7 @@ int xrx500_dcdp_reset_port(struct xrx500_dcdp_port *port)
 	ret = ltq_dma_chan_desc_cfg(port->dma_ch, port->rx_out.dma,
 				    port->rx_out.entries);
 	if (ret)
-		goto out_unlock;
+		goto err_release;
 	ltq_dma_chan_irq_disable(port->dma_ch);
 
 	xrx500_umt_sw_set_dqpc(port->umt_id,
@@ -441,17 +449,21 @@ int xrx500_dcdp_reset_port(struct xrx500_dcdp_port *port)
 			       port->tmu_port * XRX500_DQM_CPU_STRIDE);
 	ret = xrx500_umt_enable(port->umt_id, ep_id, true);
 	if (ret)
-		goto out_unlock;
+		goto err_release;
 	ret = ltq_dma_chan_on(port->dma_ch);
-	if (ret) {
-		xrx500_umt_enable(port->umt_id, ep_id, false);
-		goto out_unlock;
-	}
+	if (ret)
+		goto err_release;
 	port->dma_ch_open = true;
 	WRITE_ONCE(port->active, true);
-
-out_unlock:
 	port->unregistering = false;
+	mutex_unlock(&xrx500_dcdp_lock);
+	return 0;
+
+err_release:
+	/* Release all DMA/UMT/QIDT/DQM resources on partial reset failure so
+	 * nothing leaks and a subsequent register_radio() starts cleanly.
+	 */
+	xrx500_dcdp_release_hw_locked(priv, port, ep_id);
 	mutex_unlock(&xrx500_dcdp_lock);
 	return ret;
 }

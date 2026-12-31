@@ -1313,7 +1313,10 @@ int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 			     time_after(jiffies,
 					priv->stas[i].last_poll_jiffies +
 					msecs_to_jiffies(30000U)))) {
-				priv->stas[i].last_poll_jiffies = jiffies;
+				unsigned long nstamp = jiffies;
+
+				priv->stas[i].last_poll_jiffies =
+					nstamp ? nstamp : 1UL;
 				need_poll = true;
 				poll_sid = priv->stas[i].sid;
 			}
