@@ -29,7 +29,7 @@ payload.
  #include <linux/kernel.h>
  #include <linux/list.h>
  #include <linux/mod_devicetable.h>
-@@ -271,6 +273,6 @@
+@@ -271,7 +273,7 @@
  #define TMU_EPTT0_DEFAULT		0x120
  #define TMU_QTHT0_DEFAULT		0x00011320U
 -#define TMU_QTHT1_DEFAULT		((TMU_EPTT0_DEFAULT / 8) / 2)
@@ -37,7 +37,9 @@ payload.
 +#define TMU_QTHT1_DEFAULT		0x00C0
 +#define TMU_QTHT2_DEFAULT		0x0100
  #define TMU_QTHT3_DEFAULT		0x0FFF
- #define TMU_QTHT4_0_DEFAULT		0x0004
+-#define TMU_QTHT4_0_DEFAULT		0x0004
++#define TMU_QTHT4_0_DEFAULT		0x0020
+ #define TMU_QTHT4_1_DEFAULT		0x0000
 @@ -688,6 +690,43 @@
  static __maybe_unused DEFINE_SPINLOCK(xrx500_cbm_tx_lock);
  static DEFINE_SPINLOCK(xrx500_cbm_tmu_lock);

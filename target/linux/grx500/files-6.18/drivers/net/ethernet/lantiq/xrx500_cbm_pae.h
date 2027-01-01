@@ -111,6 +111,7 @@ struct xrx500_pae_l2_entry {
 	u8 ep_id;
 	u16 subif_id;
 	bool is_wlan;
+	bool stale;
 	struct net_device *dev;
 };
 
@@ -147,25 +148,54 @@ static int xrx500_pae_resolve_port(struct net_device *dev, const u8 *dst_mac,
 				   bool *is_wan, bool *is_wlan, u8 *port,
 				   u16 *out_subif);
 
+static bool xrx500_pae_l2_del_entry_locked(struct xrx500_pae_l2_entry *e,
+					   bool call_hw, bool hw_ok)
+{
+	if (call_hw) {
+		int err = hw_ok ? xrx500_pae_ops->mac_del(xrx500_pae_ctx,
+							  e->mac) : -ENODEV;
+		if (err) {
+			pr_warn_ratelimited("xrx500-cbm: L2 mac_del %pM failed: %d (keeping for retry)\n",
+					    e->mac, err);
+			e->stale = true;
+			e->dev = NULL;
+			return false;
+		}
+	}
+	list_del(&e->list);
+	if (xrx500_pae_l2_cnt)
+		xrx500_pae_l2_cnt--;
+	kfree(e);
+	return true;
+}
+
+static void xrx500_pae_l2_retry_stale_locked(void)
+{
+	struct xrx500_pae_l2_entry *e, *tmp;
+	bool hw_ok;
+
+	if (!xrx500_pae_ops || !xrx500_pae_ops->mac_del)
+		return;
+	hw_ok = try_module_get(xrx500_pae_ops->owner);
+	if (!hw_ok)
+		return;
+
+	list_for_each_entry_safe(e, tmp, &xrx500_pae_l2_list, list) {
+		if (!e->stale)
+			continue;
+		xrx500_pae_l2_del_entry_locked(e, true, true);
+	}
+	module_put(xrx500_pae_ops->owner);
+}
+
 static void xrx500_pae_l2_flush_all_locked(bool call_hw)
 {
 	struct xrx500_pae_l2_entry *e, *tmp;
 	bool hw_ok = call_hw && xrx500_pae_ops && xrx500_pae_ops->mac_del &&
 		     try_module_get(xrx500_pae_ops->owner);
 
-	list_for_each_entry_safe(e, tmp, &xrx500_pae_l2_list, list) {
-		list_del(&e->list);
-		if (xrx500_pae_l2_cnt)
-			xrx500_pae_l2_cnt--;
-		if (hw_ok) {
-			int err = xrx500_pae_ops->mac_del(xrx500_pae_ctx,
-							  e->mac);
-			if (err)
-				pr_warn_ratelimited("xrx500-cbm: L2 mac_del %pM failed: %d\n",
-						    e->mac, err);
-		}
-		kfree(e);
-	}
+	list_for_each_entry_safe(e, tmp, &xrx500_pae_l2_list, list)
+		xrx500_pae_l2_del_entry_locked(e, call_hw, hw_ok);
 	if (hw_ok)
 		module_put(xrx500_pae_ops->owner);
 	if (xrx500_pae_l2_bridge) {
@@ -182,21 +212,15 @@ static void xrx500_pae_l2_flush_ep_subif_locked(u8 ep_id, u16 subif_id,
 		     try_module_get(xrx500_pae_ops->owner);
 
 	list_for_each_entry_safe(e, tmp, &xrx500_pae_l2_list, list) {
+		if (e->stale) {
+			xrx500_pae_l2_del_entry_locked(e, true, hw_ok);
+			continue;
+		}
 		if (e->ep_id != ep_id)
 			continue;
 		if (!all_ep && (!e->is_wlan || e->subif_id != subif_id))
 			continue;
-		list_del(&e->list);
-		if (xrx500_pae_l2_cnt)
-			xrx500_pae_l2_cnt--;
-		if (hw_ok) {
-			int err = xrx500_pae_ops->mac_del(xrx500_pae_ctx,
-							  e->mac);
-			if (err)
-				pr_warn_ratelimited("xrx500-cbm: L2 mac_del %pM failed: %d\n",
-						    e->mac, err);
-		}
-		kfree(e);
+		xrx500_pae_l2_del_entry_locked(e, true, hw_ok);
 	}
 	if (hw_ok)
 		module_put(xrx500_pae_ops->owner);
@@ -209,19 +233,13 @@ static void xrx500_pae_l2_flush_dev_locked(struct net_device *ndev)
 		     try_module_get(xrx500_pae_ops->owner);
 
 	list_for_each_entry_safe(e, tmp, &xrx500_pae_l2_list, list) {
+		if (e->stale) {
+			xrx500_pae_l2_del_entry_locked(e, true, hw_ok);
+			continue;
+		}
 		if (e->dev != ndev)
 			continue;
-		list_del(&e->list);
-		if (xrx500_pae_l2_cnt)
-			xrx500_pae_l2_cnt--;
-		if (hw_ok) {
-			int err = xrx500_pae_ops->mac_del(xrx500_pae_ctx,
-							  e->mac);
-			if (err)
-				pr_warn_ratelimited("xrx500-cbm: L2 mac_del %pM failed: %d\n",
-						    e->mac, err);
-		}
-		kfree(e);
+		xrx500_pae_l2_del_entry_locked(e, true, hw_ok);
 	}
 	if (hw_ok)
 		module_put(xrx500_pae_ops->owner);
@@ -315,7 +333,11 @@ static void xrx500_pae_l2_work_fn(struct work_struct *work)
 	    !xrx500_pae_ops->mac_add || !xrx500_pae_ops->mac_del)
 		goto out_unlock;
 
-	if (xrx500_pae_l2_bridge && br_vlan_enabled(xrx500_pae_l2_bridge))
+	xrx500_pae_l2_retry_stale_locked();
+
+	if (xrx500_pae_l2_bridge &&
+	    (br_vlan_enabled(xrx500_pae_l2_bridge) ||
+	     !xrx500_pae_is_primary_bridge(xrx500_pae_l2_bridge)))
 		xrx500_pae_l2_flush_all_locked(true);
 
 	switch (w->evt) {
@@ -352,7 +374,7 @@ static void xrx500_pae_l2_work_fn(struct work_struct *work)
 			break;
 
 		e = xrx500_pae_l2_find_locked(w->mac);
-		if (e && e->ep_id == ep && e->subif_id == subif &&
+		if (e && !e->stale && e->ep_id == ep && e->subif_id == subif &&
 		    e->is_wlan == is_wlan && e->dev == dev)
 			break;
 
@@ -380,15 +402,18 @@ static void xrx500_pae_l2_work_fn(struct work_struct *work)
 				e->ep_id = ep;
 				e->subif_id = subif;
 				e->is_wlan = is_wlan;
+				e->stale = false;
 				e->dev = dev;
 			}
 		}
 		module_put(xrx500_pae_ops->owner);
 		break;
 	}
-	case XRX500_L2_EVT_DEL:
+	case XRX500_L2_EVT_DEL: {
+		bool hw_ok;
+
 		e = xrx500_pae_l2_find_locked(w->mac);
-		if (!e || e->dev != dev)
+		if (!e || e->stale || e->dev != dev)
 			break;
 		/* Keep still-authorized WLAN STAs across bridge FDB aging;
 		 * real STA disconnect/deauth evicts synchronously via
@@ -398,19 +423,12 @@ static void xrx500_pae_l2_work_fn(struct work_struct *work)
 		    xrx500_dcdp_resolve_subif(dev, w->mac, &ep, &subif) == 0 &&
 		    ep == e->ep_id && subif == e->subif_id)
 			break;
-		if (try_module_get(xrx500_pae_ops->owner)) {
-			int err = xrx500_pae_ops->mac_del(xrx500_pae_ctx,
-							  e->mac);
+		hw_ok = try_module_get(xrx500_pae_ops->owner);
+		xrx500_pae_l2_del_entry_locked(e, true, hw_ok);
+		if (hw_ok)
 			module_put(xrx500_pae_ops->owner);
-			if (err)
-				pr_warn_ratelimited("xrx500-cbm: L2 mac_del %pM failed: %d\n",
-						    e->mac, err);
-		}
-		list_del(&e->list);
-		if (xrx500_pae_l2_cnt)
-			xrx500_pae_l2_cnt--;
-		kfree(e);
 		break;
+	}
 
 	case XRX500_L2_EVT_FLUSH_DEV:
 		if (dev == xrx500_pae_l2_bridge)
@@ -523,6 +541,16 @@ static int xrx500_pae_netdev_event(struct notifier_block *nb,
 	case NETDEV_UNREGISTER:
 	case NETDEV_CHANGEUPPER:
 		xrx500_pae_l2_queue(XRX500_L2_EVT_FLUSH_DEV, dev, NULL);
+		break;
+	case NETDEV_CHANGENAME:
+		if (netif_is_bridge_master(dev)) {
+			if (xrx500_pae_is_primary_bridge(dev))
+				xrx500_pae_l2_queue(XRX500_L2_EVT_RESYNC,
+						    dev, NULL);
+			else
+				xrx500_pae_l2_queue(XRX500_L2_EVT_FLUSH_DEV,
+						    dev, NULL);
+		}
 		break;
 	case NETDEV_UP:
 		if (xrx500_pae_is_primary_bridge(dev))

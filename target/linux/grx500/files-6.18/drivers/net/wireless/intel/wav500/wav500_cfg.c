@@ -757,6 +757,13 @@ err_rollback:
 	return ret;
 }
 
+static void wav500_invalidate_recovery_snap(struct wav500_priv *priv)
+{
+	mutex_lock(&priv->fw_boot_lock);
+	wav500_recovery_snap_free(priv);
+	mutex_unlock(&priv->fw_boot_lock);
+}
+
 static int wav500_cfg_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 				    struct cfg80211_ap_update *info)
 {
@@ -809,6 +816,8 @@ static int wav500_cfg_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 
 	ret = wav500_umi_set_beacon(vif->priv, vif->vap_id,
 				    head, head_len, tail, tail_len);
+	if (!ret)
+		wav500_invalidate_recovery_snap(vif->priv);
 	kfree(saved_head);
 	kfree(saved_tail);
 	return ret;
@@ -846,6 +855,7 @@ static int wav500_cfg_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	u16 sids[WAV500_MAX_STAS];
 	int i, n;
 
+	wav500_invalidate_recovery_snap(priv);
 	vif->ap_started = false;
 	WRITE_ONCE(priv->test_ap_active, false);
 	wav500_vif_clear_igtk(vif);
@@ -979,6 +989,8 @@ static int wav500_cfg_del_virtual_intf(struct wiphy *wiphy,
 
 	bool cancel_scan = false;
 
+	wav500_invalidate_recovery_snap(priv);
+
 	spin_lock_bh(&priv->dp_lock);
 	if (priv->scanning && priv->scan_req && priv->scan_req->wdev == wdev) {
 		priv->scan_aborted = true;
@@ -1098,6 +1110,7 @@ static int wav500_cfg_add_key(struct wiphy *wiphy, struct net_device *netdev,
 		vif->igtk_ipn[slot] = ipn;
 		vif->igtk_valid[slot] = true;
 		spin_unlock_irqrestore(&vif->igtk_lock, flags);
+		wav500_invalidate_recovery_snap(priv);
 		return 0;
 	}
 	if (key_index > 3)
@@ -1118,6 +1131,7 @@ static int wav500_cfg_add_key(struct wiphy *wiphy, struct net_device *netdev,
 				vif->key_len[key_index] = (u8)params->key_len;
 				vif->key_cipher[key_index] = params->cipher;
 			}
+			wav500_invalidate_recovery_snap(priv);
 		}
 		return ret;
 	}
@@ -1140,6 +1154,7 @@ static int wav500_cfg_del_key(struct wiphy *wiphy, struct net_device *netdev,
 		if (vif->igtk_active == key_index)
 			vif->igtk_active = 0;
 		spin_unlock_irqrestore(&vif->igtk_lock, flags);
+		wav500_invalidate_recovery_snap(vif->priv);
 		return 0;
 	}
 	if (!pairwise && key_index <= 3) {
@@ -1150,6 +1165,7 @@ static int wav500_cfg_del_key(struct wiphy *wiphy, struct net_device *netdev,
 		vif->key_cipher[key_index] = 0;
 		if (vif->def_key_valid && vif->def_key_idx == key_index)
 			vif->def_key_valid = false;
+		wav500_invalidate_recovery_snap(vif->priv);
 	}
 
 	/* Confirmed against vendor mtlk.ko (_del_key): WAV500 FW has no
@@ -1181,6 +1197,7 @@ static int wav500_cfg_set_default_key(struct wiphy *wiphy,
 			vif->def_key_idx = key_index;
 			vif->def_key_mcast = is_group;
 			vif->def_key_valid = true;
+			wav500_invalidate_recovery_snap(priv);
 		}
 		return ret;
 	}
@@ -1205,6 +1222,7 @@ static int wav500_cfg_set_default_mgmt_key(struct wiphy *wiphy,
 	}
 	vif->igtk_active = key_index;
 	spin_unlock_irqrestore(&vif->igtk_lock, flags);
+	wav500_invalidate_recovery_snap(vif->priv);
 	return 0;
 }
 
@@ -2812,7 +2830,7 @@ static int wav500_recover_restore_aps(struct wav500_priv *priv,
 		}
 	}
 	if (first_vap < 0 || !snap->op_freq)
-		return 0;
+		return -EINVAL;
 
 	ret = wav500_umi_pre_activate(priv);
 	if (ret)
@@ -3147,8 +3165,11 @@ void wav500_fatal_work(struct work_struct *w)
 		}
 	}
 
-	/* Attempt automatic firmware reload & AP restoration (rate-limited) */
-	if (snap && !READ_ONCE(priv->removing)) {
+	/* Attempt automatic firmware reload & AP restoration (rate-limited).
+	 * Firmware reboot runs even if snapshot allocation failed so the radio
+	 * does not stay permanently offline on transient OOM.
+	 */
+	if (!READ_ONCE(priv->removing)) {
 		if (priv->last_recovery_jiffies &&
 		    time_after(jiffies,
 			       priv->last_recovery_jiffies + msecs_to_jiffies(300000U)))
@@ -3169,6 +3190,9 @@ void wav500_fatal_work(struct work_struct *w)
 			ret = wav500_reboot_firmware_locked(priv);
 			if (ret) {
 				dev_err(dev, "recovery: firmware reboot failed: %d\n", ret);
+			} else if (!snap) {
+				dev_warn(dev,
+					 "recovery: firmware rebooted without snapshot (OOM); APs left offline\n");
 			} else {
 				/* Restore software BIP-CMAC-128 IGTK state */
 				for (v = 0; v < WAV500_MAX_VAPS; v++) {

@@ -1,0 +1,66 @@
+From: Blue Cave OpenWrt Bringup Contributors
+Subject: [PATCH] grx500: resolve GSWIP 3.0 FDB bridge FID via user ports and verify HDMA reset off
+
+1. lantiq_gswip_common.c:
+   Because GSWIP does not set ds->fdb_isolation, the DSA core zeroes
+   db.bridge.num before calling port_fdb_{add,del}. Previously
+   gswip_port_fdb() wrote fid = bridge.num (0), placing static/host FDB
+   entries in FID 0 instead of the bridge's actual forwarding domain.
+   Resolve the bridge number from a user port belonging to bridge.dev
+   whenever bridge.num is 0.
+2. dma/hdma.c:
+   In ltq_dma_chan_reset(), also check that DMA_CCTRL_ON is cleared after
+   DMA_CCTRL_RST finishes so a wedged DMA channel never reports reset
+   success while still active.
+
+---
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -1598,13 +1598,26 @@
+ 	int err;
+ 
+ 	/* Where the model confines destination lookup to a forwarding domain,
+-	 * plant the entry in @bridge.num rather than calling gswip_port_fid():
+-	 * for host FDB entries on the CPU port, dsa_to_port(ds, port)->bridge
+-	 * is NULL and gswip_port_fid() would place them in the standalone FID
+-	 * instead of the bridge's FID.
++	 * plant the entry in the bridge's forwarding domain rather than calling
++	 * gswip_port_fid() (for host FDB entries on the CPU port, dp->bridge is
++	 * NULL). Because GSWIP does not set ds->fdb_isolation, the DSA core
++	 * zeroes bridge.num before calling port_fdb_{add,del}, so resolve the
++	 * bridge number from a user port belonging to bridge.dev.
+ 	 */
+ 	if (priv->hw_info->port_set_fid) {
+-		fid = bridge.num;
++		if (bridge.num) {
++			fid = bridge.num;
++		} else if (bridge.dev) {
++			struct dsa_port *dp;
++
++			dsa_switch_for_each_user_port(dp, ds) {
++				if (dsa_port_bridge_dev_get(dp) == bridge.dev &&
++				    dp->bridge) {
++					fid = dp->bridge->num;
++					break;
++				}
++			}
++		}
+ 	} else {
+ 		for (i = vlan_start; i < ARRAY_SIZE(priv->vlans); i++) {
+ 			if (priv->vlans[i].bridge == bridge.dev) {
+--- a/drivers/net/ethernet/lantiq/dma/hdma.c
++++ b/drivers/net/ethernet/lantiq/dma/hdma.c
+@@ -1531,10 +1531,10 @@
+ 	while (i > 0 && ((reg = ltq_dma_r32(pctrl, DMA_CCTRL)) & DMA_CCTRL_RST))
+ 		i--;
+ 	spin_unlock_irqrestore(&pctrl->ctrl_lock, flags);
+-	if (i == 0 && (reg & DMA_CCTRL_RST)) {
++	if ((i == 0 && (reg & DMA_CCTRL_RST)) || (reg & DMA_CCTRL_ON)) {
+ 		mutex_unlock(&pch->ch_lock);
+-		dev_err(pctrl->dev, "%s chan %d reset failed\n",
+-			pctrl->name, pch->nr);
++		dev_err(pctrl->dev, "%s chan %d reset failed (cctrl=0x%x)\n",
++			pctrl->name, pch->nr, reg);
+ 		return -ETIMEDOUT;
+ 	}
+ 	pch->rst = 1;

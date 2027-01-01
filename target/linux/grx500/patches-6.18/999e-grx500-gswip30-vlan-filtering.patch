@@ -308,7 +308,17 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
  		err = gswip_vlan_active_remove(priv, idx);
  		if (err) {
  			dev_err(priv->dev, "failed to write active VLAN: %d\n",
-@@ -1274,6 +1425,14 @@
+@@ -1250,6 +1401,9 @@
+ 			"port %d failed to leave its forwarding domain: %d\n",
+ 			port, err);
+ 
++	if (gswip_vlan_direct_vid(priv))
++		gswip_port_commit_pvid(priv, port);
++
+ 	gswip_port_fast_age(ds, port);
+ }
+ 
+@@ -1274,6 +1428,14 @@
  			idx = i;
  			break;
  		}

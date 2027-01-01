@@ -226,6 +226,22 @@ int xrx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 		       port->dma_cid, ret);
 		goto err_umt_release;
 	}
+
+	/* Always pulse DMA_CCTRL_RST before allocating/configuring the ring so
+	 * DMA1TX starts at descriptor slot 0 after a prior radio teardown.
+	 * If reset fails, quarantine the channel instead of releasing it back
+	 * to the DMA pool.
+	 */
+	ret = ltq_dma_chan_reset(port->dma_ch);
+	if (ret) {
+		pr_err("xrx500-dcdp: chan_reset(ch%u) failed: %d (quarantining)\n",
+		       port->dma_cid, ret);
+		xrx500_umt_release(port->umt_id, ep_id);
+		port->dma_stuck = true;
+		mutex_unlock(&xrx500_dcdp_lock);
+		return ret;
+	}
+
 	ret = ltq_dma_chan_desc_alloc(port->dma_ch, rx_ring_entries);
 	if (ret) {
 		pr_err("xrx500-dcdp: desc_alloc(ch%u, %u) failed: %d\n",
@@ -240,15 +256,6 @@ int xrx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 	memset(rx_va, 0, rx_ring_entries * XRX500_DCDP_RING_DESC_SIZE);
 	wmb();
 
-	/* Always pulse DMA_CCTRL_RST before desc_cfg so DMA1TX starts at
-	 * descriptor slot 0 (dma_cdba == rx_phys) after a prior radio teardown.
-	 */
-	ret = ltq_dma_chan_reset(port->dma_ch);
-	if (ret) {
-		pr_err("xrx500-dcdp: chan_reset(ch%u) failed: %d\n",
-		       port->dma_cid, ret);
-		goto err_desc_free;
-	}
 	ret = ltq_dma_chan_desc_cfg(port->dma_ch, rx_phys, rx_ring_entries);
 	if (ret) {
 		pr_err("xrx500-dcdp: desc_cfg(ch%u) failed: %d\n",
