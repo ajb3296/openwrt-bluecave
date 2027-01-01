@@ -268,7 +268,44 @@ the GRX500 SoC datapath:
  
  				err = gswip_xrx500_pmac_write(priv,
  							      GSWIP_XRX500_PMAC_TABLE_EGRESS,
-@@ -1056,6 +1084,10 @@ static int gswip_xrx500_setup(struct dsa
+@@ -934,8 +962,36 @@ static int gswip_xrx500_pmac_bpmap(struc
+ 		err = gswip_xrx500_pmac_write(priv,
+ 					      GSWIP_XRX500_PMAC_TABLE_BPMAP,
+ 					      15, val);
+ 		if (err)
+ 			return err;
++
++		/* GSWIP-R: also assert WAN egress queue backpressure toward
++		 * WLAN DCDP DMA1TX ch 7/8 (EP 8/9) and LAN P2P ch 0..3 so
++		 * 802.11ac A-MPDU upload bursts buffer in the 1024-entry
++		 * rx_out ring instead of overflowing GSWIP-R SRAM
++		 * (TxAcmDroppedPkts). Omit BIT(15) rxPortMask so WAN RX
++		 * (download) congestion never stalls upload DMA channels.
++		 */
++		if (gswip_xrx500_model(priv)->enable_all_ports) {
++			static const u8 bp_chans[] = { 0, 1, 2, 3, 7, 8 };
++			unsigned int i;
++
++			for (i = 0; i < ARRAY_SIZE(bp_chans); i++) {
++				u8 ch = bp_chans[i];
++				u16 wval[5] = {
++					0,
++					all_user_qmask & 0xFFFF,
++					(all_user_qmask >> 16) & 0xFFFF,
++					0, 0
++				};
++
++				err = gswip_xrx500_pmac_write(priv,
++							      GSWIP_XRX500_PMAC_TABLE_BPMAP,
++							      ch, wval);
++				if (err)
++					return err;
++			}
++		}
+ 	}
+ 
+ 	return 0;
+@@ -1056,6 +1112,10 @@ static int gswip_xrx500_setup(struct dsa
  			 */
  			regmap_set_bits(priv->gswip, GSWIP_PCE_PCTRL_3p(port),
  					GSWIP_PCE_PCTRL_3_LNDIS);

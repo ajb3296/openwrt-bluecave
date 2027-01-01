@@ -976,6 +976,22 @@ static void gswip_pae_reclaim_work_fn(struct work_struct *work)
 	mutex_unlock(&pae->lock);
 }
 
+static u32 gswip_pae_byte_delta(u32 cur, u32 prev)
+{
+	/*
+	 * A genuine 32-bit byte-counter wraparound between stats polls only
+	 * occurs when prev is in the upper half and cur has wrapped into the
+	 * lower half (at 1 Gbps a 2 GiB advance takes >17 s vs ~2 s polls).
+	 * If cur < prev while prev is small, the HW counter was reset or
+	 * glitched; report cur rather than underflowing by ~4 GiB.
+	 */
+	if (cur >= prev)
+		return cur - prev;
+	if (prev >= 0x80000000U && cur < 0x40000000U)
+		return (u32)(cur - prev);
+	return cur;
+}
+
 static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 {
 	struct gswip_pae_node *old_n = &pae->nodes[old_slot];
@@ -1110,7 +1126,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 	 */
 	if (gswip_pae_rtbl_read(pae->priv, &rop) == 0) {
 		u32 post_bytes = (u32)rop.val[10] | ((u32)rop.val[11] << 16);
-		u32 extra = post_bytes - pre_bytes;
+		u32 extra = gswip_pae_byte_delta(post_bytes, pre_bytes);
 
 		new_n->pending_bytes += extra;
 	}
@@ -1610,7 +1626,8 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 			u32 cur_bytes = (u32)rop.val[10] |
 					((u32)rop.val[11] << 16);
 
-			pae->stat_bytes += (u64)(u32)(cur_bytes - n->last_bytes) +
+			pae->stat_bytes += (u64)gswip_pae_byte_delta(cur_bytes,
+								     n->last_bytes) +
 					   n->pending_bytes;
 			n->pending_bytes = 0;
 			if (rop.val[12] & BIT(15))
@@ -1803,7 +1820,8 @@ static int gswip_pae_flow_stats(void *ctx, u16 handle,
 
 	hit = !!(op.val[12] & BIT(15));
 	cur_bytes = (u32)op.val[10] | ((u32)op.val[11] << 16);
-	delta = (u64)(u32)(cur_bytes - n->last_bytes) + n->pending_bytes;
+	delta = (u64)gswip_pae_byte_delta(cur_bytes, n->last_bytes) +
+		n->pending_bytes;
 	n->last_bytes = cur_bytes;
 	n->pending_bytes = 0;
 	n->total_bytes += delta;
