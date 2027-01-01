@@ -877,8 +877,11 @@ static ssize_t recovery_trigger_store(struct device *dev,
 	ret = kstrtobool(buf, &val);
 	if (ret)
 		return ret;
-	if (val)
+	if (val) {
+		if (READ_ONCE(priv->recovering))
+			return -EBUSY;
 		wav500_trigger_recovery(priv, "manual sysfs request");
+	}
 	return count;
 }
 static DEVICE_ATTR_RW(recovery_trigger);
@@ -1337,6 +1340,7 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 	pci_free_irq_vectors(pdev);
 	cancel_work_sync(&priv->radar_work);
 	cancel_work_sync(&priv->fatal_work);
+	wav500_recovery_snap_free(priv);
 	wav500_dma_stop_watchdog(priv);
 	wiphy_lock(priv->wiphy);
 	wav500_coc_stop(priv);

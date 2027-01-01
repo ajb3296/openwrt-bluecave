@@ -1370,6 +1370,21 @@ void wav500_sta_unregister(struct wav500_priv *priv, u8 vap_id, const u8 *mac)
 		synchronize_net();
 }
 
+/* Mark all STAs unauthorized in hardirq on MAC_FATAL while preserving used/MAC
+ * entries so wav500_fatal_work() can snapshot them and notify hostapd via
+ * synthetic RX Deauth before clearing the table.
+ */
+void wav500_sta_deauth_all_atomic(struct wav500_priv *priv)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	for (i = 0; i < WAV500_MAX_STAS; i++)
+		WRITE_ONCE(priv->stas[i].authorized, false);
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
+}
+
 void wav500_sta_clear_all_atomic(struct wav500_priv *priv)
 {
 	unsigned long flags;

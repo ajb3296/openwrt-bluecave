@@ -393,7 +393,11 @@ void wav500_ipc_poll_rx(struct wav500_priv *priv)
 				       sizeof(priv->man_slot_msg_ids));
 				memset(priv->man_slot_quarantine_until, 0,
 				       sizeof(priv->man_slot_quarantine_until));
-				wav500_sta_clear_all_atomic(priv);
+				/* Only drop authorized flags in hardirq so
+				 * fatal_work() can snapshot connected STAs for
+				 * hostapd Deauth before clearing the table.
+				 */
+				wav500_sta_deauth_all_atomic(priv);
 				if (priv->man_pending) {
 					priv->man_err = -EIO;
 					priv->man_pending = false;
@@ -3172,7 +3176,7 @@ void wav500_stats_poll(struct wav500_priv *priv)
 	put_unaligned_le16(WAV500_PHY_STATUS_BUF_SIZE, &req[4]);
 	put_unaligned_le16(0, &req[6]);
 	if (wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_PHY_STATUS_REQ, 0,
-				    req, 8, rsp, 8, 2000) == 0) {
+				    req, 8, rsp, 8, 400) == 0) {
 		rmb();
 		phy_ok = true;
 	}
@@ -3184,7 +3188,7 @@ void wav500_stats_poll(struct wav500_priv *priv)
 	put_unaligned_le16(st->db_size, &req[4]);
 	req[6] = 0;
 	if (wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_GET_STATS_DATA, 0,
-				    req, 7, rsp, 7, 2000) == 0 && rsp[6] == 0) {
+				    req, 7, rsp, 7, 400) == 0 && rsp[6] == 0) {
 		rmb();
 		db_ok = true;
 	}
@@ -3222,11 +3226,16 @@ void wav500_stats_poll(struct wav500_priv *priv)
 								  (int)best_raw - 65,
 								  -128, -1);
 					WRITE_ONCE(s->last_rssi, rssi_dbm);
-					if (s->signal_avg == 0)
+					if (s->signal_avg == 0) {
 						s->signal_avg = rssi_dbm;
-					else
-						s->signal_avg = (s8)(((int)s->signal_avg * 7 +
-								      rssi_dbm) / 8);
+					} else {
+						int sum = (int)s->signal_avg * 7 +
+							  (int)rssi_dbm;
+
+						s->signal_avg = (s8)((sum >= 0 ?
+								      sum + 4 :
+								      sum - 4) / 8);
+					}
 				}
 			}
 
@@ -3281,17 +3290,31 @@ out:
 ssize_t wav500_stats_dump(struct wav500_priv *priv, char *buf, size_t len)
 {
 	struct wav500_fw_stats *st = &priv->fw_stats;
+	u16 db_size;
+	int cbw_off, mode_off, scp_off, mcs_off, nss_off;
+	u8 rate_type;
+	bool ready;
 	unsigned long flags;
 	ssize_t n = 0;
 	int i;
 
 	wav500_stats_poll(priv);
 
+	mutex_lock(&st->lock);
+	ready = st->ready;
+	db_size = st->db_size;
+	cbw_off = st->la_cbw_off;
+	mode_off = st->la_mode_off;
+	scp_off = st->la_scp_off;
+	mcs_off = st->la_mcs_off;
+	nss_off = st->la_nss_off;
+	rate_type = st->rate_field_type;
+	mutex_unlock(&st->lock);
+
 	n += scnprintf(buf + n, len - n,
 		       "ready=%u db=%u la=[cbw=%d mode=%d scp=%d mcs=%d nss=%d] rate_type=%u\n",
-		       READ_ONCE(st->ready) ? 1 : 0, st->db_size,
-		       st->la_cbw_off, st->la_mode_off, st->la_scp_off,
-		       st->la_mcs_off, st->la_nss_off, st->rate_field_type);
+		       ready ? 1 : 0, db_size,
+		       cbw_off, mode_off, scp_off, mcs_off, nss_off, rate_type);
 
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS && n < (ssize_t)len - 160; i++) {

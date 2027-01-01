@@ -273,6 +273,8 @@ struct wav500_fw_stats {
 	unsigned long last_poll_jiffies;
 };
 
+struct wav500_recovery_snap;
+
 struct wav500_priv {
 	struct pci_dev *pdev;
 	struct wiphy *wiphy;
@@ -370,6 +372,8 @@ struct wav500_priv {
 	atomic_t recovery_count;
 	u32 recovery_attempts;
 	unsigned long last_recovery_jiffies;
+	struct wav500_recovery_snap *recovery_snap;
+	bool recovering;
 	struct wav500_fw_stats fw_stats;
 	bool radar_pending;
 	bool radar_was_cac;
@@ -600,6 +604,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 int wav500_sta_set_authorized(struct wav500_priv *priv, u8 vap_id,
 			      const u8 *mac, bool authorized);
 void wav500_sta_unregister(struct wav500_priv *priv, u8 vap_id, const u8 *mac);
+void wav500_sta_deauth_all_atomic(struct wav500_priv *priv);
 void wav500_sta_clear_all_atomic(struct wav500_priv *priv);
 int wav500_sta_snapshot_vap(struct wav500_priv *priv, u8 vap_id,
 			    u8 (*macs)[ETH_ALEN], u16 *sids, int max_count);
@@ -615,6 +620,7 @@ int wav500_cfg_register_primary_vif(struct wav500_priv *priv);
 void wav500_cfg_unregister_primary_vif(struct wav500_priv *priv);
 void wav500_radar_work(struct work_struct *w);
 void wav500_fatal_work(struct work_struct *w);
+void wav500_recovery_snap_free(struct wav500_priv *priv);
 void wav500_survey_record_rx(struct wav500_priv *priv, u32 freq, int rssi_dbm);
 bool wav500_any_ap_started(struct wav500_priv *priv);
 

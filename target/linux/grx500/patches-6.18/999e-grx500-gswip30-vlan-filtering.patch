@@ -10,7 +10,11 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
 - Skips legacy ACTIVE_VLAN writes and single-port-bridge writes that
   previously clobbered VIDs 2..6 (port + 1).
 - Indexes VLAN_MAPPING directly by VID with val[0] = FID and valid = true/false.
-- Writes the actual PVID (not slot index) to PCE_DEFPVID(port).
+- Writes the actual PVID (or reserved invalid VID 4095 for PVID-less
+  VLAN-aware trunk ports so 802.1p VID=0 frames are dropped by VIMR) to
+  PCE_DEFPVID(port).
+- Excludes VLAN-aware bridge ports from VLAN_MAPPING[0] so VID=0 frames
+  cannot leak across bridges or bypass VLAN filtering.
 - Rejects conflicting VID assignments across distinct bridges.
 
 ---
@@ -47,7 +51,7 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
  	vlan_active.index = port + 1;
  	vlan_active.table = GSWIP_TABLE_ACTIVE_VLAN;
  	vlan_active.key[0] = GSWIP_VLAN_UNAWARE_PVID;
-@@ -688,6 +705,27 @@
+@@ -688,6 +705,32 @@
  	if (!dsa_port_is_user(dp))
  		return;
  
@@ -58,8 +62,13 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
 +				vinr = GSWIP_PCE_VCTRL_VINR_ALL;
 +				idx = priv->port_pvid[port];
 +			} else {
++				/* IEEE 802.1Q reserves VID 4095 (never valid in
++				 * VLAN_MAPPING), so VID=0 priority-tagged frames
++				 * mapped via VCTRL_VID0 are dropped by VIMR on
++				 * PVID-less trunk ports instead of matching VID 0.
++				 */
 +				vinr = GSWIP_PCE_VCTRL_VINR_TAGGED;
-+				idx = 0;
++				idx = 4095;
 +			}
 +		} else {
 +			vinr = GSWIP_PCE_VCTRL_VINR_ALL;
@@ -75,7 +84,71 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
  	if (br) {
  		u16 pvid = GSWIP_VLAN_UNAWARE_PVID;
  		bool have_pvid = true;
-@@ -985,16 +1023,19 @@
+@@ -748,11 +791,48 @@
+  * breaks more than it fences. The tagging behaviour below is therefore kept and
+  * the limit is documented instead; separating VLANs needs a domain per VLAN.
+  */
++static int gswip_vlan_direct_set_vid0_member(struct gswip_priv *priv,
++					     int port, bool member)
++{
++	struct gswip_pce_table_entry vlan_mapping = { 0 };
++	u16 cpu_ports = dsa_cpu_ports(priv->ds);
++	int err;
++
++	vlan_mapping.index = GSWIP_VLAN_UNAWARE_PVID;
++	vlan_mapping.table = GSWIP_TABLE_VLAN_MAPPING;
++	err = gswip_pce_table_entry_read(priv, &vlan_mapping);
++	if (err)
++		return err;
++
++	if (member) {
++		u16 map_fid = priv->hw_info->port_set_fid ?
++			      gswip_port_fid(priv, port) : 0;
++
++		vlan_mapping.val[0] = map_fid & 0x3f;
++		vlan_mapping.val[1] |= cpu_ports | BIT(port);
++		vlan_mapping.valid = true;
++	} else {
++		vlan_mapping.val[1] &= ~BIT(port);
++		vlan_mapping.val[2] &= ~BIT(port);
++		if (!(vlan_mapping.val[1] & ~cpu_ports)) {
++			vlan_mapping.val[0] = 0;
++			vlan_mapping.val[1] = 0;
++			vlan_mapping.val[2] = 0;
++			vlan_mapping.valid = false;
++		} else {
++			vlan_mapping.valid = true;
++		}
++	}
++
++	return gswip_pce_table_entry_write(priv, &vlan_mapping);
++}
++
+ static int gswip_port_vlan_filtering(struct dsa_switch *ds, int port,
+ 				     bool vlan_filtering,
+ 				     struct netlink_ext_ack *extack)
+ {
+ 	struct gswip_priv *priv = ds->priv;
++	int err;
+ 
+ 	if (vlan_filtering && priv->hw_info->no_vlan_filtering) {
+ 		NL_SET_ERR_MSG_MOD(extack,
+@@ -787,6 +867,14 @@
+ 				GSWIP_PCE_PCTRL_0_TVM);
+ 	}
+ 
++	if (gswip_vlan_direct_vid(priv) &&
++	    dsa_port_bridge_dev_get(dsa_to_port(ds, port))) {
++		err = gswip_vlan_direct_set_vid0_member(priv, port,
++							!vlan_filtering);
++		if (err)
++			return err;
++	}
++
+ 	gswip_port_commit_pvid(priv, port);
+ 
+ 	return 0;
+@@ -985,16 +1073,19 @@
  	if (fid == -1)
  		fid = idx;
  
@@ -104,7 +177,7 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
  	}
  
  	priv->vlans[idx].bridge = bridge;
-@@ -1009,13 +1050,16 @@
+@@ -1009,13 +1100,16 @@
  	struct gswip_pce_table_entry vlan_active = {0,};
  	int err;
  
@@ -128,11 +201,18 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
  	}
  	priv->vlans[idx].bridge = NULL;
  
-@@ -1057,11 +1101,19 @@
+@@ -1057,11 +1151,33 @@
  			return idx;
  		active_vlan_created = true;
  
 -		vlan_mapping.index = idx;
++		if (gswip_vlan_direct_vid(priv) &&
++		    vid == GSWIP_VLAN_UNAWARE_PVID &&
++		    br_vlan_enabled(bridge)) {
++			gswip_port_commit_pvid(priv, port);
++			return 0;
++		}
++
 +		vlan_mapping.index = gswip_vlan_direct_vid(priv) ? vid : idx;
  		vlan_mapping.table = GSWIP_TABLE_VLAN_MAPPING;
 +		if (gswip_vlan_direct_vid(priv) &&
@@ -144,13 +224,20 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
 +			}
 +		}
  	} else {
++		if (gswip_vlan_direct_vid(priv) &&
++		    vid == GSWIP_VLAN_UNAWARE_PVID &&
++		    br_vlan_enabled(bridge)) {
++			gswip_port_commit_pvid(priv, port);
++			return 0;
++		}
++
  		/* Read the existing VLAN mapping entry from the switch */
 -		vlan_mapping.index = idx;
 +		vlan_mapping.index = gswip_vlan_direct_vid(priv) ? vid : idx;
  		vlan_mapping.table = GSWIP_TABLE_VLAN_MAPPING;
  		err = gswip_pce_table_entry_read(priv, &vlan_mapping);
  		if (err) {
-@@ -1071,8 +1123,16 @@
+@@ -1071,8 +1187,16 @@
  		}
  	}
  
@@ -169,7 +256,7 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
  	/* Update the VLAN mapping entry and write it to the switch */
  	vlan_mapping.val[1] |= cpu_ports;
  	vlan_mapping.val[1] |= BIT(port);
-@@ -1130,7 +1190,7 @@
+@@ -1130,7 +1254,7 @@
  		return -ENOENT;
  	}
  
@@ -178,7 +265,7 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
  	vlan_mapping.table = GSWIP_TABLE_VLAN_MAPPING;
  	err = gswip_pce_table_entry_read(priv, &vlan_mapping);
  	if (err) {
-@@ -1140,6 +1200,16 @@
+@@ -1140,6 +1264,16 @@
  
  	vlan_mapping.val[1] &= ~BIT(port);
  	vlan_mapping.val[2] &= ~BIT(port);
@@ -195,7 +282,7 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
  	err = gswip_pce_table_entry_write(priv, &vlan_mapping);
  	if (err) {
  		dev_err(priv->dev, "failed to write VLAN mapping: %d\n", err);
-@@ -1147,7 +1217,20 @@
+@@ -1147,7 +1281,24 @@
  	}
  
  	/* In case all ports are removed from the bridge, remove the VLAN */
@@ -204,9 +291,13 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
 +		bool bridge_has_ports = false;
 +
 +		for (i = 0; i < priv->hw_info->max_ports; i++) {
-+			if ((vlan_mapping.val[1] & BIT(i)) &&
-+			    dsa_port_bridge_dev_get(dsa_to_port(priv->ds, i)) ==
-+			    bridge) {
++			if (i == port)
++				continue;
++			if (dsa_port_bridge_dev_get(dsa_to_port(priv->ds, i)) !=
++			    bridge)
++				continue;
++			if (vid == GSWIP_VLAN_UNAWARE_PVID ||
++			    (vlan_mapping.val[1] & BIT(i))) {
 +				bridge_has_ports = true;
 +				break;
 +			}
@@ -217,7 +308,7 @@ Update lantiq_gswip_common.c so GSWIP >= 3.0:
  		err = gswip_vlan_active_remove(priv, idx);
  		if (err) {
  			dev_err(priv->dev, "failed to write active VLAN: %d\n",
-@@ -1274,6 +1357,14 @@
+@@ -1274,6 +1425,14 @@
  			idx = i;
  			break;
  		}

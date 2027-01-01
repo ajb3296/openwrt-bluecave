@@ -684,6 +684,9 @@ static int wav500_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	}
 	wav500_dma_enable_irqs(priv);
 	wav500_coc_start(priv);
+	mutex_lock(&priv->fw_boot_lock);
+	wav500_recovery_snap_free(priv);
+	mutex_unlock(&priv->fw_boot_lock);
 	return 0;
 
 err_rollback:
@@ -1451,19 +1454,17 @@ static bool wav500_is_robust_mgmt_bcast(const u8 *buf, size_t len)
 	return false;
 }
 
-static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
-			      struct cfg80211_mgmt_tx_params *params,
-			      u64 *cookie)
+/* Transmit a management frame, appending an 18-byte software BIP-CMAC-128
+ * MMIE when the frame is a group-addressed robust management frame and the
+ * VIF has an active IGTK (802.11w / WPA3-SAE PMF).
+ */
+static int wav500_tx_mgmt_maybe_bip(struct wav500_vif *vif, const u8 *buf,
+				    size_t len, u64 *cookie_out)
 {
-	struct wav500_vif *vif = container_of(wdev, struct wav500_vif, wdev);
 	struct wav500_priv *priv = vif->priv;
-	u64 c;
+	u64 c = 0;
 
-	if (!READ_ONCE(priv->dp_inited) || !READ_ONCE(priv->fw_ready) ||
-	    !params->buf || !params->len)
-		return -ENODEV;
-
-	if (wav500_is_robust_mgmt_bcast(params->buf, params->len)) {
+	if (wav500_is_robust_mgmt_bcast(buf, len)) {
 		unsigned long flags;
 		u8 key[16];
 		u64 ipn = 0;
@@ -1471,15 +1472,15 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		u8 *signed_buf = NULL;
 		bool have_igtk = false;
 
-		if (params->len <= WAV500_BSS_BUF_SIZE - 18)
-			signed_buf = kmalloc(params->len + 18, GFP_KERNEL);
+		if (len <= WAV500_BSS_BUF_SIZE - 18)
+			signed_buf = kmalloc(len + 18, GFP_KERNEL);
 
 		spin_lock_irqsave(&vif->igtk_lock, flags);
 		if (vif->igtk_active == 4 || vif->igtk_active == 5) {
 			u8 slot = vif->igtk_active - 4;
 
 			if (vif->igtk_valid[slot]) {
-				if (params->len > WAV500_BSS_BUF_SIZE - 18) {
+				if (len > WAV500_BSS_BUF_SIZE - 18) {
 					spin_unlock_irqrestore(&vif->igtk_lock, flags);
 					kfree(signed_buf);
 					return -EMSGSIZE;
@@ -1502,7 +1503,7 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		spin_unlock_irqrestore(&vif->igtk_lock, flags);
 
 		if (have_igtk) {
-			__le16 aad_fc = get_unaligned((const __le16 *)params->buf) &
+			__le16 aad_fc = get_unaligned((const __le16 *)buf) &
 				~cpu_to_le16(IEEE80211_FCTL_RETRY |
 					     IEEE80211_FCTL_PM |
 					     IEEE80211_FCTL_MOREDATA);
@@ -1511,7 +1512,7 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 			int i, ret;
 
 			memcpy(aad, &aad_fc, 2);
-			memcpy(aad + 2, params->buf + 4, 3 * ETH_ALEN);
+			memcpy(aad + 2, buf + 4, 3 * ETH_ALEN);
 
 			mmie[0] = WLAN_EID_MMIE;
 			mmie[1] = 16;
@@ -1520,8 +1521,8 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 				mmie[4 + i] = (u8)((ipn >> (8 * i)) & 0xff);
 
 			ret = wav500_aes128_cmac_bip(key, aad,
-						     params->buf + 24,
-						     params->len - 24,
+						     buf + 24,
+						     len - 24,
 						     mmie, &mmie[10]);
 			memzero_explicit(key, sizeof(key));
 			if (ret) {
@@ -1529,28 +1530,46 @@ static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 				return ret;
 			}
 
-			memcpy(signed_buf, params->buf, params->len);
-			memcpy(signed_buf + params->len, mmie, sizeof(mmie));
+			memcpy(signed_buf, buf, len);
+			memcpy(signed_buf + len, mmie, sizeof(mmie));
 
-			c = ++priv->mgmt_cookie;
-			if (!c)
+			if (cookie_out) {
 				c = ++priv->mgmt_cookie;
-			*cookie = c;
+				if (!c)
+					c = ++priv->mgmt_cookie;
+				*cookie_out = c;
+			}
 
 			ret = wav500_dma_tx_mgmt(priv, vif->vap_id, signed_buf,
-						 params->len + sizeof(mmie), c);
+						 len + sizeof(mmie), c);
 			kfree(signed_buf);
 			return ret;
 		}
 		kfree(signed_buf);
 	}
 
-	c = ++priv->mgmt_cookie;
-	if (!c)
+	if (cookie_out) {
 		c = ++priv->mgmt_cookie;
-	*cookie = c;
+		if (!c)
+			c = ++priv->mgmt_cookie;
+		*cookie_out = c;
+	}
 
-	return wav500_dma_tx_mgmt(priv, vif->vap_id, params->buf, params->len, c);
+	return wav500_dma_tx_mgmt(priv, vif->vap_id, buf, len, c);
+}
+
+static int wav500_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
+			      struct cfg80211_mgmt_tx_params *params,
+			      u64 *cookie)
+{
+	struct wav500_vif *vif = container_of(wdev, struct wav500_vif, wdev);
+	struct wav500_priv *priv = vif->priv;
+
+	if (!READ_ONCE(priv->dp_inited) || !READ_ONCE(priv->fw_ready) ||
+	    !params->buf || !params->len)
+		return -ENODEV;
+
+	return wav500_tx_mgmt_maybe_bip(vif, params->buf, params->len, cookie);
 }
 
 static int wav500_cfg_connect(struct wiphy *wiphy, struct net_device *dev,
@@ -2991,12 +3010,22 @@ static int wav500_recover_restore_aps(struct wav500_priv *priv,
 	return 0;
 }
 
+void wav500_recovery_snap_free(struct wav500_priv *priv)
+{
+	if (!priv || !priv->recovery_snap)
+		return;
+	memzero_explicit(priv->recovery_snap, sizeof(*priv->recovery_snap));
+	kfree(priv->recovery_snap);
+	priv->recovery_snap = NULL;
+}
+
 void wav500_fatal_work(struct work_struct *w)
 {
 	struct wav500_priv *priv = container_of(w, struct wav500_priv, fatal_work);
 	struct device *dev = &priv->pdev->dev;
 	struct wav500_recovery_snap *snap = NULL;
 	bool recovered = false;
+	bool exhausted = false;
 	int v, ret;
 
 	/* Stop watchdog BEFORE taking wiphy_lock so cancel_work_sync on
@@ -3011,6 +3040,7 @@ void wav500_fatal_work(struct work_struct *w)
 		wiphy_unlock(priv->wiphy);
 		return;
 	}
+	WRITE_ONCE(priv->recovering, true);
 
 	/* Abort any in-flight scan/CAC/CSA/CoC before tearing down the radio */
 	if (priv->scanning)
@@ -3019,53 +3049,60 @@ void wav500_fatal_work(struct work_struct *w)
 	wav500_csa_cancel(priv);
 	wav500_coc_stop(priv);
 
-	snap = kzalloc(sizeof(*snap), GFP_KERNEL);
-	if (snap) {
-		snap->op_freq = priv->op_freq;
-		snap->op_width = priv->op_width;
-		snap->op_cf1 = priv->op_cf1;
-		snap->beacon_interval = priv->beacon_interval;
+	/* Reuse a preserved snapshot if a prior recovery attempt faulted
+	 * before APs were brought back up (avoids snapshotting cleared state).
+	 */
+	snap = priv->recovery_snap;
+	if (!snap) {
+		snap = kzalloc(sizeof(*snap), GFP_KERNEL);
+		if (snap) {
+			snap->op_freq = priv->op_freq;
+			snap->op_width = priv->op_width;
+			snap->op_cf1 = priv->op_cf1;
+			snap->beacon_interval = priv->beacon_interval;
 
-		for (v = 0; v < WAV500_MAX_VAPS; v++) {
-			struct wav500_vif *vif = priv->vifs[v];
-			unsigned long kflags;
+			for (v = 0; v < WAV500_MAX_VAPS; v++) {
+				struct wav500_vif *vif = priv->vifs[v];
+				unsigned long kflags;
 
-			if (!vif)
-				continue;
-			if (vif->ap_started) {
-				snap->vap[v].started = true;
-				snap->had_ap = true;
+				if (!vif)
+					continue;
+				if (vif->ap_started) {
+					snap->vap[v].started = true;
+					snap->had_ap = true;
+				}
+				snap->vap[v].bcn_int = vif->activated_bcn_int;
+				snap->vap[v].dtim = vif->activated_dtim;
+				snap->vap[v].ssid_len = vif->saved_ssid_len;
+				memcpy(snap->vap[v].ssid, vif->saved_ssid,
+				       sizeof(snap->vap[v].ssid));
+				memcpy(snap->vap[v].key_valid, vif->key_valid,
+				       sizeof(snap->vap[v].key_valid));
+				memcpy(snap->vap[v].key_data, vif->key_data,
+				       sizeof(snap->vap[v].key_data));
+				memcpy(snap->vap[v].key_len, vif->key_len,
+				       sizeof(snap->vap[v].key_len));
+				memcpy(snap->vap[v].key_cipher, vif->key_cipher,
+				       sizeof(snap->vap[v].key_cipher));
+				snap->vap[v].def_key_valid = vif->def_key_valid;
+				snap->vap[v].def_key_idx = vif->def_key_idx;
+				snap->vap[v].def_key_mcast = vif->def_key_mcast;
+
+				spin_lock_irqsave(&vif->igtk_lock, kflags);
+				memcpy(snap->vap[v].igtk, vif->igtk,
+				       sizeof(snap->vap[v].igtk));
+				memcpy(snap->vap[v].igtk_ipn, vif->igtk_ipn,
+				       sizeof(snap->vap[v].igtk_ipn));
+				memcpy(snap->vap[v].igtk_valid, vif->igtk_valid,
+				       sizeof(snap->vap[v].igtk_valid));
+				snap->vap[v].igtk_active = vif->igtk_active;
+				spin_unlock_irqrestore(&vif->igtk_lock, kflags);
+
+				snap->vap[v].sta_cnt = wav500_sta_snapshot_vap(
+					priv, vif->vap_id, snap->vap[v].sta_macs,
+					snap->vap[v].sta_sids, WAV500_MAX_STAS);
 			}
-			snap->vap[v].bcn_int = vif->activated_bcn_int;
-			snap->vap[v].dtim = vif->activated_dtim;
-			snap->vap[v].ssid_len = vif->saved_ssid_len;
-			memcpy(snap->vap[v].ssid, vif->saved_ssid,
-			       sizeof(snap->vap[v].ssid));
-			memcpy(snap->vap[v].key_valid, vif->key_valid,
-			       sizeof(snap->vap[v].key_valid));
-			memcpy(snap->vap[v].key_data, vif->key_data,
-			       sizeof(snap->vap[v].key_data));
-			memcpy(snap->vap[v].key_len, vif->key_len,
-			       sizeof(snap->vap[v].key_len));
-			memcpy(snap->vap[v].key_cipher, vif->key_cipher,
-			       sizeof(snap->vap[v].key_cipher));
-			snap->vap[v].def_key_valid = vif->def_key_valid;
-			snap->vap[v].def_key_idx = vif->def_key_idx;
-			snap->vap[v].def_key_mcast = vif->def_key_mcast;
-
-			spin_lock_irqsave(&vif->igtk_lock, kflags);
-			memcpy(snap->vap[v].igtk, vif->igtk,
-			       sizeof(snap->vap[v].igtk));
-			memcpy(snap->vap[v].igtk_ipn, vif->igtk_ipn,
-			       sizeof(snap->vap[v].igtk_ipn));
-			memcpy(snap->vap[v].igtk_valid, vif->igtk_valid,
-			       sizeof(snap->vap[v].igtk_valid));
-			snap->vap[v].igtk_active = vif->igtk_active;
-			spin_unlock_irqrestore(&vif->igtk_lock, kflags);
-
-			snap->vap[v].sta_cnt = wav500_sta_snapshot_vap(
-				priv, vif->vap_id, snap->vap[v].sta_macs,
-				snap->vap[v].sta_sids, WAV500_MAX_STAS);
+			priv->recovery_snap = snap;
 		}
 	}
 
@@ -3118,6 +3155,7 @@ void wav500_fatal_work(struct work_struct *w)
 			priv->recovery_attempts = 0;
 
 		if (priv->recovery_attempts >= WAV500_MAX_RECOVERIES) {
+			exhausted = true;
 			dev_err(dev,
 				"MAC_FATAL: max automatic recoveries (%u) reached; leaving radio offline\n",
 				WAV500_MAX_RECOVERIES);
@@ -3156,15 +3194,30 @@ void wav500_fatal_work(struct work_struct *w)
 					dev_err(dev,
 						"recovery: AP restoration failed: %d\n",
 						ret);
+					/* Roll back partially restored VAPs and radio */
 					for (v = 0; v < WAV500_MAX_VAPS; v++) {
 						struct wav500_vif *vif = priv->vifs[v];
 
-						if (vif && vif->ndev) {
-							vif->ap_started = false;
+						if (!vif)
+							continue;
+						if (READ_ONCE(priv->fw_ready) &&
+						    (vif->vap_added || vif->vap_activated))
+							wav500_umi_teardown_vap(priv,
+										vif->vap_id);
+						vif->vap_added = false;
+						vif->vap_activated = false;
+						vif->beacon_set = false;
+						vif->wmm_set = false;
+						vif->ap_started = false;
+						if (vif->ndev) {
 							netif_carrier_off(vif->ndev);
 							netif_tx_stop_all_queues(vif->ndev);
 						}
 					}
+					if (READ_ONCE(priv->fw_ready) &&
+					    READ_ONCE(priv->radio_on))
+						wav500_umi_set_radio_mode(priv, false);
+					WRITE_ONCE(priv->radio_on, false);
 				} else {
 					atomic_inc(&priv->recovery_count);
 					recovered = true;
@@ -3176,12 +3229,14 @@ void wav500_fatal_work(struct work_struct *w)
 		}
 	}
 
+	WRITE_ONCE(priv->recovering, false);
 	mutex_unlock(&priv->fw_boot_lock);
 
-	/* Notify hostapd (synthetic RX Deauth) and OTA clients (broadcast Deauth)
-	 * while still holding wiphy_lock so VIFs cannot disappear mid-loop.
+	/* Notify hostapd (synthetic RX Deauth, even if recovery failed so
+	 * hostapd clears stale STA sessions) and OTA clients (BIP-CMAC-128
+	 * signed broadcast Deauth when PMF/IGTK is active) under wiphy_lock.
 	 */
-	if (recovered && snap && snap->had_ap && !READ_ONCE(priv->removing)) {
+	if (snap && snap->had_ap && !READ_ONCE(priv->removing)) {
 		u32 freq = snap->op_freq ? snap->op_freq :
 			   (priv->is_5ghz ? 5180 : 2437);
 
@@ -3190,8 +3245,7 @@ void wav500_fatal_work(struct work_struct *w)
 			u8 deauth[26];
 			int s;
 
-			if (!snap->vap[v].started || !vif || !vif->ndev ||
-			    !vif->ap_started)
+			if (!snap->vap[v].started || !vif || !vif->ndev)
 				continue;
 
 			for (s = 0; s < snap->vap[v].sta_cnt; s++) {
@@ -3204,6 +3258,10 @@ void wav500_fatal_work(struct work_struct *w)
 				cfg80211_rx_mgmt(&vif->wdev, freq, -50,
 						 deauth, sizeof(deauth), 0);
 			}
+			snap->vap[v].sta_cnt = 0;
+
+			if (!recovered || !vif->ap_started)
+				continue;
 
 			memset(deauth, 0, sizeof(deauth));
 			deauth[0] = 0xc0;
@@ -3211,17 +3269,17 @@ void wav500_fatal_work(struct work_struct *w)
 			memcpy(deauth + 10, vif->ndev->dev_addr, ETH_ALEN);
 			memcpy(deauth + 16, vif->ndev->dev_addr, ETH_ALEN);
 			deauth[24] = 2;
-			wav500_dma_tx_mgmt(priv, vif->vap_id, deauth,
-					   sizeof(deauth), 0);
+			wav500_tx_mgmt_maybe_bip(vif, deauth, sizeof(deauth), NULL);
 		}
 	}
 
-	wiphy_unlock(priv->wiphy);
-
-	if (snap) {
-		memzero_explicit(snap, sizeof(*snap));
-		kfree(snap);
+	if (recovered || exhausted || READ_ONCE(priv->removing)) {
+		mutex_lock(&priv->fw_boot_lock);
+		wav500_recovery_snap_free(priv);
+		mutex_unlock(&priv->fw_boot_lock);
 	}
+
+	wiphy_unlock(priv->wiphy);
 }
 
 static int wav500_cfg_start_radar_detection(struct wiphy *wiphy,
