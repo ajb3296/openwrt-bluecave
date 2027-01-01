@@ -329,7 +329,7 @@ the GRX500 SoC datapath:
  		p = (val & 0x7) | (((val >> 4) & 1) << 3);
  		if (p < 16)
  			port_qmask[p] |= BIT(q);
-@@ -938,6 +982,43 @@ static int gswip_xrx500_pmac_bpmap(struc
+@@ -938,6 +982,42 @@ static int gswip_xrx500_pmac_bpmap(struc
  			return err;
  	}
  
@@ -351,17 +351,16 @@ the GRX500 SoC datapath:
 +
 +		for (i = 0; i < ARRAY_SIZE(bp_chans); i++) {
 +			u8 ch = bp_chans[i];
++			u16 rx_pmask = (all_user_pmask & BIT(ch)) ? BIT(ch) : 0;
 +			u32 qmask = all_user_qmask |
 +				    ((ch == 7 || ch == 8) ? lan_qmask : wlan_qmask);
 +			u16 wval[5] = {
-+				0,
++				rx_pmask,
 +				qmask & 0xFFFF,
 +				(qmask >> 16) & 0xFFFF,
 +				0, 0
 +			};
 +
-+			if (all_user_pmask & BIT(ch))
-+				continue;
 +			err = gswip_xrx500_pmac_write(priv,
 +						      GSWIP_XRX500_PMAC_TABLE_BPMAP,
 +						      ch, wval);
@@ -373,7 +372,7 @@ the GRX500 SoC datapath:
  	return 0;
  }
  
-@@ -1056,6 +1137,10 @@ static int gswip_xrx500_setup(struct dsa
+@@ -1056,6 +1136,10 @@ static int gswip_xrx500_setup(struct dsa
  			 */
  			regmap_set_bits(priv->gswip, GSWIP_PCE_PCTRL_3p(port),
  					GSWIP_PCE_PCTRL_3_LNDIS);

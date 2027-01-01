@@ -37,7 +37,9 @@ static struct xrx500_dcdp_port xrx500_dcdp_ports[XRX500_DCDP_MAX_RADIOS];
 /* Forward declarations for xrx500_cbm_pae.h helpers */
 static int xrx500_cbm_setup_tc(struct net_device *dev, enum tc_setup_type type,
 			       void *type_data);
-static void xrx500_pae_ft_flush_ep_subif(u8 ep_id, u16 subif_id, bool all_ep);
+static void xrx500_pae_ft_flush_ep_subif(u8 ep_id, u16 subif_id, bool all_ep,
+					 bool flush_l2);
+static void xrx500_pae_l2_flush_dev(struct net_device *ndev);
 
 static struct xrx500_cbm *xrx500_dcdp_get_cbm(void)
 {
@@ -238,6 +240,15 @@ int xrx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 	memset(rx_va, 0, rx_ring_entries * XRX500_DCDP_RING_DESC_SIZE);
 	wmb();
 
+	/* Always pulse DMA_CCTRL_RST before desc_cfg so DMA1TX starts at
+	 * descriptor slot 0 (dma_cdba == rx_phys) after a prior radio teardown.
+	 */
+	ret = ltq_dma_chan_reset(port->dma_ch);
+	if (ret) {
+		pr_err("xrx500-dcdp: chan_reset(ch%u) failed: %d\n",
+		       port->dma_cid, ret);
+		goto err_desc_free;
+	}
 	ret = ltq_dma_chan_desc_cfg(port->dma_ch, rx_phys, rx_ring_entries);
 	if (ret) {
 		pr_err("xrx500-dcdp: desc_cfg(ch%u) failed: %d\n",
@@ -351,8 +362,11 @@ static void xrx500_dcdp_release_hw_locked(struct xrx500_cbm *priv,
 
 	xrx500_umt_enable(port->umt_id, ep_id, false);
 	if (port->dma_ch_open && !stuck) {
-		if (ltq_dma_chan_off(port->dma_ch) &&
-		    ltq_dma_chan_reset(port->dma_ch)) {
+		/* ltq_dma_chan_reset() turns the channel off first and then
+		 * pulses DMA_CCTRL_RST so the hardware descriptor pointer
+		 * resets back to slot 0 for the next radio registration.
+		 */
+		if (ltq_dma_chan_reset(port->dma_ch)) {
 			pr_err("xrx500-dcdp: ep=%u DMA1TX ch%u failed to stop/reset; quarantining ring\n",
 			       ep_id, port->dma_cid);
 			stuck = true;
@@ -409,7 +423,7 @@ void xrx500_dcdp_unregister_radio(struct xrx500_dcdp_port *port)
 	synchronize_net();
 
 	/* Flush any PAE sessions targeting or sourced from this WLAN EP */
-	xrx500_pae_ft_flush_ep_subif((u8)ep_id, 0, true);
+	xrx500_pae_ft_flush_ep_subif((u8)ep_id, 0, true, true);
 
 	mutex_lock(&xrx500_dcdp_lock);
 	xrx500_dcdp_release_hw_locked(priv, port, ep_id);
@@ -440,13 +454,12 @@ int xrx500_dcdp_reset_port(struct xrx500_dcdp_port *port)
 
 	/* Quiesce live datapath and flush PAE before touching UMT/DMA/DQM HW */
 	synchronize_net();
-	xrx500_pae_ft_flush_ep_subif((u8)ep_id, 0, true);
+	xrx500_pae_ft_flush_ep_subif((u8)ep_id, 0, true, true);
 
 	mutex_lock(&xrx500_dcdp_lock);
 	xrx500_umt_enable(port->umt_id, ep_id, false);
 	if (port->dma_ch_open) {
-		if (ltq_dma_chan_off(port->dma_ch) &&
-		    ltq_dma_chan_reset(port->dma_ch)) {
+		if (ltq_dma_chan_reset(port->dma_ch)) {
 			pr_err("xrx500-dcdp: reset ep=%u DMA1TX ch%u stuck; quarantining ring\n",
 			       ep_id, port->dma_cid);
 			port->dma_stuck = true;
@@ -590,9 +603,15 @@ void xrx500_dcdp_unbind_netdev(struct net_device *ndev)
 	}
 	mutex_unlock(&xrx500_dcdp_lock);
 
+	/* Flush L2 MAC_BRIDGE entries only for the unbound VAP (preserving
+	 * sibling VAPs on the same DCDP endpoint), while flushing endpoint L3
+	 * flowtable entries safely.
+	 */
+	xrx500_pae_l2_flush_dev(ndev);
 	for (i = 0; i < XRX500_DCDP_MAX_RADIOS; i++) {
 		if (flush_ep[i])
-			xrx500_pae_ft_flush_ep_subif((u8)flush_ep[i], 0, true);
+			xrx500_pae_ft_flush_ep_subif((u8)flush_ep[i], 0,
+						     true, false);
 	}
 }
 EXPORT_SYMBOL_GPL(xrx500_dcdp_unbind_netdev);
@@ -667,7 +686,7 @@ void xrx500_dcdp_flush_subif(struct xrx500_dcdp_port *port, u16 subif_id)
 {
 	if (!port || !READ_ONCE(port->active))
 		return;
-	xrx500_pae_ft_flush_ep_subif((u8)port->ep_id, subif_id, false);
+	xrx500_pae_ft_flush_ep_subif((u8)port->ep_id, subif_id, false, true);
 }
 EXPORT_SYMBOL_GPL(xrx500_dcdp_flush_subif);
 

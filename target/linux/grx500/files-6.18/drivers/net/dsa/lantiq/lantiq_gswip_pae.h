@@ -2173,7 +2173,7 @@ static int gswip_pae_mac_del(void *ctx, const u8 *mac)
 	int i, err;
 	bool found = false;
 
-	if (!pae || !pae->ready || !mac || !is_valid_ether_addr(mac))
+	if (!pae || !pae->priv || !mac || !is_valid_ether_addr(mac))
 		return -EINVAL;
 
 	priv = pae->priv;
@@ -2306,11 +2306,12 @@ static int gswip_pae_dbg_l2_macs_show(struct seq_file *s, void *unused)
 					     !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
 					     20, 50000))
 			break;
-		regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, idx);
-		regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
-			     GSWIP_PCE_TBL_CTRL_BAS |
-			     GSWIP_PCE_TBL_CTRL_OPMOD_ADRD |
-			     GSWIP_TABLE_MAC_BRIDGE);
+		if (regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, idx) ||
+		    regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+				 GSWIP_PCE_TBL_CTRL_BAS |
+				 GSWIP_PCE_TBL_CTRL_OPMOD_ADRD |
+				 GSWIP_TABLE_MAC_BRIDGE))
+			break;
 		if (regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL,
 					     ctrl,
 					     !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
@@ -2319,12 +2320,13 @@ static int gswip_pae_dbg_l2_macs_show(struct seq_file *s, void *unused)
 		if (!(ctrl & GSWIP_PCE_TBL_CTRL_VLD))
 			continue;
 
-		regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(0), &k0);
-		regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(1), &k1);
-		regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(2), &k2);
-		regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(3), &k3);
-		regmap_read(priv->gswip, GSWIP_PCE_TBL_VAL(0), &v0);
-		regmap_read(priv->gswip, GSWIP_PCE_TBL_VAL(1), &v1);
+		if (regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(0), &k0) ||
+		    regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(1), &k1) ||
+		    regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(2), &k2) ||
+		    regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(3), &k3) ||
+		    regmap_read(priv->gswip, GSWIP_PCE_TBL_VAL(0), &v0) ||
+		    regmap_read(priv->gswip, GSWIP_PCE_TBL_VAL(1), &v1))
+			break;
 
 		mac[0] = (k2 >> 8) & 0xFF;
 		mac[1] = k2 & 0xFF;
@@ -2637,6 +2639,7 @@ static void gswip_xrx500_pae_fini(struct gswip_pae **pae_ptr)
 	pae->ready = false;
 	gswip_pae_disable_pce_rules(pae->priv);
 	mutex_unlock(&pae->lock);
+	gswip_pae_mac_bridge_clear_all(pae);
 
 	cancel_delayed_work_sync(&pae->reclaim_work);
 
