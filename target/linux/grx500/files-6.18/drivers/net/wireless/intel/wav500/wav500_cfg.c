@@ -434,7 +434,7 @@ static int wav500_apply_chan_tpc(struct wav500_priv *priv, u32 freq,
 		return ret;
 	ret = wav500_umi_set_tpc_gen5(priv, ch);
 	if (ret) {
-		priv->cur_txpower_dbm = 0;
+		WRITE_ONCE(priv->cur_txpower_dbm, 0);
 		priv->tpc_dirty = true;
 		return ret;
 	}
@@ -456,7 +456,7 @@ static int wav500_restore_chan_tpc(struct wav500_priv *priv, u32 prev_freq)
 		dev_err(&priv->pdev->dev,
 			"failed to restore TPC for %uMHz (%ddBm): %d; invalidating cur_txpower_dbm\n",
 			prev_freq, pwr_dbm, ret);
-		priv->cur_txpower_dbm = 0;
+		WRITE_ONCE(priv->cur_txpower_dbm, 0);
 		priv->tpc_dirty = true;
 	}
 	return ret;
@@ -716,7 +716,7 @@ err_rollback:
 		priv->op_freq = 0;
 		priv->op_width = 0;
 		priv->op_cf1 = 0;
-		priv->cur_txpower_dbm = 0;
+		WRITE_ONCE(priv->cur_txpower_dbm, 0);
 		if (priv->fw_ready) {
 			if (priv->radar_enabled)
 				wav500_umi_enable_radar(priv, false);
@@ -2230,7 +2230,7 @@ static void wav500_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
 		priv->op_freq = 0;
 		priv->op_width = 0;
 		priv->op_cf1 = 0;
-		priv->cur_txpower_dbm = 0;
+		WRITE_ONCE(priv->cur_txpower_dbm, 0);
 		if (priv->fw_ready) {
 			if (priv->radar_enabled)
 				wav500_umi_enable_radar(priv, false);
@@ -2489,7 +2489,7 @@ static int wav500_cfg_channel_switch(struct wiphy *wiphy,
 		priv->csa_active = true;
 
 		delay_ms = max_t(unsigned int, params->count, 1) *
-			   (priv->beacon_interval ?: 100);
+			   (vif->activated_bcn_int ?: (priv->beacon_interval ?: 100));
 		dev_info(&priv->pdev->dev,
 			 "csa: start target=%uMHz cf1=%uMHz count=%u delay=%ums\n",
 			 params->chandef.chan->center_freq,
@@ -2929,7 +2929,7 @@ err_cac_rollback:
 		priv->op_freq = 0;
 		priv->op_width = 0;
 		priv->op_cf1 = 0;
-		priv->cur_txpower_dbm = 0;
+		WRITE_ONCE(priv->cur_txpower_dbm, 0);
 		if (priv->fw_ready) {
 			if (priv->radar_enabled)
 				wav500_umi_enable_radar(priv, false);
@@ -3003,10 +3003,11 @@ static int wav500_cfg_get_tx_power(struct wiphy *wiphy,
 				   int *dbm)
 {
 	struct wav500_priv *priv = wiphy_priv(wiphy);
+	int pwr = READ_ONCE(priv->cur_txpower_dbm);
 
-	if (!priv->cur_txpower_dbm)
+	if (!pwr)
 		return -ENODATA;
-	*dbm = priv->cur_txpower_dbm;
+	*dbm = pwr;
 	return 0;
 }
 
@@ -3049,14 +3050,17 @@ wav500_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 #define WAV500_COC_HIGH_WAKE_PPS	800
 #define WAV500_COC_IDLE_TICKS		30
 
-static u32 wav500_coc_read_pkts(struct wav500_priv *priv)
+static u32 wav500_coc_read_pkts(struct wav500_priv *priv, bool *is_dc)
 {
 	struct xrx500_dcdp_port *dcdp = wav500_dc_port(priv);
 
-	if (dcdp)
+	if (dcdp) {
+		*is_dc = true;
 		return xrx500_dcdp_get_hw_tx_pkts(dcdp) +
 		       (u32)atomic64_read(&priv->dc_pae_rx_pkts) +
 		       (u32)atomic64_read(&dcdp->rx_slow_pkts);
+	}
+	*is_dc = false;
 	return priv->tx_data_count + priv->rx_data_count;
 }
 
@@ -3067,14 +3071,20 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 	struct wav500_priv *priv =
 		container_of(dwork, struct wav500_priv, coc_work);
 	struct device *dev = &priv->pdev->dev;
+	bool is_dc;
 	u32 pkts, pps;
 
 	if (!READ_ONCE(priv->fw_ready) || !READ_ONCE(priv->radio_on) ||
 	    !READ_ONCE(priv->coc_enabled))
 		return;
 
-	pkts = wav500_coc_read_pkts(priv);
-	pps = pkts - priv->coc_last_pkts;
+	pkts = wav500_coc_read_pkts(priv, &is_dc);
+	if (is_dc != priv->coc_last_dc) {
+		priv->coc_last_dc = is_dc;
+		pps = 0;
+	} else {
+		pps = pkts - priv->coc_last_pkts;
+	}
 	priv->coc_last_pkts = pkts;
 	priv->coc_last_pps = pps;
 
@@ -3186,7 +3196,10 @@ static void wav500_coc_work(struct wiphy *wiphy, struct wiphy_work *work)
 
 void wav500_coc_start(struct wav500_priv *priv)
 {
-	priv->coc_last_pkts = wav500_coc_read_pkts(priv);
+	bool is_dc;
+
+	priv->coc_last_pkts = wav500_coc_read_pkts(priv, &is_dc);
+	priv->coc_last_dc = is_dc;
 	priv->coc_last_pps = 0;
 	priv->coc_idle_ticks = 0;
 	if (READ_ONCE(priv->coc_enabled) && READ_ONCE(priv->fw_ready) &&
@@ -3304,7 +3317,7 @@ static void wav500_reg_notifier(struct wiphy *wiphy,
 		 request->alpha2, request->dfs_region);
 
 	if (READ_ONCE(priv->fw_ready) && READ_ONCE(priv->radio_on) &&
-	    READ_ONCE(priv->op_freq)) {
+	    !READ_ONCE(priv->scanning) && READ_ONCE(priv->op_freq)) {
 		struct ieee80211_channel *ch =
 			ieee80211_get_channel(wiphy, READ_ONCE(priv->op_freq));
 

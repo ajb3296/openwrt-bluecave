@@ -340,6 +340,7 @@ struct wav500_priv {
 	u8 cur_rx_ant;
 	u32 coc_last_pkts;
 	u32 coc_last_pps;
+	bool coc_last_dc;
 	u8 coc_idle_ticks;
 	/* On-chip thermal zone + TX power backoff cooling device + hwmon */
 	struct device *hwmon_dev;

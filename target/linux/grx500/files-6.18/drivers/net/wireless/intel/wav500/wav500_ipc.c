@@ -1889,7 +1889,7 @@ int wav500_umi_set_tpc_config(struct wav500_priv *priv, int max_pwr_dbm)
 			dev_err(dev, "UMI SET_TPC_CFG (0x044f) failed: %d\n", ret);
 		return ret;
 	}
-	priv->cur_txpower_dbm = max_pwr_dbm;
+	WRITE_ONCE(priv->cur_txpower_dbm, max_pwr_dbm);
 	dev_info(dev, "UMI SET_TPC_CFG (0x044f, %ddBm) cfm: ok\n", max_pwr_dbm);
 	return 0;
 }

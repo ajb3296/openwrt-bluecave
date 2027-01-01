@@ -738,9 +738,14 @@ static int wav500_dcdp_get_subif(struct net_device *ndev, const u8 *mac,
 	if (is_rx && sid < WAV500_MAX_SID) {
 		int idx = READ_ONCE(priv->sta_by_sid[sid]);
 
-		if (idx >= 0 && idx < WAV500_MAX_STAS &&
-		    READ_ONCE(priv->stas[idx].used))
-			WRITE_ONCE(priv->stas[idx].last_rx, jiffies);
+		if (idx >= 0 && idx < WAV500_MAX_STAS) {
+			struct wav500_sta_entry *s = &priv->stas[idx];
+
+			if (smp_load_acquire(&s->used) &&
+			    READ_ONCE(s->sid) == sid &&
+			    READ_ONCE(s->vap_id) == vif->vap_id)
+				WRITE_ONCE(s->last_rx, jiffies);
+		}
 	}
 
 	*subif_id = ((u16)(vif->vap_id & 0xf) << 8) | (sid & 0xffU);
@@ -790,7 +795,8 @@ static void wav500_dcdp_account_stats(struct net_device *ndev, u16 subif_id,
 		if (idx >= 0 && idx < WAV500_MAX_STAS) {
 			struct wav500_sta_entry *s = &priv->stas[idx];
 
-			if (READ_ONCE(s->used) &&
+			if (smp_load_acquire(&s->used) &&
+			    READ_ONCE(s->sid) == sid &&
 			    READ_ONCE(s->vap_id) == vap_id) {
 				if (is_tx) {
 					atomic64_add(bytes, &s->pae_tx_bytes);
@@ -2594,7 +2600,8 @@ int wav500_dma_tx_data(struct wav500_priv *priv, u8 vap_id,
 			if (idx >= 0 && idx < WAV500_MAX_STAS) {
 				struct wav500_sta_entry *s = &priv->stas[idx];
 
-				if (READ_ONCE(s->used) &&
+				if (smp_load_acquire(&s->used) &&
+				    READ_ONCE(s->sid) == sid &&
 				    READ_ONCE(s->vap_id) == vap_id) {
 					atomic64_add(dc_len, &s->pae_tx_bytes);
 					atomic64_inc(&s->pae_tx_pkts);

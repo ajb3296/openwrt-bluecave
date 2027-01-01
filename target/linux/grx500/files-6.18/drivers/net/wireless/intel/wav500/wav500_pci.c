@@ -1239,9 +1239,11 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 				  priv->dp_rings_buf, priv->dp_rings_dma);
 		priv->dp_rings_buf = NULL;
 	}
-	if (priv->cal_buf)
+	if (priv->cal_buf) {
 		dma_free_coherent(&pdev->dev, priv->cal_alloc_len,
 				  priv->cal_buf, priv->cal_dma);
+		priv->cal_buf = NULL;
+	}
 	wiphy_free(priv->wiphy);
 }
 

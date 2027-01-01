@@ -75,6 +75,8 @@ function formatRadioSummary(dc, coc) {
 	}
 	if (dc.dc_enabled === 0)
 		return '%s · %s'.format(_('Legacy Host DMA'), formatAntMode(coc));
+	if (dc.dc_enabled == null && dc.dc_active == null)
+		return _('Unavailable');
 	return _('Inactive');
 }
 
@@ -119,12 +121,15 @@ return baseclass.extend({
 			[
 				_('GSWIP-R PAE Engine'),
 				pae.ready === 1
-					? '%s (%s %s · %s hits · %u errors)'.format(
+					? '%s (%s %s · %s hits · %u errors%s)'.format(
 						_('Active'),
 						String.format('%1024.2mB', pae.hw_bytes || 0),
 						_('offloaded'),
 						(pae.hw_hits || 0).toLocaleString(),
-						(pae.add_errs || 0) + (pae.quar_live || 0)
+						pae.add_errs || 0,
+						(pae.quar_live || 0) > 0
+							? ' · %u quarantined'.format(pae.quar_live)
+							: ''
 					)
 					: _('Inactive')
 			],

@@ -203,7 +203,7 @@ static int gswip_pae_rtbl_read(struct gswip_priv *priv,
 			       struct gswip_pae_rtbl_op *op)
 {
 	unsigned int i;
-	u32 ctrl, v;
+	u32 ctrl = 0, v = 0;
 	int err;
 
 	mutex_lock(&priv->pce_table_lock);
@@ -217,11 +217,15 @@ static int gswip_pae_rtbl_read(struct gswip_priv *priv,
 		goto out;
 	}
 
-	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, op->index);
-	regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL,
-		     GSWIP_PAE_RTBL_CTRL_BAS |
-		     (op->opmod & GSWIP_PAE_RTBL_CTRL_OPMOD_MASK) |
-		     (op->table & GSWIP_PAE_RTBL_CTRL_ADDR_MASK));
+	err = regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, op->index);
+	if (err)
+		goto out_clr;
+	err = regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL,
+			   GSWIP_PAE_RTBL_CTRL_BAS |
+			   (op->opmod & GSWIP_PAE_RTBL_CTRL_OPMOD_MASK) |
+			   (op->table & GSWIP_PAE_RTBL_CTRL_ADDR_MASK));
+	if (err)
+		goto out_clr;
 
 	err = gswip_pae_rtbl_wait(priv);
 	if (err) {
@@ -233,14 +237,20 @@ static int gswip_pae_rtbl_read(struct gswip_priv *priv,
 	}
 
 	for (i = 0; i < 6; i++) {
-		regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(i), &v);
+		err = regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(i), &v);
+		if (err)
+			goto out_clr;
 		op->key[i] = v & 0xFFFF;
 	}
 	for (i = 0; i < 13; i++) {
-		regmap_read(priv->gswip, gswip_pae_val_reg(i), &v);
+		err = regmap_read(priv->gswip, gswip_pae_val_reg(i), &v);
+		if (err)
+			goto out_clr;
 		op->val[i] = v & 0xFFFF;
 	}
-	regmap_read(priv->gswip, GSWIP_PAE_RTBL_CTRL, &ctrl);
+	err = regmap_read(priv->gswip, GSWIP_PAE_RTBL_CTRL, &ctrl);
+	if (err)
+		goto out_clr;
 	op->valid = !!(ctrl & GSWIP_PAE_RTBL_CTRL_VLD);
 
 out_clr:
@@ -269,18 +279,32 @@ static int gswip_pae_rtbl_write(struct gswip_priv *priv,
 		goto out;
 	}
 
-	regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, op->index);
-	for (i = 0; i < nkeys; i++)
-		regmap_write(priv->gswip, GSWIP_PCE_TBL_KEY(i), op->key[i]);
-	regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
-	for (i = 0; i < nvals; i++)
-		regmap_write(priv->gswip, gswip_pae_val_reg(i), op->val[i]);
+	err = regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, op->index);
+	if (err)
+		goto out_clr;
+	for (i = 0; i < nkeys; i++) {
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_KEY(i),
+				   op->key[i]);
+		if (err)
+			goto out_clr;
+	}
+	err = regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
+	if (err)
+		goto out_clr;
+	for (i = 0; i < nvals; i++) {
+		err = regmap_write(priv->gswip, gswip_pae_val_reg(i),
+				   op->val[i]);
+		if (err)
+			goto out_clr;
+	}
 
 	ctrl = GSWIP_PAE_RTBL_CTRL_BAS |
 	       (op->valid ? GSWIP_PAE_RTBL_CTRL_VLD : 0) |
 	       (op->opmod & GSWIP_PAE_RTBL_CTRL_OPMOD_MASK) |
 	       (op->table & GSWIP_PAE_RTBL_CTRL_ADDR_MASK);
-	regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL, ctrl);
+	err = regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL, ctrl);
+	if (err)
+		goto out_clr;
 
 	err = gswip_pae_rtbl_wait(priv);
 	if (err) {
@@ -289,6 +313,7 @@ static int gswip_pae_rtbl_write(struct gswip_priv *priv,
 				    op->table, op->index);
 		regmap_write(priv->gswip, GSWIP_PAE_RTBL_CTRL, 0);
 	}
+out_clr:
 	regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
 
 out:
@@ -802,7 +827,7 @@ static void gswip_pae_pin_subtables(struct gswip_pae *pae,
 }
 
 static void gswip_pae_release_subtables(struct gswip_pae *pae,
-					const struct gswip_pae_node *n)
+					struct gswip_pae_node *n)
 {
 	if (n->dst_ip_idx < GSWIP_PAE_IP_USABLE)
 		gswip_pae_ip_put(pae, n->dst_ip_idx);
@@ -819,6 +844,7 @@ static void gswip_pae_release_subtables(struct gswip_pae *pae,
 		gswip_pae_mtu_put(pae, n->mtu_idx);
 	if (n->pppoe_idx < GSWIP_PAE_PPPOE_SIZE)
 		gswip_pae_pppoe_put(pae, n->pppoe_idx);
+	n->pppoe_idx = GSWIP_PAE_PPPOE_NONE;
 }
 
 #define GSWIP_PAE_RECLAIM_MAX_FAILS		5
@@ -1071,6 +1097,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 			new_n->src_mac_idx = old_n->src_mac_idx;
 			new_n->dst_mac_idx = old_n->dst_mac_idx;
 			new_n->mtu_idx = old_n->mtu_idx;
+			new_n->pppoe_idx = old_n->pppoe_idx;
 			gswip_pae_pin_subtables(pae, new_n);
 			new_n->sub_pinned = true;
 			new_n->quarantined = true;
@@ -1694,6 +1721,7 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 	gswip_pae_mtu_put(pae, n->mtu_idx);
 	if (n->pppoe_idx < GSWIP_PAE_PPPOE_SIZE)
 		gswip_pae_pppoe_put(pae, n->pppoe_idx);
+	n->pppoe_idx = GSWIP_PAE_PPPOE_NONE;
 
 	/* Step 3: Unlink non-head node immediately from chain & reclaim it */
 	if (idx != hval) {
@@ -1942,6 +1970,8 @@ static int gswip_pae_pce_tflow_write(struct gswip_priv *priv, u16 slot,
 	err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
 				       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
 				       20, 50000);
+	if (err)
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
 
 out:
 	mutex_unlock(&priv->pce_table_lock);

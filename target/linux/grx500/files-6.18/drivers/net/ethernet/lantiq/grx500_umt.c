@@ -344,6 +344,7 @@ void xrx500_umt_sw_set_dqpc(u32 umt_id, void __iomem *dqpc_reg)
 	port->sw_last_cnt = 0;
 	port->sw_last_dqpc = port->dq_idx;
 	port->sw_total_pkts = 0;
+	port->sw_idle_ticks = 0;
 	if (!port->sw_timer_init) {
 		hrtimer_setup(&port->sw_timer, xrx500_umt_sw_timer_cb,
 			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);

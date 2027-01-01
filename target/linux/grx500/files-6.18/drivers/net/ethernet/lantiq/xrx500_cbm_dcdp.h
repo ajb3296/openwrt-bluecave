@@ -636,14 +636,15 @@ static void xrx500_dcdp_account_stats(u8 ep_id, u16 subif_id, bool is_tx,
 
 u32 xrx500_dcdp_get_hw_tx_pkts(struct xrx500_dcdp_port *port)
 {
-	struct xrx500_cbm *priv = xrx500_dcdp_get_cbm();
+	struct xrx500_cbm *priv;
 	u32 dqpc = 0;
 
-	if (!priv || !port)
+	if (!port)
 		return 0;
 
 	rcu_read_lock();
-	if (smp_load_acquire(&port->active))
+	priv = xrx500_dcdp_get_cbm();
+	if (priv && smp_load_acquire(&port->active))
 		dqpc = cbm_r32(priv->dqm, XRX500_DQM_CPU_DQPC_OFF +
 			       port->tmu_port * XRX500_DQM_CPU_STRIDE);
 	rcu_read_unlock();
@@ -666,22 +667,24 @@ EXPORT_SYMBOL_GPL(xrx500_dcdp_flush_subif);
 int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 		     struct sk_buff *skb)
 {
-	struct xrx500_cbm *priv = xrx500_dcdp_get_cbm();
+	struct xrx500_cbm *priv;
 	unsigned long flags;
 	u32 seg_pa = 0;
 	u32 data_pa, total, dw1, dw3, desc, pid;
 	u8 *buf;
 	int ret;
 
-	if (!priv || !port || !skb)
+	if (!port || !skb)
 		return -EINVAL;
 
 	/* Hold an explicit RCU read-side critical section so any caller
 	 * (even outside BH/ndo_start_xmit) is ordered with synchronize_net()
-	 * in xrx500_dcdp_unregister_radio() / xrx500_dcdp_reset_port().
+	 * in xrx500_cbm_remove() / xrx500_dcdp_unregister_radio() /
+	 * xrx500_dcdp_reset_port().
 	 */
 	rcu_read_lock();
-	if (!smp_load_acquire(&port->active)) {
+	priv = xrx500_dcdp_get_cbm();
+	if (!priv || !smp_load_acquire(&port->active)) {
 		rcu_read_unlock();
 		return -EINVAL;
 	}

@@ -67,7 +67,7 @@ platform_check_image() {
 		local board_dir="$(bluecave_board_dir "$board")"
 		local control_length kernel_length rootfs_length rootfs_type
 
-		if [ "${USE_CURR_PART:-0}" = "1" ] || [ -n "$UPGRADE_OPT_USE_CURR_PART" ]; then
+		if [ "${USE_CURR_PART:-0}" = "1" ] || [ "${UPGRADE_OPT_USE_CURR_PART:-0}" = "1" ]; then
 			echo "Unsupported option -s (use_curr_part): ASUS Blue Cave always flashes the inactive A/B bank"
 			return 1
 		fi
@@ -230,8 +230,10 @@ bluecave_prepare_ubi() {
 	bluecave_rm_vol "$ubidev" "$CI_KERNPART" || return 1
 	bluecave_rm_vol "$ubidev" "$CI_ROOTPART" || return 1
 	if [ "$legacy_rootfsa" = "1" ]; then
+		echo "WARNING: reclaiming legacy stock rootfsA volume (>24 MiB) to make room for A/B bank ${CI_ROOTPART}; deletion is irreversible if flashing fails"
 		bluecave_rm_vol "$ubidev" rootfsA || return 1
 	elif [ "$legacy_rootfs" = "1" ]; then
+		echo "WARNING: reclaiming legacy single-bank rootfs volume to make room for A/B bank ${CI_ROOTPART}; deletion is irreversible if flashing fails"
 		bluecave_rm_vol "$ubidev" rootfs || return 1
 	fi
 
@@ -326,7 +328,7 @@ platform_do_upgrade() {
 
 		CI_UBIPART="system_sw"
 
-		if [ "${USE_CURR_PART:-0}" = "1" ] || [ -n "$UPGRADE_OPT_USE_CURR_PART" ]; then
+		if [ "${USE_CURR_PART:-0}" = "1" ] || [ "${UPGRADE_OPT_USE_CURR_PART:-0}" = "1" ]; then
 			echo "Unsupported option -s (use_curr_part): ASUS Blue Cave always flashes the inactive A/B bank to protect the running firmware"
 			nand_do_upgrade_failed
 		fi

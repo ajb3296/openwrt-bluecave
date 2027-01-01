@@ -21,7 +21,8 @@ esac
 
 [ "$(uci -q get firewall.@defaults[0].flow_offloading)" = "1" ] || exit 0
 command -v nft >/dev/null 2>&1 || exit 0
-nft list flowtables inet fw4 2>/dev/null | grep -Fq "\"$INTERFACE\"" && exit 0
+nft list flowtables inet fw4 2>/dev/null | \
+	grep -Eq "(^|[^[:alnum:]_.-])\"?${INTERFACE}\"?([^[:alnum:]_.-]|$)" && exit 0
 
 # Spawn an independent sh worker using kernel-atomic flock (auto-released on
 # exit or SIGKILL, eliminating stale locks and reap TOCTOU races).
@@ -51,7 +52,9 @@ sh -c '
 		sleep 1
 	done
 
-	if ! nft list flowtables inet fw4 2>/dev/null | grep -Fq "\"$INTERFACE\""; then
+	[ "$(uci -q get firewall.@defaults[0].flow_offloading)" = "1" ] || exit 0
+	if ! nft list flowtables inet fw4 2>/dev/null | \
+	     grep -Eq "(^|[^[:alnum:]_.-])\"?${INTERFACE}\"?([^[:alnum:]_.-]|$)"; then
 		/etc/init.d/firewall reload 8>&- 9>&- >/dev/null 2>&1
 	fi
 ' _ "$INTERFACE" </dev/null >/dev/null 2>&1 &
