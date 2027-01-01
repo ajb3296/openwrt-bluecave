@@ -1190,6 +1190,7 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
 		    wav500_ether_addr_equal(priv->stas[i].mac, mac)) {
 			u16 old_sid = priv->stas[i].sid;
+			bool was_authorized = priv->stas[i].authorized;
 
 			if (old_sid < WAV500_MAX_SID &&
 			    priv->sta_by_sid[old_sid] == i)
@@ -1224,7 +1225,8 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 					 priv->vifs[vap_id]) ?
 					priv->vifs[vap_id]->ndev : NULL;
 
-				if (dcdp && old_sid != sid) {
+				if (dcdp && (old_sid != sid ||
+					     (was_authorized && !authorized))) {
 					synchronize_net();
 					xrx500_dcdp_flush_subif(dcdp,
 								((u16)(vap_id & 0xf) << 8) |

@@ -86,6 +86,10 @@ static const struct rhashtable_params xrx500_pae_ht_params = {
 };
 
 static DEFINE_MUTEX(xrx500_pae_lock);
+/* Serializes register/unregister of PAE ops & L2 notifiers/wq outside
+ * xrx500_pae_lock (which must never nest around rtnl_lock / destroy_workqueue).
+ */
+static DEFINE_MUTEX(xrx500_pae_lifecycle_lock);
 static const struct xrx500_pae_ops *xrx500_pae_ops;
 static void *xrx500_pae_ctx;
 static struct rhashtable xrx500_pae_ft;
@@ -768,15 +772,18 @@ int xrx500_cbm_register_pae_ops(const struct xrx500_pae_ops *ops, void *ctx)
 	if (!ops || !ops->flow_add || !ops->flow_del || !ops->flow_stats)
 		return -EINVAL;
 
+	mutex_lock(&xrx500_pae_lifecycle_lock);
 	mutex_lock(&xrx500_pae_lock);
 	if (xrx500_pae_ops) {
 		mutex_unlock(&xrx500_pae_lock);
+		mutex_unlock(&xrx500_pae_lifecycle_lock);
 		return -EBUSY;
 	}
 	if (!xrx500_pae_ft_ready) {
 		err = rhashtable_init(&xrx500_pae_ft, &xrx500_pae_ht_params);
 		if (err) {
 			mutex_unlock(&xrx500_pae_lock);
+			mutex_unlock(&xrx500_pae_lifecycle_lock);
 			return err;
 		}
 		xrx500_pae_ft_ready = true;
@@ -824,6 +831,7 @@ int xrx500_cbm_register_pae_ops(const struct xrx500_pae_ops *ops, void *ctx)
 			}
 		}
 	}
+	mutex_unlock(&xrx500_pae_lifecycle_lock);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(xrx500_cbm_register_pae_ops);
@@ -834,11 +842,14 @@ void xrx500_cbm_unregister_pae_ops(void *ctx)
 	unsigned long flags;
 	bool matched;
 
+	mutex_lock(&xrx500_pae_lifecycle_lock);
 	mutex_lock(&xrx500_pae_lock);
 	matched = (xrx500_pae_ctx == ctx);
 	mutex_unlock(&xrx500_pae_lock);
-	if (!matched)
+	if (!matched) {
+		mutex_unlock(&xrx500_pae_lifecycle_lock);
 		return;
+	}
 
 	if (xrx500_pae_l2_notifiers_reg) {
 		unregister_netdevice_notifier(&xrx500_pae_netdev_nb);
@@ -865,6 +876,7 @@ void xrx500_cbm_unregister_pae_ops(void *ctx)
 		xrx500_pae_ctx = NULL;
 	}
 	mutex_unlock(&xrx500_pae_lock);
+	mutex_unlock(&xrx500_pae_lifecycle_lock);
 }
 EXPORT_SYMBOL_GPL(xrx500_cbm_unregister_pae_ops);
 
