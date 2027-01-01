@@ -330,6 +330,7 @@ struct wav500_priv {
 	bool scanning;
 	bool scan_offchan;
 	bool scan_aborted;
+	atomic_t reg_tpc_pending;
 	u32 scan_chan_idx;
 	u32 scan_inform_count;
 	struct wav500_chan_survey survey[WAV500_MAX_SURVEY_CHANS];

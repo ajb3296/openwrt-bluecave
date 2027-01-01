@@ -1682,7 +1682,7 @@ static void wav500_scan_finish(struct wav500_priv *priv, bool aborted)
 	}
 	req = priv->scan_req;
 	informs = priv->scan_inform_count;
-	priv->scanning = false;
+	WRITE_ONCE(priv->scanning, false);
 	priv->scan_aborted = false;
 	priv->scan_req = NULL;
 	spin_unlock_bh(&priv->dp_lock);
@@ -1710,14 +1710,23 @@ static void wav500_scan_finish(struct wav500_priv *priv, bool aborted)
 				priv->op_freq, ret);
 			info.aborted = true;
 			WRITE_ONCE(priv->scan_offchan, false);
+			atomic_set(&priv->reg_tpc_pending, 0);
 			for (v = 0; v < WAV500_MAX_VAPS; v++) {
 				struct wav500_vif *vif = priv->vifs[v];
 
 				if (vif && vif->ap_started)
 					wav500_halt_ap_vif(priv, vif);
 			}
+		} else if (atomic_xchg(&priv->reg_tpc_pending, 0)) {
+			struct ieee80211_channel *ch =
+				ieee80211_get_channel(priv->wiphy,
+						      priv->op_freq);
+
+			if (ch && ch->max_power > 0)
+				wav500_umi_set_tpc_config(priv, ch->max_power);
 		}
 	} else {
+		atomic_set(&priv->reg_tpc_pending, 0);
 		if (!wav500_any_ap_started(priv) && !priv->cac_active &&
 		    !READ_ONCE(priv->test_ap_active) &&
 		    READ_ONCE(priv->radio_on)) {
@@ -2295,7 +2304,7 @@ err_csa_rollback:
 			priv->op_freq = 0;
 			priv->op_width = 0;
 			priv->op_cf1 = 0;
-			priv->cur_txpower_dbm = 0;
+			WRITE_ONCE(priv->cur_txpower_dbm, 0);
 			if (priv->fw_ready) {
 				if (priv->radar_enabled)
 					wav500_umi_enable_radar(priv, false);
@@ -2337,7 +2346,7 @@ err_csa_rollback:
 				priv->op_freq = 0;
 				priv->op_width = 0;
 				priv->op_cf1 = 0;
-				priv->cur_txpower_dbm = 0;
+				WRITE_ONCE(priv->cur_txpower_dbm, 0);
 				if (priv->fw_ready) {
 					if (priv->radar_enabled)
 						wav500_umi_enable_radar(priv, false);
@@ -3317,12 +3326,23 @@ static void wav500_reg_notifier(struct wiphy *wiphy,
 		 request->alpha2, request->dfs_region);
 
 	if (READ_ONCE(priv->fw_ready) && READ_ONCE(priv->radio_on) &&
-	    !READ_ONCE(priv->scanning) && READ_ONCE(priv->op_freq)) {
-		struct ieee80211_channel *ch =
-			ieee80211_get_channel(wiphy, READ_ONCE(priv->op_freq));
+	    READ_ONCE(priv->op_freq)) {
+		if (READ_ONCE(priv->scanning)) {
+			atomic_set(&priv->reg_tpc_pending, 1);
+			smp_mb();
+			if (READ_ONCE(priv->scanning))
+				return;
+			if (!atomic_xchg(&priv->reg_tpc_pending, 0))
+				return;
+		}
+		{
+			u32 freq = READ_ONCE(priv->op_freq);
+			struct ieee80211_channel *ch =
+				freq ? ieee80211_get_channel(wiphy, freq) : NULL;
 
-		if (ch && ch->max_power > 0)
-			wav500_umi_set_tpc_config(priv, ch->max_power);
+			if (ch && ch->max_power > 0)
+				wav500_umi_set_tpc_config(priv, ch->max_power);
+		}
 	}
 }
 

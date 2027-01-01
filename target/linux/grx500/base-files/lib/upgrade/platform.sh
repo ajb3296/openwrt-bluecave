@@ -157,6 +157,48 @@ bluecave_vol_lebs() {
 	echo "${lebs:-0}"
 }
 
+bluecave_vol_is_mounted() {
+	local ubidev="$1"
+	local vol="$2"
+	local ubi_num="${ubidev#ubi}"
+	local vol_id="${vol#*_}"
+	local vol_name block_dev
+
+	[ -n "$vol" ] || return 1
+	vol_name="$(cat "/sys/class/ubi/$vol/name" 2>/dev/null)"
+
+	# Match ubiblock device major:minor against /proc/self/mountinfo so
+	# kernel root mounts appearing as /dev/root (/rom or /) are detected.
+	if [ -r "/sys/block/ubiblock${vol#ubi}/dev" ]; then
+		block_dev="$(cat "/sys/block/ubiblock${vol#ubi}/dev" 2>/dev/null)"
+		if [ -n "$block_dev" ] &&
+		   awk -v d="$block_dev" '$3 == d { found=1; exit } END { exit !found }' /proc/self/mountinfo 2>/dev/null; then
+			return 0
+		fi
+	fi
+
+	# Also match direct UBI/ubiblock/ubiN:name sources and UBIFS ubi=X,vol=Y options.
+	awk -v dev1="/dev/$vol" \
+	    -v dev2="/dev/ubiblock${vol#ubi}" \
+	    -v dev3="${ubidev}:${vol_name}" \
+	    -v dev4="$vol" \
+	    -v opt_ubi="ubi=${ubi_num}" \
+	    -v opt_vol="vol=${vol_id}" \
+	    -v has_name="${vol_name:+1}" '
+	    $1 == dev1 || $1 == dev2 || $1 == dev4 || (has_name == "1" && $1 == dev3) { found=1; exit }
+	    $3 == "ubifs" {
+		n = split($4, opts, ",")
+		u = 0; v = 0
+		for (i = 1; i <= n; i++) {
+		    if (opts[i] == opt_ubi) u = 1
+		    else if (opts[i] == opt_vol) v = 1
+		}
+		if (u && v) { found=1; exit }
+	    }
+	    END { exit !found }
+	' /proc/mounts 2>/dev/null
+}
+
 bluecave_prepare_ubi() {
 	local ubidev="$1"
 	local rootfs_length="$2"
@@ -191,7 +233,7 @@ bluecave_prepare_ubi() {
 		   [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
 			rootfsa_vol="$(nand_find_volume "$ubidev" rootfsA)"
 			if [ -n "$rootfsa_vol" ] &&
-			   ! grep -qE "^/dev/(ubiblock${rootfsa_vol#ubi}|${rootfsa_vol})[[:space:]]" /proc/mounts 2>/dev/null; then
+			   ! bluecave_vol_is_mounted "$ubidev" "$rootfsa_vol"; then
 				rootfsa_bytes="$(cat "/sys/class/ubi/$rootfsa_vol/data_bytes" 2>/dev/null)"
 				# Stock ASUSWRT rootfsA is ~40 MiB (>24 MiB)
 				if [ -n "$rootfsa_bytes" ] && [ "$rootfsa_bytes" -gt 25165824 ]; then
@@ -204,7 +246,7 @@ bluecave_prepare_ubi() {
 		     [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
 			rootfsa_vol="$(nand_find_volume "$ubidev" rootfs)"
 			if [ -n "$rootfsa_vol" ] &&
-			   ! grep -qE "^/dev/(ubiblock${rootfsa_vol#ubi}|${rootfsa_vol})[[:space:]]" /proc/mounts 2>/dev/null; then
+			   ! bluecave_vol_is_mounted "$ubidev" "$rootfsa_vol"; then
 				legacy_rootfs=1
 				reclaim_lebs=$((reclaim_lebs + $(bluecave_vol_lebs "$ubidev" rootfs)))
 			fi
