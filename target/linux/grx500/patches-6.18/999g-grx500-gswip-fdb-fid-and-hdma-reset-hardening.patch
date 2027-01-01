@@ -1,13 +1,14 @@
 From: Blue Cave OpenWrt Bringup Contributors
-Subject: [PATCH] grx500: resolve GSWIP 3.0 FDB bridge FID via user ports and verify HDMA reset off
+Subject: [PATCH] grx500: resolve GSWIP 3.0 FDB bridge FID via priv->vlans and verify HDMA reset off
 
 1. lantiq_gswip_common.c:
    Because GSWIP does not set ds->fdb_isolation, the DSA core zeroes
-   db.bridge.num before calling port_fdb_{add,del}. Previously
-   gswip_port_fdb() wrote fid = bridge.num (0), placing static/host FDB
-   entries in FID 0 instead of the bridge's actual forwarding domain.
-   Resolve the bridge number from a user port belonging to bridge.dev
-   whenever bridge.num is 0.
+   db.bridge.num before calling port_fdb_{add,del}, and during last-port
+   bridge leave dsa_port_bridge_destroy() clears dp->bridge before
+   purging host FDBs. Record the port's bridge FID (gswip_port_fid()) in
+   priv->vlans[] during gswip_vlan_add() when port_set_fid is set, and
+   fall back to priv->vlans[] in gswip_port_fdb() whenever bridge.num is
+   0 (priv->vlans[] stays intact until gswip_port_bridge_leave()).
 2. dma/hdma.c:
    In ltq_dma_chan_reset(), also check that DMA_CCTRL_ON is cleared after
    DMA_CCTRL_RST finishes so a wedged DMA channel never reports reset
@@ -16,7 +17,17 @@ Subject: [PATCH] grx500: resolve GSWIP 3.0 FDB bridge FID via user ports and ver
 ---
 --- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
 +++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
-@@ -1598,13 +1598,26 @@
+@@ -1146,6 +1146,9 @@
+ 	 * entry in a free slot and prepare the VLAN mapping table entry.
+ 	 */
+ 	if (idx == -1) {
++		if (priv->hw_info->port_set_fid && fid == -1 &&
++		    dsa_is_user_port(priv->ds, port))
++			fid = gswip_port_fid(priv, port);
+ 		idx = gswip_vlan_active_create(priv, bridge, fid, vid);
+ 		if (idx < 0)
+ 			return idx;
+@@ -1598,12 +1601,15 @@
  	int err;
  
  	/* Where the model confines destination lookup to a forwarding domain,
@@ -27,27 +38,16 @@ Subject: [PATCH] grx500: resolve GSWIP 3.0 FDB bridge FID via user ports and ver
 +	 * plant the entry in the bridge's forwarding domain rather than calling
 +	 * gswip_port_fid() (for host FDB entries on the CPU port, dp->bridge is
 +	 * NULL). Because GSWIP does not set ds->fdb_isolation, the DSA core
-+	 * zeroes bridge.num before calling port_fdb_{add,del}, so resolve the
-+	 * bridge number from a user port belonging to bridge.dev.
++	 * zeroes bridge.num before calling port_fdb_{add,del}, and during
++	 * last-port leave dsa_port_bridge_destroy() clears dp->bridge before
++	 * purging host FDBs. gswip_vlan_add() records the bridge's FID in
++	 * priv->vlans[], which stays intact until gswip_port_bridge_leave().
  	 */
- 	if (priv->hw_info->port_set_fid) {
--		fid = bridge.num;
-+		if (bridge.num) {
-+			fid = bridge.num;
-+		} else if (bridge.dev) {
-+			struct dsa_port *dp;
-+
-+			dsa_switch_for_each_user_port(dp, ds) {
-+				if (dsa_port_bridge_dev_get(dp) == bridge.dev &&
-+				    dp->bridge) {
-+					fid = dp->bridge->num;
-+					break;
-+				}
-+			}
-+		}
+-	if (priv->hw_info->port_set_fid) {
++	if (priv->hw_info->port_set_fid && bridge.num) {
+ 		fid = bridge.num;
  	} else {
  		for (i = vlan_start; i < ARRAY_SIZE(priv->vlans); i++) {
- 			if (priv->vlans[i].bridge == bridge.dev) {
 --- a/drivers/net/ethernet/lantiq/dma/hdma.c
 +++ b/drivers/net/ethernet/lantiq/dma/hdma.c
 @@ -1531,10 +1531,10 @@

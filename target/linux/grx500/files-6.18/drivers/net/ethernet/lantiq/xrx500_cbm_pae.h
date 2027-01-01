@@ -895,6 +895,10 @@ void xrx500_cbm_unregister_pae_ops(void *ctx)
 	mutex_lock(&xrx500_pae_lock);
 	if (xrx500_pae_ctx == ctx) {
 		xrx500_pae_l2_flush_all_locked(true);
+		/* Final teardown: purge any SW entries left behind if HW
+		 * mac_del() failed (gswip_xrx500_pae_fini clears the HW table).
+		 */
+		xrx500_pae_l2_flush_all_locked(false);
 		xrx500_pae_ft_flush_locked();
 		if (xrx500_pae_ft_ready) {
 			rhashtable_destroy(&xrx500_pae_ft);
