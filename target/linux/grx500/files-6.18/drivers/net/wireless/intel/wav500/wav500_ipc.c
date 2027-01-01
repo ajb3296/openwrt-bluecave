@@ -167,9 +167,21 @@ int wav500_chi_parse(struct wav500_priv *priv)
 		case WAV500_CHI_EXT_STATS_MGR:
 			if (ext_len >= 4) {
 				u32 w0 = wav500_r32(priv, off);
+				u32 ntypes = min_t(u32, (ext_len - 4) / 2,
+						   ARRAY_SIZE(chi->stats_type_off));
+				u32 t;
 
 				chi->stats_data_size = w0 & 0xffff;
 				chi->stats_table_size = (w0 >> 16) & 0xffff;
+				chi->stats_type_cnt = ntypes;
+				for (t = 0; t < ntypes; t += 2) {
+					u32 tw = wav500_r32(priv, off + 4 + t * 2);
+
+					chi->stats_type_off[t] = tw & 0xffff;
+					if (t + 1 < ntypes)
+						chi->stats_type_off[t + 1] =
+							(tw >> 16) & 0xffff;
+				}
 			}
 			break;
 		default:
@@ -2894,4 +2906,409 @@ int wav500_umi_set_default_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 	if (ret)
 		return ret;
 	return get_unaligned_le16(&rsp[0]) ? -EIO : 0;
+}
+
+/*
+ * WAV500 Gen5b MHI Statistics Manager & PHY RX Status telemetry.
+ *
+ * Gen5b 8-byte descriptor entry layout (returned by GET_STATS_TBL 0x042e):
+ *   byte[0]: [7] reserved, [6:4] unit_size (1/2/4), [3:0] stat_type (0..15)
+ *   byte[1]: flags/subtype
+ *   byte[2]: dim1
+ *   byte[3]: dim2
+ *   byte[4..5]: le16 byte offset inside stats_data (0x0460)
+ *   byte[6]: next_idx_offset (stride; defaults to unit_size if 0)
+ *   byte[7]: reserved
+ *
+ * Gen5b Link Adaptation (type=7, unit_size=1, 2D stride=3 for 20/40/80 MHz):
+ *   subtypes: cbw=13 (1D), mode=4, scp=11, mcs=20, nss=18 (2D: sid*3 + cbw).
+ * Gen5b per-SID u32 counters (unit_size=4):
+ *   (2,19), (2,20), (2,21), (1,1), (0,14), (1,3).
+ * Gen5b PHY RX Status (UMI 0x040f, 12 + 128*8 = 1036 bytes):
+ *   header[10] = rate_field_type (0=direct 100kbps, 1=packed u16 rate_info)
+ *   per-SID[12 + sid*8]: rssi[0..3] (raw s8, offset -65 dBm), le16 rx_rate[4..5].
+ */
+static int wav500_stats_find_type(const u8 *tab, u32 nent,
+				  const struct wav500_chi *chi, u8 type)
+{
+	u32 i;
+
+	if (type < chi->stats_type_cnt) {
+		u32 byte_off = chi->stats_type_off[type];
+
+		if (byte_off % 8 == 0 && byte_off / 8 < nent) {
+			u32 idx = byte_off / 8;
+
+			if ((tab[idx * 8] & 0x0f) == type)
+				return (int)idx;
+		}
+	}
+	for (i = 0; i < nent; i++) {
+		if ((tab[i * 8] & 0x0f) == type)
+			return (int)i;
+	}
+	return -1;
+}
+
+static int wav500_stats_resolve(const u8 *tab, u32 nent,
+				const struct wav500_chi *chi, u16 db_size,
+				u8 type, u8 subtype, u8 expect_unit,
+				u32 min_bytes, u16 *off_out, u16 *stride_out)
+{
+	int base = wav500_stats_find_type(tab, nent, chi, type);
+	const u8 *e;
+	u8 unit;
+	u16 off, stride;
+
+	if (base < 0 || (u32)(base + subtype) >= nent)
+		return -ENOENT;
+
+	e = tab + (u32)(base + subtype) * 8;
+	if ((e[0] & 0x0f) != type)
+		return -EINVAL;
+	unit = (e[0] >> 4) & 0x07;
+	if (unit != expect_unit)
+		return -EINVAL;
+
+	off = get_unaligned_le16(&e[4]);
+	stride = e[6] ? e[6] : unit;
+	if ((u32)off + min_bytes > db_size)
+		return -ERANGE;
+
+	*off_out = off;
+	if (stride_out)
+		*stride_out = stride;
+	return 0;
+}
+
+int wav500_stats_init(struct wav500_priv *priv)
+{
+	struct device *dev = &priv->pdev->dev;
+	struct wav500_fw_stats *st = &priv->fw_stats;
+	u16 db_size = priv->chi.stats_data_size;
+	u16 tab_size = priv->chi.stats_table_size;
+	size_t alloc_len;
+	u8 req[8] = { };
+	u8 rsp[8] = { };
+	u32 nent;
+	int ret, i;
+	static const struct {
+		u8 type;
+		u8 subtype;
+	} cntr_spec[WAV500_FW_STATS_CNTRS] = {
+		{ 2, 19 }, { 2, 20 }, { 2, 21 },
+		{ 1,  1 }, { 0, 14 }, { 1,  3 },
+	};
+
+	wav500_stats_cleanup(priv);
+
+	if (db_size < 16 || db_size > 32768 || (db_size & 3) ||
+	    tab_size < 8 || tab_size > 4096 || (tab_size & 7)) {
+		dev_warn(dev, "fw_stats: skipping unexpected geometry db=%u tab=%u\n",
+			 db_size, tab_size);
+		return -EINVAL;
+	}
+
+	mutex_lock(&st->lock);
+	st->la_cbw_off = -1;
+	st->la_mode_off = -1;
+	st->la_scp_off = -1;
+	st->la_mcs_off = -1;
+	st->la_nss_off = -1;
+	memset(st->sta_cntrs, 0, sizeof(st->sta_cntrs));
+	st->last_poll_jiffies = 0;
+
+	alloc_len = ALIGN(max_t(size_t, db_size, tab_size), PAGE_SIZE);
+	st->db = dma_alloc_coherent(dev, alloc_len, &st->db_dma, GFP_KERNEL);
+	if (!st->db) {
+		mutex_unlock(&st->lock);
+		return -ENOMEM;
+	}
+	st->db_alloc_len = alloc_len;
+	st->db_size = db_size;
+
+	st->phy_db_alloc_len = ALIGN(WAV500_PHY_STATUS_BUF_SIZE, PAGE_SIZE);
+	st->phy_db = dma_alloc_coherent(dev, st->phy_db_alloc_len,
+					&st->phy_db_dma, GFP_KERNEL);
+	if (!st->phy_db) {
+		dma_free_coherent(dev, st->db_alloc_len, st->db, st->db_dma);
+		st->db = NULL;
+		st->db_alloc_len = 0;
+		mutex_unlock(&st->lock);
+		return -ENOMEM;
+	}
+
+	memset(st->db, 0, tab_size);
+	memset(st->phy_db, 0, WAV500_PHY_STATUS_BUF_SIZE);
+	wmb();
+
+	put_unaligned_le32((u32)st->db_dma, &req[0]);
+	put_unaligned_le16(tab_size, &req[4]);
+	req[6] = 0;
+
+	ret = wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_GET_STATS_TBL, 0,
+				      req, 7, rsp, 7, 5000);
+	if (ret || rsp[6]) {
+		dev_warn(dev, "fw_stats: GET_STATS_TBL failed (ret=%d st=%u)\n",
+			 ret, rsp[6]);
+		mutex_unlock(&st->lock);
+		wav500_stats_cleanup(priv);
+		return ret ? ret : -EIO;
+	}
+
+	msleep(20);
+	rmb();
+
+	nent = tab_size / 8;
+	{
+		const u8 *tab = st->db;
+		u16 off;
+
+		if (!wav500_stats_resolve(tab, nent, &priv->chi, db_size,
+					  7, 13, 1, 128, &off, NULL))
+			st->la_cbw_off = off;
+		if (!wav500_stats_resolve(tab, nent, &priv->chi, db_size,
+					  7, 4, 1, 128 * 3, &off, NULL))
+			st->la_mode_off = off;
+		if (!wav500_stats_resolve(tab, nent, &priv->chi, db_size,
+					  7, 11, 1, 128 * 3, &off, NULL))
+			st->la_scp_off = off;
+		if (!wav500_stats_resolve(tab, nent, &priv->chi, db_size,
+					  7, 20, 1, 128 * 3, &off, NULL))
+			st->la_mcs_off = off;
+		if (!wav500_stats_resolve(tab, nent, &priv->chi, db_size,
+					  7, 18, 1, 128 * 3, &off, NULL))
+			st->la_nss_off = off;
+
+		for (i = 0; i < WAV500_FW_STATS_CNTRS; i++) {
+			u16 stride = 4;
+
+			if (!wav500_stats_resolve(tab, nent, &priv->chi, db_size,
+						  cntr_spec[i].type,
+						  cntr_spec[i].subtype,
+						  4, 4, &off, &stride) &&
+			    (u32)off + 127U * stride + 4 <= db_size) {
+				st->sta_cntrs[i].valid = true;
+				st->sta_cntrs[i].off = off;
+				st->sta_cntrs[i].stride = stride;
+			}
+		}
+	}
+
+	memset(st->db, 0, db_size);
+	wmb();
+	WRITE_ONCE(st->ready, true);
+	mutex_unlock(&st->lock);
+
+	dev_info(dev,
+		 "fw_stats ready: db=%u tab=%u (%u entries) LA=[cbw=%d mode=%d scp=%d mcs=%d nss=%d]\n",
+		 db_size, tab_size, nent,
+		 st->la_cbw_off, st->la_mode_off, st->la_scp_off,
+		 st->la_mcs_off, st->la_nss_off);
+	return 0;
+}
+
+void wav500_stats_cleanup(struct wav500_priv *priv)
+{
+	struct device *dev = &priv->pdev->dev;
+	struct wav500_fw_stats *st = &priv->fw_stats;
+
+	mutex_lock(&st->lock);
+	WRITE_ONCE(st->ready, false);
+	if (st->db) {
+		dma_free_coherent(dev, st->db_alloc_len, st->db, st->db_dma);
+		st->db = NULL;
+		st->db_dma = 0;
+		st->db_alloc_len = 0;
+		st->db_size = 0;
+	}
+	if (st->phy_db) {
+		dma_free_coherent(dev, st->phy_db_alloc_len, st->phy_db,
+				  st->phy_db_dma);
+		st->phy_db = NULL;
+		st->phy_db_dma = 0;
+		st->phy_db_alloc_len = 0;
+	}
+	st->la_cbw_off = -1;
+	st->la_mode_off = -1;
+	st->la_scp_off = -1;
+	st->la_mcs_off = -1;
+	st->la_nss_off = -1;
+	memset(st->sta_cntrs, 0, sizeof(st->sta_cntrs));
+	st->last_poll_jiffies = 0;
+	mutex_unlock(&st->lock);
+}
+
+void wav500_stats_poll(struct wav500_priv *priv)
+{
+	struct wav500_fw_stats *st = &priv->fw_stats;
+	unsigned long now = jiffies;
+	unsigned long flags;
+	bool phy_ok = false, db_ok = false;
+	u8 req[8] = { };
+	u8 rsp[8] = { };
+	int i, c;
+
+	if (!READ_ONCE(st->ready) || !READ_ONCE(priv->fw_ready) ||
+	    !READ_ONCE(priv->radio_on) || READ_ONCE(priv->scanning))
+		return;
+
+	if (!mutex_trylock(&st->lock))
+		return;
+
+	if (!READ_ONCE(st->ready) || !READ_ONCE(priv->fw_ready) ||
+	    !READ_ONCE(priv->radio_on) || READ_ONCE(priv->scanning) ||
+	    !st->db || !st->phy_db)
+		goto out;
+
+	if (st->last_poll_jiffies &&
+	    time_before(now, st->last_poll_jiffies + msecs_to_jiffies(500)))
+		goto out;
+
+	st->last_poll_jiffies = now ? now : 1UL;
+
+	/* 1. Fetch Gen5b per-SID RX PHY status (RSSI + RX rate) via 0x040f */
+	put_unaligned_le32((u32)st->phy_db_dma, &req[0]);
+	put_unaligned_le16(WAV500_PHY_STATUS_BUF_SIZE, &req[4]);
+	put_unaligned_le16(0, &req[6]);
+	if (wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_PHY_STATUS_REQ, 0,
+				    req, 8, rsp, 8, 2000) == 0) {
+		rmb();
+		phy_ok = true;
+	}
+
+	/* 2. Fetch Gen5b MHI statistics database (TX Link Adaptation + cntrs) */
+	memset(req, 0, sizeof(req));
+	memset(rsp, 0, sizeof(rsp));
+	put_unaligned_le32((u32)st->db_dma, &req[0]);
+	put_unaligned_le16(st->db_size, &req[4]);
+	req[6] = 0;
+	if (wav500_ipc_send_man_req(priv, WAV500_UMI_MAN_GET_STATS_DATA, 0,
+				    req, 7, rsp, 7, 2000) == 0 && rsp[6] == 0) {
+		rmb();
+		db_ok = true;
+	}
+
+	if (!phy_ok && !db_ok)
+		goto out;
+
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	for (i = 0; i < WAV500_MAX_STAS; i++) {
+		struct wav500_sta_entry *s = &priv->stas[i];
+		u32 sid;
+
+		if (!s->used || s->sid >= 128)
+			continue;
+		sid = s->sid;
+
+		if (phy_ok) {
+			const u8 *phy = st->phy_db;
+			const u8 *pe = phy + 12 + sid * 8;
+			u8 rate_type = phy[10];
+			u16 rx_raw = get_unaligned_le16(&pe[4]);
+
+			if (rate_type < 2)
+				st->rate_field_type = rate_type;
+
+			if ((pe[0] | pe[1] | pe[2] | pe[3]) != 0) {
+				s8 best_raw = (s8)pe[0];
+				int a;
+
+				for (a = 1; a < 4; a++)
+					if ((s8)pe[a] > best_raw)
+						best_raw = (s8)pe[a];
+				if (best_raw > -128) {
+					s8 rssi_dbm = (s8)clamp_t(int,
+								  (int)best_raw - 65,
+								  -128, -1);
+					WRITE_ONCE(s->last_rssi, rssi_dbm);
+					if (s->signal_avg == 0)
+						s->signal_avg = rssi_dbm;
+					else
+						s->signal_avg = (s8)(((int)s->signal_avg * 7 +
+								      rssi_dbm) / 8);
+				}
+			}
+
+			if (rx_raw != 0 && rate_type < 2) {
+				s->rx_rate_type = rate_type;
+				s->rx_rate_raw = rx_raw;
+				s->rx_rate_valid = true;
+			}
+		}
+
+		if (db_ok) {
+			const u8 *db = st->db;
+
+			if (st->la_cbw_off >= 0 && st->la_mode_off >= 0 &&
+			    st->la_scp_off >= 0 && st->la_mcs_off >= 0 &&
+			    st->la_nss_off >= 0) {
+				u8 cbw = db[st->la_cbw_off + sid];
+
+				if (cbw < 3) {
+					u32 idx2d = sid * 3 + cbw;
+					u8 mode = db[st->la_mode_off + idx2d];
+					u8 scp = db[st->la_scp_off + idx2d];
+					u8 mcs = db[st->la_mcs_off + idx2d];
+					u8 nss = db[st->la_nss_off + idx2d];
+
+					if (mode <= 3 && nss <= 4) {
+						s->tx_mode = mode;
+						s->tx_cbw = cbw;
+						s->tx_scp = scp ? 1 : 0;
+						s->tx_mcs = mcs;
+						s->tx_nss = nss ? nss : 1;
+						s->tx_rate_valid = true;
+					}
+				}
+			}
+
+			for (c = 0; c < WAV500_FW_STATS_CNTRS; c++) {
+				if (!st->sta_cntrs[c].valid)
+					continue;
+				s->fw_cntrs[c] = get_unaligned_le32(
+					db + st->sta_cntrs[c].off +
+					sid * st->sta_cntrs[c].stride);
+			}
+		}
+	}
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
+
+out:
+	mutex_unlock(&st->lock);
+}
+
+ssize_t wav500_stats_dump(struct wav500_priv *priv, char *buf, size_t len)
+{
+	struct wav500_fw_stats *st = &priv->fw_stats;
+	unsigned long flags;
+	ssize_t n = 0;
+	int i;
+
+	wav500_stats_poll(priv);
+
+	n += scnprintf(buf + n, len - n,
+		       "ready=%u db=%u la=[cbw=%d mode=%d scp=%d mcs=%d nss=%d] rate_type=%u\n",
+		       READ_ONCE(st->ready) ? 1 : 0, st->db_size,
+		       st->la_cbw_off, st->la_mode_off, st->la_scp_off,
+		       st->la_mcs_off, st->la_nss_off, st->rate_field_type);
+
+	spin_lock_irqsave(&priv->sta_lock, flags);
+	for (i = 0; i < WAV500_MAX_STAS && n < (ssize_t)len - 160; i++) {
+		const struct wav500_sta_entry *s = &priv->stas[i];
+
+		if (!s->used)
+			continue;
+		n += scnprintf(buf + n, len - n,
+			       "sta %pM vap=%u sid=%u rssi=%d avg=%d tx(v=%u m=%u bw=%u sgi=%u mcs=%u nss=%u) rx(v=%u t=%u raw=0x%04x) c=[%u %u %u %u %u %u]\n",
+			       s->mac, s->vap_id, s->sid,
+			       READ_ONCE(s->last_rssi), s->signal_avg,
+			       s->tx_rate_valid, s->tx_mode, s->tx_cbw,
+			       s->tx_scp, s->tx_mcs, s->tx_nss,
+			       s->rx_rate_valid, s->rx_rate_type, s->rx_rate_raw,
+			       s->fw_cntrs[0], s->fw_cntrs[1], s->fw_cntrs[2],
+			       s->fw_cntrs[3], s->fw_cntrs[4], s->fw_cntrs[5]);
+	}
+	spin_unlock_irqrestore(&priv->sta_lock, flags);
+	return n;
 }

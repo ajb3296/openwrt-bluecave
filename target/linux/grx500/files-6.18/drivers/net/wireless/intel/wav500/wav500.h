@@ -136,6 +136,18 @@ struct wav500_sta_entry {
 	atomic64_t pae_rx_pkts;
 	atomic64_t pae_tx_bytes;
 	atomic64_t pae_tx_pkts;
+	/* Live firmware PHY & Link Adaptation telemetry (under sta_lock) */
+	bool tx_rate_valid;
+	u8 tx_mode;		/* 0=11a/g, 1=11b, 2=HT, 3=VHT */
+	u8 tx_cbw;		/* 0=20, 1=40, 2=80 MHz */
+	u8 tx_scp;		/* 0=LGI, 1=SGI */
+	u8 tx_mcs;
+	u8 tx_nss;
+	bool rx_rate_valid;
+	u8 rx_rate_type;	/* 0=100kbps legacy, 1=packed u16 rate_info */
+	u16 rx_rate_raw;
+	s8 signal_avg;
+	u32 fw_cntrs[6];
 };
 
 /* Gated per-station link diagnostics (sta_link_debug=1): a small circular log
@@ -195,6 +207,15 @@ struct wav500_vif {
 	bool igtk_valid[2];
 	u8 igtk_active; /* 4 or 5, 0 if unset */
 	bool key_valid[4]; /* installed group/WEP key slots 0..3 */
+	/* Cached AP & group-key state for MAC_FATAL automatic recovery */
+	u8 saved_ssid[IEEE80211_MAX_SSID_LEN];
+	u8 saved_ssid_len;
+	u8 key_data[4][32];
+	u8 key_len[4];
+	u32 key_cipher[4];
+	u8 def_key_idx;
+	bool def_key_valid;
+	bool def_key_mcast;
 };
 
 struct wav500_chi {
@@ -220,6 +241,36 @@ struct wav500_chi {
 	u32 nof_vap;
 	u16 stats_data_size;
 	u16 stats_table_size;
+	u16 stats_type_off[16];
+	u8 stats_type_cnt;
+};
+
+#define WAV500_FW_STATS_CNTRS		6
+#define WAV500_PHY_STATUS_BUF_SIZE	(128 * 8 + 12)
+#define WAV500_MAX_RECOVERIES		5
+
+struct wav500_fw_stats {
+	struct mutex lock;
+	void *db;
+	dma_addr_t db_dma;
+	size_t db_alloc_len;
+	u16 db_size;
+	void *phy_db;
+	dma_addr_t phy_db_dma;
+	size_t phy_db_alloc_len;
+	bool ready;
+	u8 rate_field_type;
+	int la_cbw_off;
+	int la_mode_off;
+	int la_scp_off;
+	int la_mcs_off;
+	int la_nss_off;
+	struct {
+		bool valid;
+		u16 off;
+		u16 stride;
+	} sta_cntrs[WAV500_FW_STATS_CNTRS];
+	unsigned long last_poll_jiffies;
 };
 
 struct wav500_priv {
@@ -316,6 +367,10 @@ struct wav500_priv {
 	u32 chan_gen;
 	struct work_struct radar_work;
 	struct work_struct fatal_work;
+	atomic_t recovery_count;
+	u32 recovery_attempts;
+	unsigned long last_recovery_jiffies;
+	struct wav500_fw_stats fw_stats;
 	bool radar_pending;
 	bool radar_was_cac;
 	bool radar_is_radar;
@@ -508,9 +563,16 @@ int wav500_umi_set_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 int wav500_umi_set_default_key(struct wav500_priv *priv, u8 vap_id, u16 sid,
 			       bool is_group, u8 key_idx);
 int wav500_start_test_ap(struct wav500_priv *priv, int mode);
+int wav500_stats_init(struct wav500_priv *priv);
+void wav500_stats_cleanup(struct wav500_priv *priv);
+void wav500_stats_poll(struct wav500_priv *priv);
+ssize_t wav500_stats_dump(struct wav500_priv *priv, char *buf, size_t len);
 
 /* wav500_pci.c */
 int wav500_boot_fw(struct wav500_priv *priv);
+int wav500_reboot_firmware_locked(struct wav500_priv *priv);
+void wav500_put_cpus_to_reset(struct wav500_priv *priv);
+void wav500_trigger_recovery(struct wav500_priv *priv, const char *reason);
 
 /* wav500_dma.c */
 int wav500_dma_init_rings(struct wav500_priv *priv);

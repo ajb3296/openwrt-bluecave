@@ -807,7 +807,7 @@ new file mode 100644
 index 000000000000..4285d969e6b3
 --- /dev/null
 +++ b/drivers/net/ethernet/lantiq/tmu/drv_tmu_ll.h
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,484 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Copyright (c) 2012 Lantiq Deutschland GmbH
@@ -902,10 +902,13 @@ index 000000000000..4285d969e6b3
 +/* AVM include/net/drv_tmu_ll.h:95 — WRED slope default. */
 +#define TMU_QTHT3_WRED_DEFAULT          0x0fff
 +
-+/* AVM include/net/drv_tmu_ll.h:101-103 — tail-drop QTHT4 defaults
-+ * (unassigned col / red col).
++/* Tail-drop QTHT4 defaults (unassigned color 0 / red color 3), in units of
++ * 8 CBM buffers. 0x0004 (32 buffers = 64 KB) triggers premature EQM tail-drop
++ * under Wi-Fi A-MPDU / LAN bursts, while 0x0080 (1024 buffers = 2 MiB) adds
++ * 25-60ms bufferbloat on saturated 80MHz links; 0x0020 (256 buffers = 512 KB)
++ * absorbs 4x 64-frame A-MPDU bursts (~5ms at 750 Mbps) without excessive RTT.
 + */
-+#define TMU_QTHT4_0_DEFAULT             0x0004
++#define TMU_QTHT4_0_DEFAULT             0x0020
 +#define TMU_QTHT4_1_DEFAULT             0x0000
 +
 +/*

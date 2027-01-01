@@ -1,0 +1,234 @@
+From: Blue Cave OpenWrt Bringup Contributors
+Subject: [PATCH] net: dsa: lantiq: support GSWIP 3.0 direct VID-indexed VLAN filtering
+
+GSWIP 3.0 on xRX500 resets with PCE_GCTRL_1.VLANMD = 1 (0x0201), which
+indexes GSWIP_TABLE_VLAN_MAPPING directly by VID (0..4095) with val[0] = FID
+and programs PCE_DEFPVID(port) with the actual VID instead of GSWIP 2.1's
+64-slot ACTIVE_VLAN indirection.
+
+Update lantiq_gswip_common.c so GSWIP >= 3.0:
+- Skips legacy ACTIVE_VLAN writes and single-port-bridge writes that
+  previously clobbered VIDs 2..6 (port + 1).
+- Indexes VLAN_MAPPING directly by VID with val[0] = FID and valid = true/false.
+- Writes the actual PVID (not slot index) to PCE_DEFPVID(port).
+- Rejects conflicting VID assignments across distinct bridges.
+
+---
+--- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
++++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
+@@ -456,6 +456,16 @@
+ 	return priv->hw_info->max_ports + 1;
+ }
+ 
++/* GSWIP 3.0 resets with PCE_GCTRL_1.VLANMD = 1 (verified on xRX500:
++ * PCE_GCTRL_1 = 0x0201), indexing VLAN_MAPPING directly by VID (0..4095)
++ * with val[0] = FID and DEFPVID = VID instead of GSWIP 2.1's 64-slot
++ * ACTIVE_VLAN indirection.
++ */
++static bool gswip_vlan_direct_vid(const struct gswip_priv *priv)
++{
++	return GSWIP_VERSION_GE(priv, GSWIP_VERSION_3_0);
++}
++
+ /* Add the LAN port into a bridge with the CPU port by
+  * default. This prevents automatic forwarding of
+  * packages between the LAN ports when no explicit
+@@ -467,6 +477,13 @@
+ 	struct gswip_pce_table_entry vlan_mapping = {0,};
+ 	int err;
+ 
++	/* On GSWIP 3.0 (VLANMD = 1), standalone port isolation is enforced
++	 * by port_set_fid() and writing VLAN_MAPPING[port + 1] would clobber
++	 * VIDs 2..6.
++	 */
++	if (gswip_vlan_direct_vid(priv))
++		return 0;
++
+ 	vlan_active.index = port + 1;
+ 	vlan_active.table = GSWIP_TABLE_ACTIVE_VLAN;
+ 	vlan_active.key[0] = GSWIP_VLAN_UNAWARE_PVID;
+@@ -688,6 +705,27 @@
+ 	if (!dsa_port_is_user(dp))
+ 		return;
+ 
++	if (gswip_vlan_direct_vid(priv)) {
++		if (br && br_vlan_enabled(br)) {
++			if (port >= 0 && port < GSWIP_MAX_PORTS &&
++			    (priv->port_pvid_valid & BIT(port))) {
++				vinr = GSWIP_PCE_VCTRL_VINR_ALL;
++				idx = priv->port_pvid[port];
++			} else {
++				vinr = GSWIP_PCE_VCTRL_VINR_TAGGED;
++				idx = 0;
++			}
++		} else {
++			vinr = GSWIP_PCE_VCTRL_VINR_ALL;
++			idx = 0;
++		}
++		regmap_write_bits(priv->gswip, GSWIP_PCE_VCTRL(port),
++				  GSWIP_PCE_VCTRL_VINR,
++				  FIELD_PREP(GSWIP_PCE_VCTRL_VINR, vinr));
++		regmap_write(priv->gswip, GSWIP_PCE_DEFPVID(port), idx);
++		return;
++	}
++
+ 	if (br) {
+ 		u16 pvid = GSWIP_VLAN_UNAWARE_PVID;
+ 		bool have_pvid = true;
+@@ -985,16 +1023,19 @@
+ 	if (fid == -1)
+ 		fid = idx;
+ 
+-	vlan_active.index = idx;
+-	vlan_active.table = GSWIP_TABLE_ACTIVE_VLAN;
+-	vlan_active.key[0] = vid;
+-	vlan_active.val[0] = fid;
+-	vlan_active.valid = true;
++	if (!gswip_vlan_direct_vid(priv)) {
++		vlan_active.index = idx;
++		vlan_active.table = GSWIP_TABLE_ACTIVE_VLAN;
++		vlan_active.key[0] = vid;
++		vlan_active.val[0] = fid;
++		vlan_active.valid = true;
+ 
+-	err = gswip_pce_table_entry_write(priv, &vlan_active);
+-	if (err) {
+-		dev_err(priv->dev, "failed to write active VLAN: %d\n",	err);
+-		return err;
++		err = gswip_pce_table_entry_write(priv, &vlan_active);
++		if (err) {
++			dev_err(priv->dev, "failed to write active VLAN: %d\n",
++				err);
++			return err;
++		}
+ 	}
+ 
+ 	priv->vlans[idx].bridge = bridge;
+@@ -1009,13 +1050,16 @@
+ 	struct gswip_pce_table_entry vlan_active = {0,};
+ 	int err;
+ 
+-	vlan_active.index = idx;
+-	vlan_active.table = GSWIP_TABLE_ACTIVE_VLAN;
+-	vlan_active.valid = false;
+-	err = gswip_pce_table_entry_write(priv, &vlan_active);
+-	if (err) {
+-		dev_err(priv->dev, "failed to delete active VLAN: %d\n", err);
+-		return err;
++	if (!gswip_vlan_direct_vid(priv)) {
++		vlan_active.index = idx;
++		vlan_active.table = GSWIP_TABLE_ACTIVE_VLAN;
++		vlan_active.valid = false;
++		err = gswip_pce_table_entry_write(priv, &vlan_active);
++		if (err) {
++			dev_err(priv->dev, "failed to delete active VLAN: %d\n",
++				err);
++			return err;
++		}
+ 	}
+ 	priv->vlans[idx].bridge = NULL;
+ 
+@@ -1057,11 +1101,19 @@
+ 			return idx;
+ 		active_vlan_created = true;
+ 
+-		vlan_mapping.index = idx;
++		vlan_mapping.index = gswip_vlan_direct_vid(priv) ? vid : idx;
+ 		vlan_mapping.table = GSWIP_TABLE_VLAN_MAPPING;
++		if (gswip_vlan_direct_vid(priv) &&
++		    vid == GSWIP_VLAN_UNAWARE_PVID) {
++			err = gswip_pce_table_entry_read(priv, &vlan_mapping);
++			if (err) {
++				gswip_vlan_active_remove(priv, idx);
++				return err;
++			}
++		}
+ 	} else {
+ 		/* Read the existing VLAN mapping entry from the switch */
+-		vlan_mapping.index = idx;
++		vlan_mapping.index = gswip_vlan_direct_vid(priv) ? vid : idx;
+ 		vlan_mapping.table = GSWIP_TABLE_VLAN_MAPPING;
+ 		err = gswip_pce_table_entry_read(priv, &vlan_mapping);
+ 		if (err) {
+@@ -1071,8 +1123,16 @@
+ 		}
+ 	}
+ 
+-	/* VLAN ID byte, maps to the VLAN ID of vlan active table */
+-	vlan_mapping.val[0] = vid;
++	if (gswip_vlan_direct_vid(priv)) {
++		u16 map_fid = priv->hw_info->port_set_fid ?
++			      gswip_port_fid(priv, port) : priv->vlans[idx].fid;
++
++		vlan_mapping.val[0] = map_fid & 0x3f;
++		vlan_mapping.valid = true;
++	} else {
++		/* VLAN ID byte, maps to the VLAN ID of vlan active table */
++		vlan_mapping.val[0] = vid;
++	}
+ 	/* Update the VLAN mapping entry and write it to the switch */
+ 	vlan_mapping.val[1] |= cpu_ports;
+ 	vlan_mapping.val[1] |= BIT(port);
+@@ -1130,7 +1190,7 @@
+ 		return -ENOENT;
+ 	}
+ 
+-	vlan_mapping.index = idx;
++	vlan_mapping.index = gswip_vlan_direct_vid(priv) ? vid : idx;
+ 	vlan_mapping.table = GSWIP_TABLE_VLAN_MAPPING;
+ 	err = gswip_pce_table_entry_read(priv, &vlan_mapping);
+ 	if (err) {
+@@ -1140,6 +1200,16 @@
+ 
+ 	vlan_mapping.val[1] &= ~BIT(port);
+ 	vlan_mapping.val[2] &= ~BIT(port);
++	if (gswip_vlan_direct_vid(priv)) {
++		if (!(vlan_mapping.val[1] & ~dsa_cpu_ports(priv->ds))) {
++			vlan_mapping.val[0] = 0;
++			vlan_mapping.val[1] = 0;
++			vlan_mapping.val[2] = 0;
++			vlan_mapping.valid = false;
++		} else {
++			vlan_mapping.valid = true;
++		}
++	}
+ 	err = gswip_pce_table_entry_write(priv, &vlan_mapping);
+ 	if (err) {
+ 		dev_err(priv->dev, "failed to write VLAN mapping: %d\n", err);
+@@ -1147,7 +1217,20 @@
+ 	}
+ 
+ 	/* In case all ports are removed from the bridge, remove the VLAN */
+-	if (!(vlan_mapping.val[1] & ~dsa_cpu_ports(priv->ds))) {
++	if (gswip_vlan_direct_vid(priv)) {
++		bool bridge_has_ports = false;
++
++		for (i = 0; i < priv->hw_info->max_ports; i++) {
++			if ((vlan_mapping.val[1] & BIT(i)) &&
++			    dsa_port_bridge_dev_get(dsa_to_port(priv->ds, i)) ==
++			    bridge) {
++				bridge_has_ports = true;
++				break;
++			}
++		}
++		if (!bridge_has_ports)
++			gswip_vlan_active_remove(priv, idx);
++	} else if (!(vlan_mapping.val[1] & ~dsa_cpu_ports(priv->ds))) {
+ 		err = gswip_vlan_active_remove(priv, idx);
+ 		if (err) {
+ 			dev_err(priv->dev, "failed to write active VLAN: %d\n",
+@@ -1274,6 +1357,14 @@
+ 			idx = i;
+ 			break;
+ 		}
++		if (gswip_vlan_direct_vid(priv) &&
++		    vlan->vid != GSWIP_VLAN_UNAWARE_PVID &&
++		    priv->vlans[i].bridge && priv->vlans[i].bridge != bridge &&
++		    priv->vlans[i].vid == vlan->vid) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "VID already programmed by another bridge");
++			return -EBUSY;
++		}
+ 	}
+ 
+ 	/* If this VLAN is not programmed yet, we have to reserve

@@ -111,7 +111,7 @@ static irqreturn_t wav500_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void wav500_put_cpus_to_reset(struct wav500_priv *priv)
+void wav500_put_cpus_to_reset(struct wav500_priv *priv)
 {
 	wav500_lmac_sec_write(priv, WAV500_LMAC_CPU_BOOT_CTRL, 0);
 	msleep(20);
@@ -134,7 +134,26 @@ static void wav500_reset_and_release_ctl(struct wav500_priv *priv)
 	/* Hold CPUs in reset first */
 	wav500_put_cpus_to_reset(priv);
 
-	/* Clear misc bit 0 */
+	/* Full WLAN SoC / MAC soft reset (vendor _mtlk_pcieg5_reset_mac):
+	 * resets internal MAC timers, DMA engines, and state machines so a
+	 * warm reboot / MAC_FATAL recovery starts from clean silicon state.
+	 */
+	val = wav500_r32(priv, WAV500_SOC_RESET_CTRL);
+	wav500_w32(priv, WAV500_SOC_RESET_CTRL, val & ~BIT(0));
+	wmb();
+	msleep(10);
+
+	/* Re-arm PCIe IRQ/MSI routing after WLAN SoC reset */
+	wav500_w32(priv, WAV500_PCIE_IRQ_EN0,
+		   wav500_r32(priv, WAV500_PCIE_IRQ_EN0) | 0xff);
+	wav500_w32(priv, WAV500_PCIE_IRQ_EN1,
+		   wav500_r32(priv, WAV500_PCIE_IRQ_EN1) | 1);
+	wav500_w32(priv, WAV500_PCIE_MSI_CTRL,
+		   wav500_r32(priv, WAV500_PCIE_MSI_CTRL) | 0x10000);
+	wmb();
+
+	/* Hold CPUs in reset again post-SoC reset and clear misc bit 0 */
+	wav500_put_cpus_to_reset(priv);
 	val = wav500_r32(priv, WAV500_MAC_CTRL_MISC);
 	wav500_w32(priv, WAV500_MAC_CTRL_MISC, val & ~BIT(0));
 
@@ -325,6 +344,9 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		unsigned long iflags;
 
 		spin_lock_irqsave(&priv->ind_lock, iflags);
+		priv->man_next_slot = 0;
+		priv->man_pending = false;
+		priv->man_err = 0;
 		bitmap_zero(priv->man_slot_busy, WAV500_MAN_REQ_MAX_SLOTS);
 		memset(priv->man_slot_inflight, 0,
 		       sizeof(priv->man_slot_inflight));
@@ -336,6 +358,7 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 	}
 
 	/* Free any previous DMA ring/buffer pools before re-initializing */
+	wav500_stats_cleanup(priv);
 	wav500_dma_cleanup_rings(priv);
 	priv->dp_inited = false;
 
@@ -363,6 +386,8 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 		   wav500_r32(priv, WAV500_PCIE_IRQ_EN0) | 0xff);
 	wav500_w32(priv, WAV500_PCIE_IRQ_EN1,
 		   wav500_r32(priv, WAV500_PCIE_IRQ_EN1) | 1);
+	wav500_w32(priv, WAV500_PCIE_MSI_CTRL,
+		   wav500_r32(priv, WAV500_PCIE_MSI_CTRL) | 0x10000);
 	/* Enable UMI/management host interrupt only (data-path rings masked until wired) */
 	wav500_w32(priv, WAV500_IRQ_MASK, 0x20);
 	wmb();
@@ -468,6 +493,8 @@ static int wav500_boot_firmware(struct wav500_priv *priv, bool load_psdb)
 				goto err_fw_init;
 			}
 		}
+		if (wav500_stats_init(priv))
+			dev_warn(dev, "fw_stats init failed (non-fatal)\n");
 		{
 			unsigned long iflags;
 
@@ -501,6 +528,7 @@ err_fw_init:
 		}
 		/* Stop DCDP/UMT/DMA1TX before putting WAV500 CPUs into reset */
 		wav500_dcdp_teardown(priv);
+		wav500_stats_cleanup(priv);
 		wav500_put_cpus_to_reset(priv);
 		if (priv->irq_requested)
 			synchronize_irq(priv->irq);
@@ -531,6 +559,52 @@ err_fw_init:
 			dev_err(dev, "  SHRAM+0x%02x = 0x%08x\n", i * 4, priv->chi_base[i]);
 	}
 	return -ETIMEDOUT;
+}
+
+int wav500_reboot_firmware_locked(struct wav500_priv *priv)
+{
+	if (priv->cal_buf && priv->cal_alloc_len) {
+		memset(priv->cal_buf, 0, priv->cal_alloc_len);
+		wmb();
+	}
+	return wav500_boot_firmware(priv, true);
+}
+
+void wav500_trigger_recovery(struct wav500_priv *priv, const char *reason)
+{
+	unsigned long flags;
+	bool scheduled = false;
+
+	if (!priv || READ_ONCE(priv->removing))
+		return;
+
+	dev_warn(&priv->pdev->dev,
+		 "triggering firmware recovery (reason: %s)\n",
+		 reason ? reason : "unspecified");
+
+	spin_lock_irqsave(&priv->ind_lock, flags);
+	if (!priv->removing) {
+		WRITE_ONCE(priv->ipc_ready, false);
+		WRITE_ONCE(priv->fw_ready, false);
+		if (priv->man_pending) {
+			priv->man_err = -EIO;
+			priv->man_pending = false;
+			complete(&priv->man_cfm);
+		}
+		scheduled = true;
+	}
+	spin_unlock_irqrestore(&priv->ind_lock, flags);
+
+	if (!scheduled)
+		return;
+
+	spin_lock_irqsave(&priv->irq_mask_lock, flags);
+	priv->dp_irq_enabled = false;
+	wav500_w32(priv, WAV500_IRQ_MASK, 0);
+	(void)wav500_r32(priv, WAV500_IRQ_MASK);
+	spin_unlock_irqrestore(&priv->irq_mask_lock, flags);
+
+	schedule_work(&priv->fatal_work);
 }
 
 int wav500_boot_fw(struct wav500_priv *priv)
@@ -772,6 +846,43 @@ static ssize_t dc_diag_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(dc_diag);
 
+static ssize_t fw_stats_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct wav500_priv *priv = pci_get_drvdata(to_pci_dev(dev));
+
+	return wav500_stats_dump(priv, buf, PAGE_SIZE);
+}
+static DEVICE_ATTR_RO(fw_stats);
+
+static ssize_t recovery_trigger_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct wav500_priv *priv = pci_get_drvdata(to_pci_dev(dev));
+
+	return sysfs_emit(buf, "recovery_count=%d attempts=%u fw_ready=%u\n",
+			  atomic_read(&priv->recovery_count),
+			  READ_ONCE(priv->recovery_attempts),
+			  READ_ONCE(priv->fw_ready) ? 1 : 0);
+}
+
+static ssize_t recovery_trigger_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct wav500_priv *priv = pci_get_drvdata(to_pci_dev(dev));
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+	if (val)
+		wav500_trigger_recovery(priv, "manual sysfs request");
+	return count;
+}
+static DEVICE_ATTR_RW(recovery_trigger);
+
 static struct attribute *wav500_attrs[] = {
 	&dev_attr_fw_boot.attr,
 	&dev_attr_test_ap.attr,
@@ -779,6 +890,8 @@ static struct attribute *wav500_attrs[] = {
 	&dev_attr_coc_state.attr,
 	&dev_attr_temp_raw.attr,
 	&dev_attr_dc_diag.attr,
+	&dev_attr_fw_stats.attr,
+	&dev_attr_recovery_trigger.attr,
 	NULL,
 };
 
@@ -1001,6 +1114,8 @@ static int wav500_pci_probe(struct pci_dev *pdev,
 	mutex_init(&priv->cdev_lock);
 	mutex_init(&priv->man_lock);
 	mutex_init(&priv->napi_lock);
+	mutex_init(&priv->fw_stats.lock);
+	atomic_set(&priv->recovery_count, 0);
 	init_completion(&priv->man_cfm);
 	INIT_WORK(&priv->radar_work, wav500_radar_work);
 	INIT_WORK(&priv->fatal_work, wav500_fatal_work);
@@ -1233,6 +1348,7 @@ static void wav500_pci_remove(struct pci_dev *pdev)
 		free_netdev(priv->napi_dev);
 		priv->napi_dev = NULL;
 	}
+	wav500_stats_cleanup(priv);
 	wav500_dma_cleanup_rings(priv);
 	if (priv->dp_rings_buf) {
 		dma_free_coherent(&pdev->dev, priv->dp_rings_len,

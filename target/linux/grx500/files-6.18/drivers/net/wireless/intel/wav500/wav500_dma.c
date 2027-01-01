@@ -1209,6 +1209,11 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			 * counters monotonic on in-place SID refresh.
 			 */
 			WRITE_ONCE(priv->stas[i].last_rssi, 0);
+			priv->stas[i].signal_avg = 0;
+			priv->stas[i].tx_rate_valid = false;
+			priv->stas[i].rx_rate_valid = false;
+			memset(priv->stas[i].fw_cntrs, 0,
+			       sizeof(priv->stas[i].fw_cntrs));
 			smp_wmb();
 			WRITE_ONCE(priv->sta_by_sid[sid], i);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
@@ -1264,6 +1269,11 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	atomic64_set(&priv->stas[free_idx].pae_tx_bytes, 0);
 	atomic64_set(&priv->stas[free_idx].pae_tx_pkts, 0);
 	WRITE_ONCE(priv->stas[free_idx].last_rssi, 0);
+	priv->stas[free_idx].signal_avg = 0;
+	priv->stas[free_idx].tx_rate_valid = false;
+	priv->stas[free_idx].rx_rate_valid = false;
+	memset(priv->stas[free_idx].fw_cntrs, 0,
+	       sizeof(priv->stas[free_idx].fw_cntrs));
 	smp_store_release(&priv->stas[free_idx].used, true);
 	if (sid < WAV500_MAX_SID)
 		WRITE_ONCE(priv->sta_by_sid[sid], free_idx);
@@ -1391,6 +1401,34 @@ int wav500_sta_snapshot_vap(struct wav500_priv *priv, u8 vap_id,
 	return n;
 }
 
+static void wav500_fill_rate_info(struct rate_info *ri, u8 mode, u8 cbw,
+				  u8 scp, u8 mcs, u8 nss)
+{
+	static const u16 rates_ag[8] = { 60, 90, 120, 180, 240, 360, 480, 540 };
+	static const u16 rates_b[8]  = { 10, 20, 55, 110, 10, 20, 55, 110 };
+
+	memset(ri, 0, sizeof(*ri));
+	ri->bw = (cbw == 2) ? RATE_INFO_BW_80 :
+		 (cbw == 1) ? RATE_INFO_BW_40 : RATE_INFO_BW_20;
+
+	if (mode == 3) {
+		ri->flags = RATE_INFO_FLAGS_VHT_MCS |
+			    (scp ? RATE_INFO_FLAGS_SHORT_GI : 0);
+		ri->mcs = min_t(u8, mcs, 9);
+		ri->nss = clamp_t(u8, nss, 1, 4);
+	} else if (mode == 2) {
+		ri->flags = RATE_INFO_FLAGS_MCS |
+			    (scp ? RATE_INFO_FLAGS_SHORT_GI : 0);
+		ri->mcs = min_t(u8, mcs, 31);
+		if (ri->bw == RATE_INFO_BW_80)
+			ri->bw = RATE_INFO_BW_40;
+	} else if (mode == 1) {
+		ri->legacy = rates_b[mcs & 7];
+	} else {
+		ri->legacy = rates_ag[mcs & 7];
+	}
+}
+
 static void wav500_sta_populate_sinfo(const struct wav500_sta_entry *s,
 				      struct station_info *sinfo)
 {
@@ -1426,6 +1464,32 @@ static void wav500_sta_populate_sinfo(const struct wav500_sta_entry *s,
 	if (rssi) {
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
 		sinfo->signal = rssi;
+	}
+	if (s->signal_avg) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG);
+		sinfo->signal_avg = s->signal_avg;
+	}
+	if (s->tx_rate_valid) {
+		wav500_fill_rate_info(&sinfo->txrate, s->tx_mode, s->tx_cbw,
+				      s->tx_scp, s->tx_mcs, s->tx_nss);
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+	}
+	if (s->rx_rate_valid) {
+		if (s->rx_rate_type == 0) {
+			memset(&sinfo->rxrate, 0, sizeof(sinfo->rxrate));
+			sinfo->rxrate.legacy = s->rx_rate_raw;
+		} else {
+			u16 r = s->rx_rate_raw;
+			u8 mode = r & 3;
+			u8 mcs = (r >> 2) & 0x3f;
+			u8 cbw = (r >> 8) & 3;
+			u8 scp = (r >> 10) & 1;
+			u8 nss = (r >> 12) & 0xf;
+
+			wav500_fill_rate_info(&sinfo->rxrate, mode, cbw, scp,
+					      mcs, nss ? nss : 1);
+		}
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
 	}
 }
 
@@ -1497,6 +1561,8 @@ int wav500_sta_fill_sinfo(struct wav500_priv *priv, u8 vap_id, const u8 *mac,
 	u16 poll_sid = 0;
 	int i;
 
+	wav500_stats_poll(priv);
+
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
 		if (priv->stas[i].used && priv->stas[i].vap_id == vap_id &&
@@ -1522,6 +1588,9 @@ int wav500_sta_dump_idx(struct wav500_priv *priv, u8 vap_id, int idx,
 	bool need_poll = false;
 	u16 poll_sid = 0;
 	int i, seen = 0;
+
+	if (idx == 0)
+		wav500_stats_poll(priv);
 
 	spin_lock_irqsave(&priv->sta_lock, flags);
 	for (i = 0; i < WAV500_MAX_STAS; i++) {
