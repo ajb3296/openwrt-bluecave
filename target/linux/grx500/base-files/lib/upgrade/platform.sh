@@ -18,16 +18,21 @@ bluecave_get_active_bank() {
 		esac
 	done
 
-	# 2) Fallback to U-Boot environment via fw_printenv (update_chk is authoritative)
+	# 2) Fallback to U-Boot environment via fw_printenv.
+	#    Check active_bank BEFORE update_chk: during a stock U-Boot trial boot
+	#    (check_image1 -> active_bank=B, update_chk=0; check_image3 ->
+	#    active_bank=A, update_chk=2), update_chk holds the fallback bank so
+	#    reading it first would misidentify the running bank and bypass the
+	#    committed-bank guard.
 	if command -v fw_printenv >/dev/null 2>&1 && [ -s /etc/fw_env.config ]; then
+		bank=$(fw_printenv -n active_bank 2>/dev/null)
+		case "$bank" in
+			A|B) echo "$bank"; return 0 ;;
+		esac
 		chk=$(fw_printenv -n update_chk 2>/dev/null)
 		case "$chk" in
 			0|3) echo "A"; return 0 ;;
 			1|2) echo "B"; return 0 ;;
-		esac
-		bank=$(fw_printenv -n active_bank 2>/dev/null)
-		case "$bank" in
-			A|B) echo "$bank"; return 0 ;;
 		esac
 	fi
 
@@ -180,11 +185,13 @@ bluecave_prepare_ubi() {
 	# Only consider one-time legacy single-"rootfs" volume reclamation when
 	# normal inactive-bank space is actually insufficient, so a stock
 	# fallback or custom >16 MiB rootfsA is never deleted gratuitously.
+	# Guard against reclaiming any volume currently backing a mounted rootfs.
 	if [ "$((avail_lebs + reclaim_lebs + data_lebs))" -lt "$((need_lebs + min_data_lebs))" ]; then
 		if [ "$CI_ROOTPART" = "rootfsB" ] &&
 		   [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
 			rootfsa_vol="$(nand_find_volume "$ubidev" rootfsA)"
-			if [ -n "$rootfsa_vol" ]; then
+			if [ -n "$rootfsa_vol" ] &&
+			   ! grep -qE "^/dev/(ubiblock${rootfsa_vol#ubi}|${rootfsa_vol})[[:space:]]" /proc/mounts 2>/dev/null; then
 				rootfsa_bytes="$(cat "/sys/class/ubi/$rootfsa_vol/data_bytes" 2>/dev/null)"
 				# Stock ASUSWRT rootfsA is ~40 MiB (>24 MiB)
 				if [ -n "$rootfsa_bytes" ] && [ "$rootfsa_bytes" -gt 25165824 ]; then
@@ -195,8 +202,12 @@ bluecave_prepare_ubi() {
 		elif [ "$CI_ROOTPART" = "rootfsA" ] &&
 		     [ -n "$(nand_find_volume "$ubidev" rootfsB)" ] &&
 		     [ -n "$(nand_find_volume "$ubidev" rootfs)" ]; then
-			legacy_rootfs=1
-			reclaim_lebs=$((reclaim_lebs + $(bluecave_vol_lebs "$ubidev" rootfs)))
+			rootfsa_vol="$(nand_find_volume "$ubidev" rootfs)"
+			if [ -n "$rootfsa_vol" ] &&
+			   ! grep -qE "^/dev/(ubiblock${rootfsa_vol#ubi}|${rootfsa_vol})[[:space:]]" /proc/mounts 2>/dev/null; then
+				legacy_rootfs=1
+				reclaim_lebs=$((reclaim_lebs + $(bluecave_vol_lebs "$ubidev" rootfs)))
+			fi
 		fi
 	fi
 

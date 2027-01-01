@@ -980,14 +980,15 @@ static u32 gswip_pae_byte_delta(u32 cur, u32 prev)
 {
 	/*
 	 * A genuine 32-bit byte-counter wraparound between stats polls only
-	 * occurs when prev is in the upper half and cur has wrapped into the
-	 * lower half (at 1 Gbps a 2 GiB advance takes >17 s vs ~2 s polls).
-	 * If cur < prev while prev is small, the HW counter was reset or
-	 * glitched; report cur rather than underflowing by ~4 GiB.
+	 * occurs when prev is near U32_MAX and cur has wrapped near 0 (at
+	 * 1 Gbps a flow advances at most ~250 MiB per ~2 s poll, so a
+	 * 512 MiB wrap window covers 2x wire rate with margin). If cur < prev
+	 * outside that window, the HW counter was reset or glitched; report
+	 * cur rather than inflating stats by ~2-4 GiB.
 	 */
 	if (cur >= prev)
 		return cur - prev;
-	if (prev >= 0x80000000U && cur < 0x40000000U)
+	if (prev >= 0xE0000000U && cur < 0x20000000U)
 		return (u32)(cur - prev);
 	return cur;
 }
