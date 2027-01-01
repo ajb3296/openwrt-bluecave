@@ -7,17 +7,28 @@ GSWIP_FID_STANDALONE_BASE + port (0x20) instead of the bridge's
 forwarding domain.
 
 Because GSWIP does not set ds->fdb_isolation, the DSA core zeroes
-db.bridge.num before calling port_fdb_{add,del}. Pass struct dsa_bridge
-into gswip_port_fdb() and use bridge.num when set, or look up the bridge
-number from a user port belonging to bridge.dev when bridge.num is 0.
+db.bridge.num before calling port_fdb_{add,del}, and during last-port
+bridge leave dsa_port_bridge_destroy() clears dp->bridge before purging
+host FDBs. Record the bridge's FID (gswip_port_fid()) in priv->vlans[]
+when gswip_vlan_add() allocates a slot for a port_set_fid switch, and
+fall back to priv->vlans[] in gswip_port_fdb() whenever bridge.num is 0
+(priv->vlans[] stays intact until gswip_port_bridge_leave()).
 
 Signed-off-by: An Jaebeom <ajb8533296@gmail.com>
 ---
-diff --git a/drivers/net/dsa/lantiq/lantiq_gswip_common.c b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
-index 70bef689d..21e7be8d4 100644
 --- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
 +++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
-@@ -1384,7 +1384,7 @@ static void gswip_port_stp_state_set(struct dsa_switch *ds, int port, u8 state)
+@@ -1026,6 +1026,9 @@
+ 	 * entry in a free slot and prepare the VLAN mapping table entry.
+ 	 */
+ 	if (idx == -1) {
++		if (priv->hw_info->port_set_fid && fid == -1 &&
++		    dsa_is_user_port(priv->ds, port))
++			fid = gswip_port_fid(priv, port);
+ 		idx = gswip_vlan_active_create(priv, bridge, fid, vid);
+ 		if (idx < 0)
+ 			return idx;
+@@ -1384,7 +1387,7 @@
  }
  
  static int gswip_port_fdb(struct dsa_switch *ds, int port,
@@ -26,7 +37,7 @@ index 70bef689d..21e7be8d4 100644
  			  u16 vid, bool add)
  {
  	struct gswip_priv *priv = ds->priv;
-@@ -1394,16 +1394,30 @@ static int gswip_port_fdb(struct dsa_switch *ds, int port,
+@@ -1394,16 +1397,20 @@
  	int err;
  
  	/* Where the model confines the destination lookup to a forwarding
@@ -38,24 +49,15 @@ index 70bef689d..21e7be8d4 100644
 +	 * domain rather than calling gswip_port_fid() (for host FDB entries
 +	 * on the CPU port, dp->bridge is NULL). Because GSWIP does not set
 +	 * ds->fdb_isolation, the DSA core zeroes bridge.num before calling
-+	 * port_fdb_{add,del}, so resolve the bridge number from a user port
-+	 * belonging to bridge.dev when bridge.num is 0.
++	 * port_fdb_{add,del}, and during last-port leave
++	 * dsa_port_bridge_destroy() clears dp->bridge before purging host
++	 * FDBs. gswip_vlan_add() records the bridge's FID in priv->vlans[],
++	 * which stays intact until gswip_port_bridge_leave().
  	 */
- 	if (priv->hw_info->port_set_fid) {
+-	if (priv->hw_info->port_set_fid) {
 -		fid = gswip_port_fid(priv, port);
-+		if (bridge.num) {
-+			fid = bridge.num;
-+		} else if (bridge.dev) {
-+			struct dsa_port *dp;
-+
-+			dsa_switch_for_each_user_port(dp, ds) {
-+				if (dsa_port_bridge_dev_get(dp) == bridge.dev &&
-+				    dp->bridge) {
-+					fid = dp->bridge->num;
-+					break;
-+				}
-+			}
-+		}
++	if (priv->hw_info->port_set_fid && bridge.num) {
++		fid = bridge.num;
  	} else {
  		for (i = gswip_vlan_bridge_start(priv); i < ARRAY_SIZE(priv->vlans); i++) {
 -			if (priv->vlans[i].bridge == bridge) {
@@ -63,7 +65,7 @@ index 70bef689d..21e7be8d4 100644
  				fid = priv->vlans[i].fid;
  				break;
  			}
-@@ -1412,7 +1426,7 @@ static int gswip_port_fdb(struct dsa_switch *ds, int port,
+@@ -1412,7 +1419,7 @@
  
  	if (fid == -1) {
  		dev_err(priv->dev, "no FID found for bridge %s\n",
@@ -72,7 +74,7 @@ index 70bef689d..21e7be8d4 100644
  		return -EINVAL;
  	}
  
-@@ -1445,7 +1459,7 @@ static int gswip_port_fdb_add(struct dsa_switch *ds, int port,
+@@ -1445,7 +1452,7 @@
  	if (db.type != DSA_DB_BRIDGE)
  		return -EOPNOTSUPP;
  
@@ -81,7 +83,7 @@ index 70bef689d..21e7be8d4 100644
  }
  
  static int gswip_port_fdb_del(struct dsa_switch *ds, int port,
-@@ -1455,7 +1469,7 @@ static int gswip_port_fdb_del(struct dsa_switch *ds, int port,
+@@ -1455,7 +1462,7 @@
  	if (db.type != DSA_DB_BRIDGE)
  		return -EOPNOTSUPP;
  
