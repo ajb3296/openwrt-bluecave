@@ -53,6 +53,8 @@ struct xrx500_pae_ops {
 			u16 *out_idx);
 	int (*flow_del)(void *ctx, u16 idx);
 	int (*flow_stats)(void *ctx, u16 idx, struct xrx500_pae_stats *stats);
+	int (*mac_add)(void *ctx, const u8 *mac, u8 ep_id, u16 subif_id);
+	int (*mac_del)(void *ctx, const u8 *mac);
 };
 
 int xrx500_cbm_register_pae_ops(const struct xrx500_pae_ops *ops, void *ctx);

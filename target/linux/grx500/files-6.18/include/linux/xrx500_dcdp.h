@@ -79,6 +79,9 @@ void xrx500_dcdp_unbind_netdev(struct net_device *ndev);
 int xrx500_dcdp_setup_tc(enum tc_setup_type type, void *type_data);
 int xrx500_dcdp_xmit(struct xrx500_dcdp_port *port, u16 subif_id,
 		     struct sk_buff *skb);
+void xrx500_dcdp_sta_authorized(struct xrx500_dcdp_port *port,
+				struct net_device *ndev, const u8 *mac,
+				u16 subif_id);
 void xrx500_dcdp_flush_subif(struct xrx500_dcdp_port *port, u16 subif_id);
 u32 xrx500_dcdp_get_hw_tx_pkts(struct xrx500_dcdp_port *port);
 void xrx500_dcdp_debug_info(struct xrx500_dcdp_port *port, u64 out[16]);

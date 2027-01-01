@@ -15,6 +15,7 @@
 #define __XRX500_CBM_PAE_H
 
 #include <linux/if_arp.h>
+#include <linux/if_bridge.h>
 #include <linux/inetdevice.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
@@ -22,6 +23,7 @@
 #include <linux/module.h>
 #include <linux/rhashtable.h>
 #include <linux/tc_act/tc_csum.h>
+#include <linux/workqueue.h>
 #include <linux/xrx500_dcdp.h>
 #include <linux/xrx500_pae.h>
 #include <net/arp.h>
@@ -31,6 +33,12 @@
 #include <net/ndisc.h>
 #endif
 #include <net/pkt_cls.h>
+#include <net/switchdev.h>
+
+static bool l2_offload = true;
+module_param(l2_offload, bool, 0444);
+MODULE_PARM_DESC(l2_offload,
+		 "enable GSWIP-R L2 MAC_BRIDGE hardware offload for Wi-Fi <-> LAN");
 
 /* Implemented in xrx500_cbm_dcdp.h (included later in xrx500-cbm.c) */
 static int xrx500_dcdp_resolve_subif(struct net_device *ndev, const u8 *mac,
@@ -83,6 +91,334 @@ static int xrx500_cbm_ft_cb_ident;
 /* Bound conduits populated by xrx500_cbm_probe */
 static struct xrx500_cbm *xrx500_cbm_lan_priv;
 static struct xrx500_cbm *xrx500_cbm_wan_priv;
+
+/* GSWIP-R L2 MAC_BRIDGE offload state (protected by xrx500_pae_lock) */
+#define XRX500_PAE_L2_MAX_ENTRIES	1024
+
+struct xrx500_pae_l2_entry {
+	struct list_head list;
+	u8 mac[ETH_ALEN];
+	u8 ep_id;
+	u16 subif_id;
+	bool is_wlan;
+	struct net_device *dev;
+};
+
+enum xrx500_pae_l2_evt {
+	XRX500_L2_EVT_ADD,
+	XRX500_L2_EVT_DEL,
+	XRX500_L2_EVT_FLUSH_DEV,
+};
+
+struct xrx500_pae_l2_work {
+	struct work_struct work;
+	enum xrx500_pae_l2_evt evt;
+	struct net_device *dev;
+	u8 mac[ETH_ALEN];
+};
+
+static LIST_HEAD(xrx500_pae_l2_list);
+static unsigned int xrx500_pae_l2_cnt;
+static struct net_device *xrx500_pae_l2_bridge;
+static DEFINE_SPINLOCK(xrx500_pae_l2_wq_lock);
+static struct workqueue_struct *xrx500_pae_l2_wq;
+static bool xrx500_pae_l2_notifiers_reg;
+
+static int xrx500_pae_resolve_port(struct net_device *dev, const u8 *dst_mac,
+				   bool *is_wan, bool *is_wlan, u8 *port,
+				   u16 *out_subif);
+
+static void xrx500_pae_l2_flush_all_locked(bool call_hw)
+{
+	struct xrx500_pae_l2_entry *e, *tmp;
+	bool hw_ok = call_hw && xrx500_pae_ops && xrx500_pae_ops->mac_del &&
+		     try_module_get(xrx500_pae_ops->owner);
+
+	list_for_each_entry_safe(e, tmp, &xrx500_pae_l2_list, list) {
+		list_del(&e->list);
+		if (xrx500_pae_l2_cnt)
+			xrx500_pae_l2_cnt--;
+		if (hw_ok)
+			xrx500_pae_ops->mac_del(xrx500_pae_ctx, e->mac);
+		kfree(e);
+	}
+	if (hw_ok)
+		module_put(xrx500_pae_ops->owner);
+	if (xrx500_pae_l2_bridge) {
+		dev_put(xrx500_pae_l2_bridge);
+		xrx500_pae_l2_bridge = NULL;
+	}
+}
+
+static void xrx500_pae_l2_flush_ep_subif_locked(u8 ep_id, u16 subif_id,
+						bool all_ep)
+{
+	struct xrx500_pae_l2_entry *e, *tmp;
+	bool hw_ok = xrx500_pae_ops && xrx500_pae_ops->mac_del &&
+		     try_module_get(xrx500_pae_ops->owner);
+
+	list_for_each_entry_safe(e, tmp, &xrx500_pae_l2_list, list) {
+		if (e->ep_id != ep_id)
+			continue;
+		if (!all_ep && (!e->is_wlan || e->subif_id != subif_id))
+			continue;
+		list_del(&e->list);
+		if (xrx500_pae_l2_cnt)
+			xrx500_pae_l2_cnt--;
+		if (hw_ok)
+			xrx500_pae_ops->mac_del(xrx500_pae_ctx, e->mac);
+		kfree(e);
+	}
+	if (hw_ok)
+		module_put(xrx500_pae_ops->owner);
+}
+
+static struct xrx500_pae_l2_entry *
+xrx500_pae_l2_find_locked(const u8 *mac)
+{
+	struct xrx500_pae_l2_entry *e;
+
+	list_for_each_entry(e, &xrx500_pae_l2_list, list) {
+		if (ether_addr_equal(e->mac, mac))
+			return e;
+	}
+	return NULL;
+}
+
+static bool xrx500_pae_bridge_has_lan_rcu(struct net_device *br)
+{
+	struct net_device *lower;
+	struct list_head *iter = &br->adj_list.lower;
+
+	while ((lower = netdev_next_lower_dev_rcu(br, &iter)) != NULL) {
+		bool is_wan = false, is_wlan = false;
+		u8 ep = 0;
+
+		if (xrx500_pae_resolve_port(lower, NULL, &is_wan, &is_wlan,
+					    &ep, NULL) == 0 &&
+		    !is_wan && !is_wlan && ep >= 2 && ep <= 5)
+			return true;
+	}
+	return false;
+}
+
+static void xrx500_pae_l2_work_fn(struct work_struct *work)
+{
+	struct xrx500_pae_l2_work *w =
+		container_of(work, struct xrx500_pae_l2_work, work);
+	struct net_device *dev = w->dev;
+	struct xrx500_pae_l2_entry *e, *tmp;
+	bool is_wan = false, is_wlan = false;
+	u8 ep = 0;
+	u16 subif = 0;
+
+	mutex_lock(&xrx500_pae_lock);
+	if (!pae_offload || !l2_offload || !xrx500_pae_ops ||
+	    !xrx500_pae_ops->mac_add || !xrx500_pae_ops->mac_del)
+		goto out_unlock;
+
+	if (xrx500_pae_l2_bridge && br_vlan_enabled(xrx500_pae_l2_bridge))
+		xrx500_pae_l2_flush_all_locked(true);
+
+	switch (w->evt) {
+	case XRX500_L2_EVT_ADD: {
+		struct net_device *br;
+		bool eligible = false;
+
+		if (!is_valid_ether_addr(w->mac))
+			break;
+
+		rcu_read_lock();
+		br = netdev_master_upper_dev_get_rcu(dev);
+		if (br && netif_is_bridge_master(br) &&
+		    (br->flags & IFF_UP) && !br_vlan_enabled(br) &&
+		    !br_port_flag_is_set(dev, BR_ISOLATED) &&
+		    xrx500_pae_resolve_port(dev, w->mac, &is_wan, &is_wlan,
+					    &ep, &subif) == 0 &&
+		    !is_wan &&
+		    ((is_wlan && (ep == XRX500_DCDP_EP_WLAN0 ||
+				  ep == XRX500_DCDP_EP_WLAN1)) ||
+		     (!is_wlan && ep >= 2 && ep <= 5))) {
+			if (!xrx500_pae_l2_bridge) {
+				if (!is_wlan ||
+				    xrx500_pae_bridge_has_lan_rcu(br)) {
+					dev_hold(br);
+					xrx500_pae_l2_bridge = br;
+				}
+			}
+			if (xrx500_pae_l2_bridge == br)
+				eligible = true;
+		}
+		rcu_read_unlock();
+
+		if (!eligible)
+			break;
+
+		e = xrx500_pae_l2_find_locked(w->mac);
+		if (e && e->ep_id == ep && e->subif_id == subif &&
+		    e->is_wlan == is_wlan && e->dev == dev)
+			break;
+
+		if (!e && xrx500_pae_l2_cnt >= XRX500_PAE_L2_MAX_ENTRIES)
+			break;
+
+		if (!try_module_get(xrx500_pae_ops->owner))
+			break;
+
+		if (xrx500_pae_ops->mac_add(xrx500_pae_ctx, w->mac,
+					    ep, subif) == 0) {
+			if (!e) {
+				e = kzalloc(sizeof(*e), GFP_KERNEL);
+				if (e) {
+					ether_addr_copy(e->mac, w->mac);
+					list_add_tail(&e->list,
+						      &xrx500_pae_l2_list);
+					xrx500_pae_l2_cnt++;
+				} else {
+					xrx500_pae_ops->mac_del(xrx500_pae_ctx,
+								w->mac);
+				}
+			}
+			if (e) {
+				e->ep_id = ep;
+				e->subif_id = subif;
+				e->is_wlan = is_wlan;
+				e->dev = dev;
+			}
+		}
+		module_put(xrx500_pae_ops->owner);
+		break;
+	}
+	case XRX500_L2_EVT_DEL:
+		e = xrx500_pae_l2_find_locked(w->mac);
+		if (!e || e->dev != dev)
+			break;
+		/* Keep still-authorized WLAN STAs across bridge FDB aging;
+		 * real STA disconnect/deauth evicts synchronously via
+		 * xrx500_pae_l2_flush_ep_subif_locked().
+		 */
+		if (e->is_wlan &&
+		    xrx500_dcdp_resolve_subif(dev, w->mac, &ep, &subif) == 0 &&
+		    ep == e->ep_id && subif == e->subif_id)
+			break;
+		if (try_module_get(xrx500_pae_ops->owner)) {
+			xrx500_pae_ops->mac_del(xrx500_pae_ctx, e->mac);
+			module_put(xrx500_pae_ops->owner);
+		}
+		list_del(&e->list);
+		if (xrx500_pae_l2_cnt)
+			xrx500_pae_l2_cnt--;
+		kfree(e);
+		break;
+
+	case XRX500_L2_EVT_FLUSH_DEV:
+		if (dev == xrx500_pae_l2_bridge) {
+			xrx500_pae_l2_flush_all_locked(true);
+		} else {
+			bool hw_ok = try_module_get(xrx500_pae_ops->owner);
+
+			list_for_each_entry_safe(e, tmp, &xrx500_pae_l2_list,
+						 list) {
+				if (e->dev != dev)
+					continue;
+				list_del(&e->list);
+				if (xrx500_pae_l2_cnt)
+					xrx500_pae_l2_cnt--;
+				if (hw_ok)
+					xrx500_pae_ops->mac_del(xrx500_pae_ctx,
+								e->mac);
+				kfree(e);
+			}
+			if (hw_ok)
+				module_put(xrx500_pae_ops->owner);
+		}
+		break;
+	}
+
+out_unlock:
+	mutex_unlock(&xrx500_pae_lock);
+	dev_put(dev);
+	kfree(w);
+}
+
+static void xrx500_pae_l2_queue(enum xrx500_pae_l2_evt evt,
+				struct net_device *dev, const u8 *mac)
+{
+	struct xrx500_pae_l2_work *w;
+	unsigned long flags;
+
+	if (!pae_offload || !l2_offload || !dev)
+		return;
+
+	w = kzalloc(sizeof(*w), GFP_ATOMIC);
+	if (!w)
+		return;
+
+	INIT_WORK(&w->work, xrx500_pae_l2_work_fn);
+	w->evt = evt;
+	w->dev = dev;
+	if (mac)
+		ether_addr_copy(w->mac, mac);
+	dev_hold(dev);
+
+	spin_lock_irqsave(&xrx500_pae_l2_wq_lock, flags);
+	if (xrx500_pae_l2_wq) {
+		queue_work(xrx500_pae_l2_wq, &w->work);
+		spin_unlock_irqrestore(&xrx500_pae_l2_wq_lock, flags);
+		return;
+	}
+	spin_unlock_irqrestore(&xrx500_pae_l2_wq_lock, flags);
+
+	dev_put(dev);
+	kfree(w);
+}
+
+static int xrx500_pae_swdev_event(struct notifier_block *nb,
+				  unsigned long event, void *ptr)
+{
+	struct net_device *dev = switchdev_notifier_info_to_dev(ptr);
+	struct switchdev_notifier_fdb_info *fdb_info;
+
+	if (event != SWITCHDEV_FDB_ADD_TO_DEVICE &&
+	    event != SWITCHDEV_FDB_DEL_TO_DEVICE)
+		return NOTIFY_DONE;
+
+	fdb_info = ptr;
+	if (!dev || !fdb_info || !fdb_info->addr || fdb_info->is_local ||
+	    fdb_info->vid != 0 || !is_valid_ether_addr(fdb_info->addr))
+		return NOTIFY_DONE;
+
+	xrx500_pae_l2_queue(event == SWITCHDEV_FDB_ADD_TO_DEVICE ?
+			    XRX500_L2_EVT_ADD : XRX500_L2_EVT_DEL,
+			    dev, fdb_info->addr);
+	return NOTIFY_DONE;
+}
+
+static int xrx500_pae_netdev_event(struct notifier_block *nb,
+				   unsigned long event, void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+
+	if (!dev)
+		return NOTIFY_DONE;
+
+	switch (event) {
+	case NETDEV_DOWN:
+	case NETDEV_UNREGISTER:
+	case NETDEV_CHANGEUPPER:
+		xrx500_pae_l2_queue(XRX500_L2_EVT_FLUSH_DEV, dev, NULL);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block xrx500_pae_swdev_nb = {
+	.notifier_call = xrx500_pae_swdev_event,
+};
+
+static struct notifier_block xrx500_pae_netdev_nb = {
+	.notifier_call = xrx500_pae_netdev_event,
+};
 
 static void xrx500_pae_ft_flush_block_locked(struct flow_block *block,
 					     bool call_hw)
@@ -290,11 +626,14 @@ static void xrx500_pae_ft_flush_ep_subif(u8 ep_id, u16 subif_id, bool all_ep)
 	}
 	if (call_hw)
 		module_put(xrx500_pae_ops->owner);
+	xrx500_pae_l2_flush_ep_subif_locked(ep_id, subif_id, all_ep);
 	mutex_unlock(&xrx500_pae_lock);
 }
 
 int xrx500_cbm_register_pae_ops(const struct xrx500_pae_ops *ops, void *ctx)
 {
+	struct workqueue_struct *wq = NULL;
+	bool start_l2;
 	int err = 0;
 
 	if (!ops || !ops->flow_add || !ops->flow_del || !ops->flow_stats)
@@ -315,15 +654,68 @@ int xrx500_cbm_register_pae_ops(const struct xrx500_pae_ops *ops, void *ctx)
 	}
 	xrx500_pae_ops = ops;
 	xrx500_pae_ctx = ctx;
+	start_l2 = pae_offload && l2_offload && ops->mac_add && ops->mac_del;
 	mutex_unlock(&xrx500_pae_lock);
+
+	if (start_l2) {
+		unsigned long flags;
+
+		wq = alloc_ordered_workqueue("xrx500_l2_wq", 0);
+		if (wq) {
+			spin_lock_irqsave(&xrx500_pae_l2_wq_lock, flags);
+			xrx500_pae_l2_wq = wq;
+			spin_unlock_irqrestore(&xrx500_pae_l2_wq_lock, flags);
+
+			if (register_switchdev_notifier(&xrx500_pae_swdev_nb) == 0) {
+				if (register_netdevice_notifier(&xrx500_pae_netdev_nb) == 0) {
+					xrx500_pae_l2_notifiers_reg = true;
+					pr_info("xrx500-cbm: GSWIP-R L2 MAC_BRIDGE Wi-Fi <-> LAN offload enabled\n");
+				} else {
+					unregister_switchdev_notifier(&xrx500_pae_swdev_nb);
+					spin_lock_irqsave(&xrx500_pae_l2_wq_lock, flags);
+					xrx500_pae_l2_wq = NULL;
+					spin_unlock_irqrestore(&xrx500_pae_l2_wq_lock, flags);
+					destroy_workqueue(wq);
+				}
+			} else {
+				spin_lock_irqsave(&xrx500_pae_l2_wq_lock, flags);
+				xrx500_pae_l2_wq = NULL;
+				spin_unlock_irqrestore(&xrx500_pae_l2_wq_lock, flags);
+				destroy_workqueue(wq);
+			}
+		}
+	}
 	return 0;
 }
 EXPORT_SYMBOL_GPL(xrx500_cbm_register_pae_ops);
 
 void xrx500_cbm_unregister_pae_ops(void *ctx)
 {
+	struct workqueue_struct *wq = NULL;
+	unsigned long flags;
+	bool matched;
+
+	mutex_lock(&xrx500_pae_lock);
+	matched = (xrx500_pae_ctx == ctx);
+	mutex_unlock(&xrx500_pae_lock);
+	if (!matched)
+		return;
+
+	if (xrx500_pae_l2_notifiers_reg) {
+		unregister_netdevice_notifier(&xrx500_pae_netdev_nb);
+		unregister_switchdev_notifier(&xrx500_pae_swdev_nb);
+		xrx500_pae_l2_notifiers_reg = false;
+	}
+	spin_lock_irqsave(&xrx500_pae_l2_wq_lock, flags);
+	wq = xrx500_pae_l2_wq;
+	xrx500_pae_l2_wq = NULL;
+	spin_unlock_irqrestore(&xrx500_pae_l2_wq_lock, flags);
+	if (wq)
+		destroy_workqueue(wq);
+
 	mutex_lock(&xrx500_pae_lock);
 	if (xrx500_pae_ctx == ctx) {
+		xrx500_pae_l2_flush_all_locked(true);
 		xrx500_pae_ft_flush_locked();
 		if (xrx500_pae_ft_ready) {
 			rhashtable_destroy(&xrx500_pae_ft);

@@ -652,6 +652,17 @@ u32 xrx500_dcdp_get_hw_tx_pkts(struct xrx500_dcdp_port *port)
 }
 EXPORT_SYMBOL_GPL(xrx500_dcdp_get_hw_tx_pkts);
 
+void xrx500_dcdp_sta_authorized(struct xrx500_dcdp_port *port,
+				struct net_device *ndev, const u8 *mac,
+				u16 subif_id)
+{
+	if (!port || !ndev || !mac || !READ_ONCE(port->active) ||
+	    !is_valid_ether_addr(mac))
+		return;
+	xrx500_pae_l2_queue(XRX500_L2_EVT_ADD, ndev, mac);
+}
+EXPORT_SYMBOL_GPL(xrx500_dcdp_sta_authorized);
+
 void xrx500_dcdp_flush_subif(struct xrx500_dcdp_port *port, u16 subif_id)
 {
 	if (!port || !READ_ONCE(port->active))

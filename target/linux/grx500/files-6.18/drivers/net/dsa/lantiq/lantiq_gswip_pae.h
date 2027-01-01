@@ -172,6 +172,8 @@ struct gswip_pae {
 	u64 stat_reclaimed;
 	u64 stat_hits;
 	u64 stat_bytes;
+	u64 stat_l2_adds;
+	u64 stat_l2_dels;
 
 	struct dentry *dbg_dir;
 };
@@ -2087,10 +2089,259 @@ static int gswip_pae_dbg_stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "reclaimed:   %llu\n", pae->stat_reclaimed);
 	seq_printf(s, "hw_hits:     %llu\n", pae->stat_hits);
 	seq_printf(s, "hw_bytes:    %llu\n", pae->stat_bytes);
+	seq_printf(s, "l2_adds:     %llu\n", pae->stat_l2_adds);
+	seq_printf(s, "l2_dels:     %llu\n", pae->stat_l2_dels);
 	mutex_unlock(&pae->lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(gswip_pae_dbg_stats);
+
+/*
+ * GSWIP-R L2 MAC Bridge Table (table 0x0b, 2048 entries) hardware offload
+ * for Wi-Fi <-> LAN (EP 8/9 <-> EP 2..5) bridging with 13-bit DstSubIfId.
+ */
+#define GSWIP_PAE_MAC_BRIDGE_SIZE		2048
+
+static int gswip_pae_mac_add(void *ctx, const u8 *mac, u8 ep_id, u16 subif_id)
+{
+	struct gswip_pae *pae = ctx;
+	struct gswip_priv *priv;
+	u32 ctrl;
+	u16 key[4], val[2];
+	int i, err;
+
+	if (!pae || !pae->ready || !mac || !is_valid_ether_addr(mac) ||
+	    ep_id >= 16)
+		return -EINVAL;
+
+	priv = pae->priv;
+	key[0] = mac[5] | ((u16)mac[4] << 8);
+	key[1] = mac[3] | ((u16)mac[2] << 8);
+	key[2] = mac[1] | ((u16)mac[0] << 8);
+	key[3] = 0; /* FID = 0 (untagged primary bridge) */
+
+	val[0] = BIT(ep_id);
+	val[1] = ((subif_id & 0x1FFFU) << 3) |
+		 GSWIP_TABLE_MAC_BRIDGE_VAL1_STATIC |
+		 GSWIP_TABLE_MAC_BRIDGE_VAL1_VALID;
+
+	mutex_lock(&priv->pce_table_lock);
+	err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+				       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+				       20, 50000);
+	if (err)
+		goto out_unlock;
+
+	err = regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, 0);
+	for (i = 0; !err && i < 4; i++)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_KEY(i), key[i]);
+	if (!err)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
+	for (i = 0; !err && i < 2; i++)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_VAL(i), val[i]);
+	if (!err)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+				   GSWIP_PCE_TBL_CTRL_BAS |
+				   GSWIP_PCE_TBL_CTRL_VLD |
+				   GSWIP_PCE_TBL_CTRL_OPMOD_KSWR |
+				   GSWIP_TABLE_MAC_BRIDGE);
+	if (!err) {
+		err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL,
+					       ctrl,
+					       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+					       20, 50000);
+		if (err)
+			regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
+	}
+out_unlock:
+	mutex_unlock(&priv->pce_table_lock);
+
+	if (!err) {
+		mutex_lock(&pae->lock);
+		pae->stat_l2_adds++;
+		mutex_unlock(&pae->lock);
+	}
+	return err;
+}
+
+static int gswip_pae_mac_del(void *ctx, const u8 *mac)
+{
+	struct gswip_pae *pae = ctx;
+	struct gswip_priv *priv;
+	u32 ctrl = 0, addr = 0;
+	u16 key[4];
+	int i, err;
+	bool found = false;
+
+	if (!pae || !pae->ready || !mac || !is_valid_ether_addr(mac))
+		return -EINVAL;
+
+	priv = pae->priv;
+	key[0] = mac[5] | ((u16)mac[4] << 8);
+	key[1] = mac[3] | ((u16)mac[2] << 8);
+	key[2] = mac[1] | ((u16)mac[0] << 8);
+	key[3] = 0; /* FID = 0 */
+
+	mutex_lock(&priv->pce_table_lock);
+	err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+				       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+				       20, 50000);
+	if (err)
+		goto out_unlock;
+
+	/* Step 1: KSRD lookup by (MAC, FID=0) to obtain exact table index */
+	for (i = 0; !err && i < 4; i++)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_KEY(i), key[i]);
+	if (!err)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+				   GSWIP_PCE_TBL_CTRL_BAS |
+				   GSWIP_PCE_TBL_CTRL_OPMOD_KSRD |
+				   GSWIP_TABLE_MAC_BRIDGE);
+	if (!err)
+		err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL,
+					       ctrl,
+					       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+					       20, 50000);
+	if (err) {
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
+		goto out_unlock;
+	}
+
+	if (!(ctrl & GSWIP_PCE_TBL_CTRL_VLD))
+		goto out_unlock;
+
+	err = regmap_read(priv->gswip, GSWIP_PCE_TBL_ADDR, &addr);
+	if (err)
+		goto out_unlock;
+
+	/* Step 2: ADWR invalidation at matched index (matches vendor GSW_MAC_TableEntryRemove) */
+	err = regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, addr & 0x7FF);
+	for (i = 0; !err && i < 4; i++)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_KEY(i), 0);
+	for (i = 0; !err && i < 2; i++)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_VAL(i), 0);
+	if (!err)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
+	if (!err)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+				   GSWIP_PCE_TBL_CTRL_BAS |
+				   GSWIP_PCE_TBL_CTRL_OPMOD_ADWR |
+				   GSWIP_TABLE_MAC_BRIDGE);
+	if (!err) {
+		err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL,
+					       ctrl,
+					       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+					       20, 50000);
+		if (err)
+			regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
+		else
+			found = true;
+	}
+out_unlock:
+	mutex_unlock(&priv->pce_table_lock);
+
+	if (found) {
+		mutex_lock(&pae->lock);
+		pae->stat_l2_dels++;
+		mutex_unlock(&pae->lock);
+	}
+	return err;
+}
+
+static int gswip_pae_mac_bridge_clear_all(struct gswip_pae *pae)
+{
+	struct gswip_priv *priv = pae->priv;
+	u32 ctrl;
+	unsigned int idx, i;
+	int err = 0;
+
+	mutex_lock(&priv->pce_table_lock);
+	for (idx = 0; idx < GSWIP_PAE_MAC_BRIDGE_SIZE; idx++) {
+		err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL,
+					       ctrl,
+					       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+					       20, 50000);
+		if (err)
+			break;
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, idx);
+		for (i = 0; !err && i < 4; i++)
+			err = regmap_write(priv->gswip, GSWIP_PCE_TBL_KEY(i), 0);
+		for (i = 0; !err && i < 2; i++)
+			err = regmap_write(priv->gswip, GSWIP_PCE_TBL_VAL(i), 0);
+		if (!err)
+			err = regmap_write(priv->gswip, GSWIP_PCE_TBL_MASK, 0);
+		if (!err)
+			err = regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+					   GSWIP_PCE_TBL_CTRL_BAS |
+					   GSWIP_PCE_TBL_CTRL_OPMOD_ADWR |
+					   GSWIP_TABLE_MAC_BRIDGE);
+		if (err)
+			break;
+		err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL,
+					       ctrl,
+					       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+					       20, 50000);
+		if (err) {
+			regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
+			break;
+		}
+	}
+	mutex_unlock(&priv->pce_table_lock);
+	return err;
+}
+
+static int gswip_pae_dbg_l2_macs_show(struct seq_file *s, void *unused)
+{
+	struct gswip_pae *pae = s->private;
+	struct gswip_priv *priv = pae->priv;
+	unsigned int idx;
+
+	mutex_lock(&priv->pce_table_lock);
+	for (idx = 0; idx < GSWIP_PAE_MAC_BRIDGE_SIZE; idx++) {
+		u32 ctrl = 0, k0 = 0, k1 = 0, k2 = 0, k3 = 0, v0 = 0, v1 = 0;
+		u8 mac[ETH_ALEN];
+
+		if (regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL,
+					     ctrl,
+					     !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+					     20, 50000))
+			break;
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, idx);
+		regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+			     GSWIP_PCE_TBL_CTRL_BAS |
+			     GSWIP_PCE_TBL_CTRL_OPMOD_ADRD |
+			     GSWIP_TABLE_MAC_BRIDGE);
+		if (regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL,
+					     ctrl,
+					     !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+					     20, 50000))
+			break;
+		if (!(ctrl & GSWIP_PCE_TBL_CTRL_VLD))
+			continue;
+
+		regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(0), &k0);
+		regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(1), &k1);
+		regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(2), &k2);
+		regmap_read(priv->gswip, GSWIP_PCE_TBL_KEY(3), &k3);
+		regmap_read(priv->gswip, GSWIP_PCE_TBL_VAL(0), &v0);
+		regmap_read(priv->gswip, GSWIP_PCE_TBL_VAL(1), &v1);
+
+		mac[0] = (k2 >> 8) & 0xFF;
+		mac[1] = k2 & 0xFF;
+		mac[2] = (k1 >> 8) & 0xFF;
+		mac[3] = k1 & 0xFF;
+		mac[4] = (k0 >> 8) & 0xFF;
+		mac[5] = k0 & 0xFF;
+
+		seq_printf(s, "[%4u] %pM fid=%u pmap=0x%04x subif=0x%04x %s\n",
+			   idx, mac, k3 & 0x3F, v0 & 0xFFFF,
+			   (v1 >> 3) & 0x1FFF,
+			   (v1 & GSWIP_TABLE_MAC_BRIDGE_VAL1_STATIC) ? "static" : "dyn");
+	}
+	mutex_unlock(&priv->pce_table_lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(gswip_pae_dbg_l2_macs);
 
 static int gswip_pae_dbg_sessions_show(struct seq_file *s, void *unused)
 {
@@ -2137,6 +2388,8 @@ static const struct xrx500_pae_ops gswip_xrx500_pae_ops = {
 	.flow_add   = gswip_pae_flow_add,
 	.flow_del   = gswip_pae_flow_del,
 	.flow_stats = gswip_pae_flow_stats,
+	.mac_add    = gswip_pae_mac_add,
+	.mac_del    = gswip_pae_mac_del,
 };
 
 static int gswip_pae_hw_clear_all(struct gswip_pae *pae)
@@ -2196,7 +2449,7 @@ static int gswip_pae_hw_clear_all(struct gswip_pae *pae)
 			return err;
 	}
 
-	return 0;
+	return gswip_pae_mac_bridge_clear_all(pae);
 }
 
 static void gswip_pae_pce_flag_clear(struct gswip_priv *priv, u16 idx)
@@ -2352,6 +2605,8 @@ static int gswip_xrx500_pae_init(struct gswip_priv *priv,
 				    &gswip_pae_dbg_stats_fops);
 		debugfs_create_file("sessions", 0444, pae->dbg_dir, pae,
 				    &gswip_pae_dbg_sessions_fops);
+		debugfs_create_file("l2_macs", 0444, pae->dbg_dir, pae,
+				    &gswip_pae_dbg_l2_macs_fops);
 	}
 
 	err = xrx500_cbm_register_pae_ops(&gswip_xrx500_pae_ops, pae);

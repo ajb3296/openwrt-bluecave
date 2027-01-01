@@ -1212,6 +1212,25 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 			smp_wmb();
 			WRITE_ONCE(priv->sta_by_sid[sid], i);
 			spin_unlock_irqrestore(&priv->sta_lock, flags);
+			{
+				struct xrx500_dcdp_port *dcdp = wav500_dc_port(priv);
+				struct net_device *ndev =
+					(vap_id < WAV500_MAX_VAPS &&
+					 priv->vifs[vap_id]) ?
+					priv->vifs[vap_id]->ndev : NULL;
+
+				if (dcdp && old_sid != sid) {
+					synchronize_net();
+					xrx500_dcdp_flush_subif(dcdp,
+								((u16)(vap_id & 0xf) << 8) |
+								(old_sid & 0xffU));
+				}
+				if (dcdp && ndev && authorized)
+					xrx500_dcdp_sta_authorized(dcdp, ndev,
+								   mac,
+								   ((u16)(vap_id & 0xf) << 8) |
+								   (sid & 0xffU));
+			}
 			return 0;
 		}
 		if (!priv->stas[i].used && free_idx < 0)
@@ -1249,6 +1268,17 @@ int wav500_sta_register(struct wav500_priv *priv, const u8 *mac, u16 sid,
 	if (sid < WAV500_MAX_SID)
 		WRITE_ONCE(priv->sta_by_sid[sid], free_idx);
 	spin_unlock_irqrestore(&priv->sta_lock, flags);
+	if (authorized) {
+		struct xrx500_dcdp_port *dcdp = wav500_dc_port(priv);
+		struct net_device *ndev =
+			(vap_id < WAV500_MAX_VAPS && priv->vifs[vap_id]) ?
+			priv->vifs[vap_id]->ndev : NULL;
+
+		if (dcdp && ndev)
+			xrx500_dcdp_sta_authorized(dcdp, ndev, mac,
+						   ((u16)(vap_id & 0xf) << 8) |
+						   (sid & 0xffU));
+	}
 	return 0;
 }
 
@@ -1280,6 +1310,18 @@ int wav500_sta_set_authorized(struct wav500_priv *priv, u8 vap_id,
 					xrx500_dcdp_flush_subif(dcdp,
 								((u16)(vap_id & 0xf) << 8) |
 								(sid & 0xffU));
+			} else if (!was_authorized && authorized) {
+				struct net_device *ndev =
+					(vap_id < WAV500_MAX_VAPS &&
+					 priv->vifs[vap_id]) ?
+					priv->vifs[vap_id]->ndev : NULL;
+
+				dcdp = wav500_dc_port(priv);
+				if (dcdp && ndev)
+					xrx500_dcdp_sta_authorized(dcdp, ndev,
+								   mac,
+								   ((u16)(vap_id & 0xf) << 8) |
+								   (sid & 0xffU));
 			}
 			return 0;
 		}

@@ -222,7 +222,60 @@ the GRX500 SoC datapath:
  /* The MDIO master raises its busy bit a short time after the control
   * register is written rather than taking it from the written value.
   */
-@@ -737,15 +742,22 @@ static int gswip_xrx500_pmac_write(struc
+@@ -309,6 +314,8 @@ struct gswip_xrx500_gphy {
+ 	u32 lbadr;
+ };
+ 
++struct gswip_pae;
++
+ /**
+  * struct gswip_xrx500 - per-instance state of this model
+  * @priv: state shared with the common function library
+@@ -327,6 +334,7 @@ struct gswip_xrx500 {
+ 	unsigned int fw_order;
+ 	dma_addr_t fw_dma;
+ 	size_t fw_len;
++	struct gswip_pae *pae;
+ };
+ 
+ static const struct gswip_xrx500_model *
+@@ -335,6 +343,8 @@ gswip_xrx500_model(struct gswip_priv *pr
+ 	return container_of(priv->hw_info, struct gswip_xrx500_model, hw_info);
+ }
+ 
++#include "lantiq_gswip_pae.h"
++
+ static const struct gswip_mdio_layout gswip_xrx500_mdio_layout = {
+ 	.glob		= GSWIP_XRX500_GCTRL,
+ 	.ctrl		= GSWIP_XRX500_MDCTRL,
+@@ -434,13 +444,13 @@ static int gswip_xrx500_mdio_read(struct
+ static void gswip_xrx500_wait_phys(struct gswip_priv *priv)
+ {
+ 	struct device_node *mdio_np, *phy_np;
+-	unsigned int waited = 0;
+ 
+ 	mdio_np = of_get_child_by_name(priv->dev->of_node, "mdio");
+ 	if (!mdio_np)
+ 		return;
+ 
+ 	for_each_available_child_of_node(mdio_np, phy_np) {
++		unsigned int waited = 0;
+ 		u32 addr;
+ 		int bmsr;
+ 
+@@ -482,8 +492,10 @@ static void gswip_xrx500_gphy_release(st
+ {
+ 	unsigned int i;
+ 
+-	for (i = 0; i < chip->num_gphy; i++)
++	for (i = 0; i < chip->num_gphy; i++) {
++		reset_control_assert(chip->gphy[i].reset);
+ 		reset_control_put(chip->gphy[i].reset);
++	}
+ 
+ 	gswip_xrx500_gphy_free(chip);
+ }
+@@ -730,15 +742,22 @@ static int gswip_xrx500_pmac_write(struc
  	if (err)
  		return err;
  
@@ -254,10 +307,39 @@ the GRX500 SoC datapath:
  
  	return regmap_read_poll_timeout(priv->gswip,
  					GSWIP_XRX500_PMAC_TBL_CTRL, ctrl,
-@@ -791,6 +803,20 @@ static int gswip_xrx500_pmac_ingress(str
- 					 GSWIP_XRX500_PMAC_IG_PMAP_ENA |
- 					 GSWIP_XRX500_PMAC_IG_PMAP_DEFAULT |
- 					 GSWIP_XRX500_PMAC_IG_ERR_DISCARD;
+@@ -763,20 +782,66 @@ static int gswip_xrx500_pmac_write(struc
+  */
+ static int gswip_xrx500_pmac_ingress(struct gswip_priv *priv)
+ {
++	const struct gswip_xrx500_model *model = gswip_xrx500_model(priv);
+ 	unsigned int chan;
+ 	int err;
+ 
+ 	for (chan = 0; chan < GSWIP_XRX500_PMAC_CHANNELS; chan++) {
+ 		u16 val[5] = {};
+ 
+-		val[1] = ((((chan & 0x8) >> 3) * 2 + 1) << 8) | 0x90;
+-		val[3] = BIT(chan);
+-		val[4] = GSWIP_XRX500_PMAC_IG_PMAC_PRESENT |
+-			 GSWIP_XRX500_PMAC_IG_SPID_DEFAULT |
+-			 GSWIP_XRX500_PMAC_IG_SUBID_DEFAULT |
+-			 GSWIP_XRX500_PMAC_IG_CLASS_ENA |
+-			 GSWIP_XRX500_PMAC_IG_CLASS_DEFAULT |
+-			 GSWIP_XRX500_PMAC_IG_ERR_DISCARD;
++		if (model->enable_all_ports) {
++			/* GSWIP-R: ch 0..3 receive P2P frames from GSWIP-L
++			 * carrying their original LAN sppid; clear port_map_en
++			 * so GSWIP-R PCE+PAE runs. ch 15 carries CPU->WAN
++			 * frames forced directly to port 15 with sppid=0.
++			 */
++			if (chan == GSWIP_XRX500_R_EXT_PORT) {
++				val[1] = 0x0080; /* sppid=0, port_map_en=1 */
++				val[3] = BIT(GSWIP_XRX500_R_EXT_PORT);
++				val[4] = GSWIP_XRX500_PMAC_IG_PMAC_PRESENT |
++					 GSWIP_XRX500_PMAC_IG_SPID_DEFAULT |
++					 GSWIP_XRX500_PMAC_IG_PMAP_ENA |
++					 GSWIP_XRX500_PMAC_IG_PMAP_DEFAULT |
++					 GSWIP_XRX500_PMAC_IG_ERR_DISCARD;
 +			} else if (chan == 7 || chan == 8) {
 +				/* WLAN DCDP ingress (DMA1TX ch 7 -> EP 8,
 +				 * ch 8 -> EP 9): raw Ethernet without PMAC
@@ -272,22 +354,51 @@ the GRX500 SoC datapath:
 +					 GSWIP_XRX500_PMAC_IG_PMAP_ENA |
 +					 GSWIP_XRX500_PMAC_IG_PMAP_DEFAULT |
 +					 GSWIP_XRX500_PMAC_IG_ERR_DISCARD;
- 			} else {
- 				val[1] = (chan << 12); /* port_map_en=0 */
- 				val[3] = 0xFFFF;
-@@ -852,10 +878,19 @@ static int gswip_xrx500_pmac_egress(stru
- 				 * (CBM EQM Port 8 -> DMA2TX ch 2..5 -> GSWIP-L).
- 				 */
- 				if (model->enable_all_ports &&
--				    ((port >= 2 && port <= 5) || port >= 14))
++			} else {
++				val[1] = (chan << 12); /* port_map_en=0 */
++				val[3] = 0xFFFF;
++				val[4] = GSWIP_XRX500_PMAC_IG_PMAC_PRESENT |
++					 GSWIP_XRX500_PMAC_IG_ERR_DISCARD;
++				if (chan < 4)
++					val[4] |= GSWIP_XRX500_PMAC_IG_PMAP_ENA |
++						  GSWIP_XRX500_PMAC_IG_PMAP_DEFAULT;
++			}
++		} else {
++			/* GSWIP-L: enforce per-channel destination port map so
++			 * both CPU TX and PAE-hit WAN->LAN frames from CBM
++			 * exit directly out physical LAN port 2..5.
++			 */
++			val[1] = ((((chan & 0x8) >> 3) * 2 + 1) << 8) | 0x90;
++			val[3] = BIT(chan);
++			val[4] = GSWIP_XRX500_PMAC_IG_PMAC_PRESENT |
++				 GSWIP_XRX500_PMAC_IG_SPID_DEFAULT |
++				 GSWIP_XRX500_PMAC_IG_SUBID_DEFAULT |
++				 GSWIP_XRX500_PMAC_IG_CLASS_ENA |
++				 GSWIP_XRX500_PMAC_IG_CLASS_DEFAULT |
++				 GSWIP_XRX500_PMAC_IG_PMAP_ENA |
++				 GSWIP_XRX500_PMAC_IG_PMAP_DEFAULT |
++				 GSWIP_XRX500_PMAC_IG_ERR_DISCARD;
++		}
+ 
+ 		err = gswip_xrx500_pmac_write(priv,
+ 					      GSWIP_XRX500_PMAC_TABLE_INGRESS,
+@@ -807,7 +872,25 @@ static int gswip_xrx500_pmac_egress(stru
+ 				u16 val[5] = {};
+ 				u16 addr = port | tc << 4 | flow << 8;
+ 
+-				val[2] = GSWIP_XRX500_PMAC_EG_PMAC_ENA;
++				/* On GSWIP-R, CPU port 0 goes to DMA1RX ch 0
++				 * (shared CPU NAPI), while PAE-hit WAN->LAN
++				 * destinations (ports 2..5) go to DMA1RX ch 5
++				 * (CBM EQM Port 8 -> DMA2TX ch 2..5 -> GSWIP-L).
++				 */
++				if (model->enable_all_ports &&
 +				    (port == 8 || port == 9)) {
 +					/* PAE-hit WLAN destinations (EP 8/9)
 +					 * go to CBM EQM Port 8 without a PMAC
 +					 * header (WAV500 DC_MODE_0 raw eth).
 +					 */
- 					val[1] = 5;
--
--				val[2] = GSWIP_XRX500_PMAC_EG_PMAC_ENA;
++					val[1] = 5;
 +					val[2] = 0;
 +				} else {
 +					if (model->enable_all_ports &&
@@ -298,13 +409,26 @@ the GRX500 SoC datapath:
  
  				err = gswip_xrx500_pmac_write(priv,
  							      GSWIP_XRX500_PMAC_TABLE_EGRESS,
-@@ -889,9 +924,14 @@ static int gswip_xrx500_pmac_bpmap(struc
- 			mutex_unlock(&priv->bm_ram_lock);
+@@ -829,6 +912,7 @@ static int gswip_xrx500_pmac_bpmap(struc
+ 	struct dsa_port *dp;
+ 	int q, p, n_user = 0, err;
+ 
++	mutex_lock(&priv->bm_ram_lock);
+ 	for (q = 0; q < 32; q++) {
+ 		u32 ctrl, val = 0;
+ 
+@@ -836,22 +920,36 @@ static int gswip_xrx500_pmac_bpmap(struc
+ 					       ctrl,
+ 					       !(ctrl & GSWIP_BM_RAM_CTRL_BAS),
+ 					       20, 50000);
+-		if (err)
++		if (err) {
++			mutex_unlock(&priv->bm_ram_lock);
  			return err;
- 		}
 -		regmap_write(priv->gswip, GSWIP_BM_RAM_ADDR, q);
 -		regmap_write(priv->gswip, GSWIP_BM_RAM_CTRL,
 -			     GSWIP_BM_RAM_CTRL_BAS | 0x0E);
++		}
 +		err = regmap_write(priv->gswip, GSWIP_BM_RAM_ADDR, q);
 +		if (!err)
 +			err = regmap_write(priv->gswip, GSWIP_BM_RAM_CTRL,
@@ -316,40 +440,54 @@ the GRX500 SoC datapath:
  		err = regmap_read_poll_timeout(priv->gswip, GSWIP_BM_RAM_CTRL,
  					       ctrl,
  					       !(ctrl & GSWIP_BM_RAM_CTRL_BAS),
-@@ -900,7 +940,11 @@ static int gswip_xrx500_pmac_bpmap(struc
- 			mutex_unlock(&priv->bm_ram_lock);
- 			return err;
- 		}
--		regmap_read(priv->gswip, GSWIP_BM_RAM_VAL(0), &val);
-+		err = regmap_read(priv->gswip, GSWIP_BM_RAM_VAL(0), &val);
+ 					       20, 50000);
+-		if (err)
 +		if (err) {
 +			mutex_unlock(&priv->bm_ram_lock);
 +			return err;
 +		}
++		err = regmap_read(priv->gswip, GSWIP_BM_RAM_VAL(0), &val);
++		if (err) {
++			mutex_unlock(&priv->bm_ram_lock);
+ 			return err;
+-		regmap_read(priv->gswip, GSWIP_BM_RAM_VAL(0), &val);
++		}
  		p = (val & 0x7) | (((val >> 4) & 1) << 3);
  		if (p < 16)
  			port_qmask[p] |= BIT(q);
-@@ -938,6 +982,36 @@ static int gswip_xrx500_pmac_bpmap(struc
+ 	}
++	mutex_unlock(&priv->bm_ram_lock);
+ 
+ 	dsa_switch_for_each_user_port(dp, ds) {
+ 		u16 val[5] = {};
+@@ -884,6 +982,43 @@ static int gswip_xrx500_pmac_bpmap(struc
  			return err;
  	}
  
-+	/* GSWIP-R: also assert WAN/user egress queue backpressure toward
++	/* GSWIP-R: assert cross-direction egress queue backpressure toward
 +	 * WLAN DCDP DMA1TX ch 7/8 (EP 8/9) and LAN P2P ch 0..3 so 802.11ac
-+	 * A-MPDU upload bursts buffer in the 1024-entry rx_out ring instead
-+	 * of overflowing GSWIP-R SRAM (TxAcmDroppedPkts). Omit rxPortMask so
-+	 * download RX congestion never stalls upload DMA channels, and skip
-+	 * any channel already programmed as a dedicated DSA user port.
++	 * A-MPDU bursts and LAN->WLAN L2 streams buffer in their DMA rings
++	 * instead of overflowing GSWIP-R SRAM (TxAcmDroppedPkts):
++	 *  - ch 7/8 (WLAN ingress) watch WAN + LAN (port 2..5) egress queues
++	 *  - ch 0..3 (LAN ingress) watch WAN + WLAN (port 8..9) egress queues
++	 * Never watch the ingress channel's own egress queues or rxPortMask
++	 * so opposite-direction congestion cannot stall or deadlock DMA.
 +	 */
 +	if (gswip_xrx500_model(priv)->enable_all_ports && all_user_qmask) {
 +		static const u8 bp_chans[] = { 0, 1, 2, 3, 7, 8 };
++		u32 lan_qmask = port_qmask[2] | port_qmask[3] |
++				port_qmask[4] | port_qmask[5];
++		u32 wlan_qmask = port_qmask[8] | port_qmask[9];
 +		unsigned int i;
 +
 +		for (i = 0; i < ARRAY_SIZE(bp_chans); i++) {
 +			u8 ch = bp_chans[i];
++			u32 qmask = all_user_qmask |
++				    ((ch == 7 || ch == 8) ? lan_qmask : wlan_qmask);
 +			u16 wval[5] = {
 +				0,
-+				all_user_qmask & 0xFFFF,
-+				(all_user_qmask >> 16) & 0xFFFF,
++				qmask & 0xFFFF,
++				(qmask >> 16) & 0xFFFF,
 +				0, 0
 +			};
 +
@@ -366,14 +504,114 @@ the GRX500 SoC datapath:
  	return 0;
  }
  
-@@ -1056,6 +1130,10 @@ static int gswip_xrx500_setup(struct dsa
- 			 */
- 			regmap_set_bits(priv->gswip, GSWIP_PCE_PCTRL_3p(port),
- 					GSWIP_PCE_PCTRL_3_LNDIS);
-+			if (port == 8 || port == 9)
+@@ -995,7 +1130,32 @@ static int gswip_xrx500_setup(struct dsa
+ 					GSWIP_SDMA_PCTRL_EN);
+ 			regmap_write(priv->gswip, GSWIP_BM_PCFGp(port),
+ 				     GSWIP_BM_PCFG_CNTEN);
++			/* Disable learning and VLAN ingress tag filtering on
++			 * all GSWIP-R ports so P2P frames from GSWIP-L
++			 * (sppid 2..5) enter PAE untagged and PAE misses
++			 * always flood to CPU port 0 (PCE_PMAP_2/3 = 0x1).
++			 */
++			regmap_set_bits(priv->gswip, GSWIP_PCE_PCTRL_3p(port),
++					GSWIP_PCE_PCTRL_3_LNDIS);
++			if ((port >= 2 && port <= 5) || port == 8 || port == 9)
 +				regmap_set_bits(priv->gswip,
 +						GSWIP_PCE_PCTRL_3p(port),
 +						GSWIP_XRX500_PCE_PCTRL_3_IGPTRM);
- 			regmap_write_bits(priv->gswip, GSWIP_PCE_VCTRL(port),
- 					  GSWIP_PCE_VCTRL_VINR |
- 					  GSWIP_PCE_VCTRL_UVR |
++			regmap_write_bits(priv->gswip, GSWIP_PCE_VCTRL(port),
++					  GSWIP_PCE_VCTRL_VINR |
++					  GSWIP_PCE_VCTRL_UVR |
++					  GSWIP_PCE_VCTRL_VIMR |
++					  GSWIP_PCE_VCTRL_VEMR,
++					  FIELD_PREP(GSWIP_PCE_VCTRL_VINR,
++						     GSWIP_PCE_VCTRL_VINR_ALL));
++			if (port < GSWIP_XRX500_R_EXT_PORT)
++				regmap_set_bits(priv->gswip, GSWIP_PCE_PCTRL_0p(port),
++						GSWIP_PCE_PCTRL_0_INGRESS);
+ 		}
++		regmap_clear_bits(priv->gswip, GSWIP_PCE_GCTRL_0,
++				  GSWIP_PCE_GCTRL_0_VLAN);
++		regmap_write(priv->gswip, GSWIP_PCE_PMAP2, BIT(0));
++		regmap_write(priv->gswip, GSWIP_PCE_PMAP3, BIT(0));
+ 	}
+ 
+ 	err = gswip_xrx500_pmac_ingress(priv);
+@@ -1006,7 +1166,11 @@ static int gswip_xrx500_setup(struct dsa
+ 	if (err)
+ 		return err;
+ 
+-	return gswip_xrx500_pmac_bpmap(ds, priv);
++	err = gswip_xrx500_pmac_bpmap(ds, priv);
++	if (err)
++		return err;
++
++	return 0;
+ }
+ 
+ static void gswip_xrx500_phylink_get_caps(struct dsa_switch *ds, int port,
+@@ -1131,11 +1295,19 @@ out_unlock:
+ static int gswip_xrx500_port_set_fid(struct dsa_switch *ds, int port, u16 fid)
+ {
+ 	struct gswip_priv *priv = ds->priv;
++	const struct gswip_xrx500_model *model = gswip_xrx500_model(priv);
++	unsigned int slot = port;
+ 
+ 	if (dsa_is_cpu_port(ds, port))
+ 		return 0;
+ 
+-	return gswip_xrx500_flow_rule_write(priv, port, port, fid);
++	/* On GSWIP-R, PCE TFLOW slots 0..15 are reserved for PAE routing
++	 * classification rules so they evaluate before per-port FID rules.
++	 */
++	if (model->enable_all_ports)
++		slot = 16 + port;
++
++	return gswip_xrx500_flow_rule_write(priv, slot, port, fid);
+ }
+ 
+ /* Every one of these PHYs faces a switch port, so it should carry the
+@@ -1260,6 +1432,19 @@ static int gswip_xrx500_probe(struct pla
+ 	if (err)
+ 		goto out_gphy;
+ 
++	/* Initialize PAE only AFTER gswip_probe_common() succeeds (including
++	 * gswip_validate_cpu_port()) so probe-error unwind never calls
++	 * gswip_xrx500_pae_fini() against an already-torndown switch, and
++	 * remove/shutdown mirror probe in exact LIFO order.
++	 */
++	if (gswip_xrx500_model(priv)->enable_all_ports) {
++		err = gswip_xrx500_pae_init(priv, &chip->pae);
++		if (err)
++			dev_warn(priv->dev,
++				 "PAE HW offload unavailable (%d), continuing in SW mode\n",
++				 err);
++	}
++
+ 	platform_set_drvdata(pdev, chip);
+ 
+ 	return 0;
+@@ -1277,6 +1462,7 @@ static void gswip_xrx500_remove(struct p
+ 	if (!chip)
+ 		return;
+ 
++	gswip_xrx500_pae_fini(&chip->pae);
+ 	dsa_unregister_switch(chip->priv.ds);
+ 	gswip_xrx500_gphy_release(chip);
+ }
+@@ -1288,6 +1474,7 @@ static void gswip_xrx500_shutdown(struct
+ 	if (!chip)
+ 		return;
+ 
++	gswip_xrx500_pae_fini(&chip->pae);
+ 	dsa_switch_shutdown(chip->priv.ds);
+ 
+ 	platform_set_drvdata(pdev, NULL);
+@@ -1328,6 +1515,7 @@ static const struct gswip_xrx500_model g
+ 	.hw_info = {
+ 		.max_ports = GSWIP_XRX500_R_MAX_PORTS,
+ 		.allowed_cpu_ports = BIT(0),
++		.no_vlan_filtering = true,
+ 		.mii_cfg = { [0 ... GSWIP_MAX_PORTS - 1] = -1 },
+ 		.mii_pcdu = { [0 ... GSWIP_MAX_PORTS - 1] = -1 },
+ 		.mdio_layout = &gswip_xrx500_mdio_layout,
