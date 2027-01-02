@@ -539,9 +539,30 @@ static int xrx500_pae_netdev_event(struct notifier_block *nb,
 	switch (event) {
 	case NETDEV_DOWN:
 	case NETDEV_UNREGISTER:
-	case NETDEV_CHANGEUPPER:
 		xrx500_pae_l2_queue(XRX500_L2_EVT_FLUSH_DEV, dev, NULL);
 		break;
+	case NETDEV_CHANGEUPPER: {
+		struct netdev_notifier_changeupper_info *cu = ptr;
+
+		/*
+		 * Only react to bridge-master membership changes on non-bridge
+		 * ports. Adding/removing non-master uppers such as 802.1Q VLAN
+		 * interfaces (e.g. br-lan.100) fires NETDEV_CHANGEUPPER on the
+		 * lower device (br-lan) and must not flush active L2 entries.
+		 */
+		if (cu && cu->master && !netif_is_bridge_master(dev)) {
+			if (!cu->linking)
+				xrx500_pae_l2_queue(XRX500_L2_EVT_FLUSH_DEV,
+						    dev, NULL);
+			else if (xrx500_pae_is_primary_bridge(cu->upper_dev))
+				xrx500_pae_l2_queue(XRX500_L2_EVT_RESYNC,
+						    cu->upper_dev, NULL);
+			else
+				xrx500_pae_l2_queue(XRX500_L2_EVT_FLUSH_DEV,
+						    dev, NULL);
+		}
+		break;
+	}
 	case NETDEV_CHANGENAME:
 		if (netif_is_bridge_master(dev)) {
 			if (xrx500_pae_is_primary_bridge(dev))

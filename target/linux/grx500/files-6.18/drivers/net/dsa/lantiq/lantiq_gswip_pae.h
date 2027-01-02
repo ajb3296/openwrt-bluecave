@@ -45,7 +45,8 @@
 #define GSWIP_PAE_EG_VLAN_NOOP_IDX		0
 #define GSWIP_PAE_EG_VLAN_POP_IDX		1
 #define GSWIP_PAE_EG_VLAN_DYN_START		2
-#define GSWIP_PAE_EG_VLAN_DYN_SIZE		64
+#define GSWIP_PAE_EG_VLAN_DYN_SIZE		63
+#define GSWIP_PAE_WAN_FID			63
 #define GSWIP_PAE_EG_VLAN_CPU_BASE		224
 #define GSWIP_PAE_EG_VLAN_CPU_SLOTS		32
 #define GSWIP_PAE_EG_VLAN_ACT_EN		BIT(0)
@@ -67,9 +68,12 @@
 #define GSWIP_PAE_MTU_SIZE			8
 #define GSWIP_PAE_MAX_CHAIN			16
 
-/* Routing extension IDs bound in PCE TFLOW rules */
+/* Routing extension IDs & PCE TFLOW layout */
 #define GSWIP_PAE_EXTID_TCP			0
 #define GSWIP_PAE_EXTID_UDP			100
+#define GSWIP_PAE_PCE_RULE_COUNT		9
+#define GSWIP_PAE_PCE_VAL0_VLAN_ALT		(BIT(13) | BIT(1))
+#define GSWIP_PAE_PCE_VAL5_VLAN_ALT		(BIT(3) | BIT(2))
 
 /* GSWIP-3.0 PCE Parser Flag MSB / LSB bit definitions */
 #define GSWIP_PFLAG_MSB_IP_FRAG			BIT(10)
@@ -1985,16 +1989,17 @@ out:
 }
 
 static int gswip_pae_pce_tflow_write(struct gswip_priv *priv, u16 slot,
-				     u16 key0, u16 key12, u16 val9)
+				     u16 key0, u16 key12, u16 val9,
+				     bool set_fid, u8 fid)
 {
 	u16 key[GSWIP_XRX500_PCE_FLOW_KEYS] = { key0 };
 	u16 val[GSWIP_XRX500_PCE_FLOW_VALS] = {
-		[0] = 0x0000,
+		[0] = set_fid ? GSWIP_PAE_PCE_VAL0_VLAN_ALT : 0x0000,
 		[1] = 0xFFFF,
-		[2] = 0x0000,
+		[2] = set_fid ? FIELD_PREP(GSWIP_XRX500_PCE_FLOW_VAL2_FID, fid) : 0x0000,
 		[3] = 0x7F1F,
 		[4] = 0x0000,
-		[5] = 0x0000,
+		[5] = set_fid ? GSWIP_PAE_PCE_VAL5_VLAN_ALT : 0x0000,
 		[6] = 0x0006,
 		[7] = 0x0000,
 		[8] = 0x0000,
@@ -2096,37 +2101,96 @@ static int gswip_pae_program_pce_rules(struct gswip_priv *priv)
 	if (err)
 		return err;
 
+	/*
+	 * GSWIP-R PCE TFLOW rules (slots 0..8, inside the 16-slot PAE prefix
+	 * reserved ahead of DSA's per-port rules at 16..):
+	 *
+	 * Because PCE_GCTRL_0_VLAN is enabled for PCE_EG_VLAN (802.1Q PAE),
+	 * GSWIP-3.0 L2 MAC_BRIDGE lookup requires an explicit alternative FID
+	 * action (val[0]=0x2002, val[5]=0x000c, val[2]=fid<<8) on every data
+	 * ingress rule. WAN (port 15) is placed in isolated FID 63 ahead of
+	 * the wildcard LAN/WLAN rules (FID 0) so PAE-miss WAN frames can never
+	 * match LAN/WLAN MAC_BRIDGE entries; PAE-hit flows override nFID via
+	 * session val[8][5:0]. Catchall rules (slots 4 and 8) supply the FID
+	 * for non-TCP/UDP and RT_EXCEP frames (ARP, ICMP, TCP SYN/FIN/ACK).
+	 */
+
 	/* Slot 0: CPU port 0 exclude (RtCtrlEna=1, RtAccelEna=0) */
 	err = gswip_pae_pce_tflow_write(priv, 0,
 					GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY | 0,
-					0x3f3f, 0xFF79);
+					0x3f3f, 0xFF79, false, 0);
 	if (err)
 		return err;
 
-	/* Slot 1: TCP unicast -> PAE ExtId 0 */
+	/* Slots 1..4: WAN external port (port 15) -> PAE + isolated FID 63 */
 	err = gswip_pae_pce_tflow_write(priv, 1,
+					GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY |
+					GSWIP_XRX500_R_EXT_PORT,
+					(0U << 8) | 1U,
+					((u16)GSWIP_PAE_EXTID_TCP << 8) | 0x03,
+					true, GSWIP_PAE_WAN_FID);
+	if (err)
+		return err;
+
+	err = gswip_pae_pce_tflow_write(priv, 2,
+					GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY |
+					GSWIP_XRX500_R_EXT_PORT,
+					(2U << 8) | 3U,
+					((u16)GSWIP_PAE_EXTID_UDP << 8) | 0x03,
+					true, GSWIP_PAE_WAN_FID);
+	if (err)
+		return err;
+
+	err = gswip_pae_pce_tflow_write(priv, 3,
+					GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY |
+					GSWIP_XRX500_R_EXT_PORT,
+					(4U << 8) | 5U,
+					((u16)GSWIP_PAE_EXTID_UDP << 8) | 0x03,
+					true, GSWIP_PAE_WAN_FID);
+	if (err)
+		return err;
+
+	err = gswip_pae_pce_tflow_write(priv, 4,
+					GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY |
+					GSWIP_XRX500_R_EXT_PORT,
+					0x3f3f, 0x0000,
+					true, GSWIP_PAE_WAN_FID);
+	if (err)
+		return err;
+
+	/* Slots 5..8: LAN/WLAN ports -> PAE + L2 MAC_BRIDGE FID 0 */
+	err = gswip_pae_pce_tflow_write(priv, 5,
 					GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY |
 					GSWIP_XRX500_PCE_FLOW_KEY0_PORT,
 					(0U << 8) | 1U,
-					((u16)GSWIP_PAE_EXTID_TCP << 8) | 0x03);
+					((u16)GSWIP_PAE_EXTID_TCP << 8) | 0x03,
+					true, 0);
 	if (err)
 		return err;
 
-	/* Slot 2: UDP IPv4 -> PAE ExtId 100 */
-	err = gswip_pae_pce_tflow_write(priv, 2,
+	err = gswip_pae_pce_tflow_write(priv, 6,
 					GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY |
 					GSWIP_XRX500_PCE_FLOW_KEY0_PORT,
 					(2U << 8) | 3U,
-					((u16)GSWIP_PAE_EXTID_UDP << 8) | 0x03);
+					((u16)GSWIP_PAE_EXTID_UDP << 8) | 0x03,
+					true, 0);
 	if (err)
 		return err;
 
-	/* Slot 3: UDP IPv6 -> PAE ExtId 100 */
-	return gswip_pae_pce_tflow_write(priv, 3,
+	err = gswip_pae_pce_tflow_write(priv, 7,
+					GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY |
+					GSWIP_XRX500_PCE_FLOW_KEY0_PORT,
+					(4U << 8) | 5U,
+					((u16)GSWIP_PAE_EXTID_UDP << 8) | 0x03,
+					true, 0);
+	if (err)
+		return err;
+
+	return gswip_pae_pce_tflow_write(priv, 8,
 					 GSWIP_XRX500_PCE_FLOW_KEY0_VLAN_ANY |
 					 GSWIP_XRX500_PCE_FLOW_KEY0_PORT,
-					 (4U << 8) | 5U,
-					 ((u16)GSWIP_PAE_EXTID_UDP << 8) | 0x03);
+					 0x3f3f, 0x0000,
+					 true, 0);
 }
 
 /*
@@ -2137,7 +2201,8 @@ static int gswip_pae_program_pce_rules(struct gswip_priv *priv)
  * conflicting with WLAN DCDP DstSubIfId:
  *   FID 0      : explicit NO-OP (preserves CPU slow-path TX & L2 MAC_BRIDGE)
  *   FID 1      : POP ALL (strip any STAG/CTAG on egress)
- *   FID 2..63  : refcounted PUSH/REPLACE 802.1Q CTAG(vid)
+ *   FID 2..62  : refcounted PUSH/REPLACE 802.1Q CTAG(vid)
+ *   FID 63     : explicit NO-OP (reserved WAN isolated FID)
  * CPU port 0 uses SUBIFID_BASED (EGVMD=1, EGVFST=224, slots 224..255 = NO-OP)
  * so punted frames always retain their ingress VLAN tags.
  */
@@ -2197,13 +2262,19 @@ static int gswip_pae_eg_vlan_init(struct gswip_pae *pae)
 	if (err)
 		return err;
 
-	/* Slots 2..63: default NO-OP until dynamically allocated */
+	/* Slots 2..62: default NO-OP until dynamically allocated */
 	for (i = GSWIP_PAE_EG_VLAN_DYN_START; i < GSWIP_PAE_EG_VLAN_DYN_SIZE; i++) {
 		err = gswip_pae_eg_vlan_hw_write(priv, (u8)i,
 						 GSWIP_PAE_EG_VLAN_ACT_EN, 0);
 		if (err)
 			return err;
 	}
+
+	/* Slot 63: reserved WAN isolated FID — always explicit NO-OP */
+	err = gswip_pae_eg_vlan_hw_write(priv, GSWIP_PAE_WAN_FID,
+					 GSWIP_PAE_EG_VLAN_ACT_EN, 0);
+	if (err)
+		return err;
 
 	/* CPU port 0 slice (224..255): explicit NO-OP */
 	for (i = 0; i < GSWIP_PAE_EG_VLAN_CPU_SLOTS; i++) {
@@ -2760,8 +2831,8 @@ static void gswip_pae_disable_pce_rules(struct gswip_priv *priv)
 {
 	unsigned int i;
 
-	/* Invalidate PAE TFLOW rules 0..3 */
-	for (i = 0; i < 4; i++)
+	/* Invalidate PAE TFLOW rules 0..(GSWIP_PAE_PCE_RULE_COUNT - 1) */
+	for (i = 0; i < GSWIP_PAE_PCE_RULE_COUNT; i++)
 		gswip_pae_pce_tflow_clear(priv, i);
 
 	/* Clear PAE parser-flag nibble LUT slots 0..5 */
