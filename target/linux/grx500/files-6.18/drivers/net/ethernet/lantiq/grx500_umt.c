@@ -75,13 +75,13 @@ module_param(umt_byte_swap, bool, 0444);
 MODULE_PARM_DESC(umt_byte_swap,
 		 "Enable HW UMT byte swap (MCPY_GCTRL bit 28) on BE MIPS (default 0)");
 
-static unsigned int umt_sw_idle_us = 2000;
+static unsigned int umt_sw_idle_us = 4000;
 module_param(umt_sw_idle_us, uint, 0644);
 MODULE_PARM_DESC(umt_sw_idle_us,
-		 "Idle SW UMT MSG1 polling period in us (0=fixed period_us, max 10000, default 2000)");
+		 "Idle SW UMT MSG1 polling period in us (0=fixed period_us, max 10000, default 4000)");
 
-#define GRX500_UMT_SW_IDLE_STAGE1_TICKS	250U	/* ~50 ms at 200 us before 1 ms backoff */
-#define GRX500_UMT_SW_IDLE_STAGE2_TICKS	450U	/* +~200 ms at 1 ms before idle_us backoff */
+#define GRX500_UMT_SW_IDLE_STAGE1_TICKS	10U	/* ~2 ms at 200 us before 1 ms backoff */
+#define GRX500_UMT_SW_IDLE_STAGE2_TICKS	30U	/* +~20 ms at 1 ms before idle_us backoff */
 #define GRX500_UMT_SW_IDLE_MAX_US	10000U
 
 struct xrx500_umt_port {
