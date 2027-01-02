@@ -38,6 +38,22 @@
 /* PCE parser flags sub-table address */
 #define GSWIP_PAE_PCE_TBL_PARSER_FLAGS		0x18
 
+/* GSWIP-3.0 Egress VLAN Treatment table (PCE_EG_VLAN) & per-port config */
+#define GSWIP_PAE_PCE_TBL_EG_VLAN		0x1E
+#define GSWIP_PAE_PCE_EVLANCFG(p)		(0x541 + 0x10 * (p))
+#define  GSWIP_PAE_PCE_EVLANCFG_SUBIF_MODE	BIT(15)
+#define GSWIP_PAE_EG_VLAN_NOOP_IDX		0
+#define GSWIP_PAE_EG_VLAN_POP_IDX		1
+#define GSWIP_PAE_EG_VLAN_DYN_START		2
+#define GSWIP_PAE_EG_VLAN_DYN_SIZE		64
+#define GSWIP_PAE_EG_VLAN_CPU_BASE		224
+#define GSWIP_PAE_EG_VLAN_CPU_SLOTS		32
+#define GSWIP_PAE_EG_VLAN_ACT_EN		BIT(0)
+#define GSWIP_PAE_EG_VLAN_SVID_REM		BIT(2)
+#define GSWIP_PAE_EG_VLAN_SVID_INS		BIT(3)
+#define GSWIP_PAE_EG_VLAN_CVID_REM		BIT(2)
+#define GSWIP_PAE_EG_VLAN_CVID_INS		BIT(3)
+
 /* Global counter mode bit in PCE_GCTRL_1 (1 = byte counter, 0 = pkt counter) */
 #define GSWIP_PAE_PCE_GCTRL_1_RSCNTMD		BIT(11)
 
@@ -100,6 +116,11 @@ struct gswip_pae_pppoe_entry {
 	u16 sid;
 };
 
+struct gswip_pae_eg_vlan_entry {
+	u16 refcnt;
+	u16 vid;
+};
+
 struct gswip_pae_node {
 	bool valid;
 	bool in_free;
@@ -122,6 +143,7 @@ struct gswip_pae_node {
 	u16 dst_mac_idx;
 	u8 mtu_idx;
 	u8 pppoe_idx;
+	u8 eg_vlan_idx;
 	u8 ext_id;
 
 	/* Cached tuple & counter state */
@@ -154,6 +176,7 @@ struct gswip_pae {
 	struct gswip_pae_mac_entry *mac_tbl;
 	struct gswip_pae_mtu_entry mtu_tbl[GSWIP_PAE_MTU_SIZE];
 	struct gswip_pae_pppoe_entry pppoe_tbl[GSWIP_PAE_PPPOE_SIZE];
+	struct gswip_pae_eg_vlan_entry eg_vlan_tbl[GSWIP_PAE_EG_VLAN_DYN_SIZE];
 
 	s16 free_head;
 	s16 free_tail;
@@ -826,7 +849,18 @@ static void gswip_pae_pin_subtables(struct gswip_pae *pae,
 	    pae->pppoe_tbl[n->pppoe_idx].refcnt > 0 &&
 	    pae->pppoe_tbl[n->pppoe_idx].refcnt < U16_MAX)
 		pae->pppoe_tbl[n->pppoe_idx].refcnt++;
+	if (n->eg_vlan_idx >= GSWIP_PAE_EG_VLAN_DYN_START &&
+	    n->eg_vlan_idx < GSWIP_PAE_EG_VLAN_DYN_SIZE &&
+	    pae->eg_vlan_tbl[n->eg_vlan_idx].refcnt > 0 &&
+	    pae->eg_vlan_tbl[n->eg_vlan_idx].refcnt < U16_MAX)
+		pae->eg_vlan_tbl[n->eg_vlan_idx].refcnt++;
 }
+
+static int gswip_pae_eg_vlan_hw_write(struct gswip_priv *priv, u8 idx,
+				      u16 val0, u16 val1);
+static int gswip_pae_eg_vlan_get(struct gswip_pae *pae, bool vlan_pop,
+				 bool vlan_push, u16 vid);
+static void gswip_pae_eg_vlan_put(struct gswip_pae *pae, u8 idx);
 
 static void gswip_pae_release_subtables(struct gswip_pae *pae,
 					struct gswip_pae_node *n)
@@ -847,6 +881,10 @@ static void gswip_pae_release_subtables(struct gswip_pae *pae,
 	if (n->pppoe_idx < GSWIP_PAE_PPPOE_SIZE)
 		gswip_pae_pppoe_put(pae, n->pppoe_idx);
 	n->pppoe_idx = GSWIP_PAE_PPPOE_NONE;
+	if (n->eg_vlan_idx >= GSWIP_PAE_EG_VLAN_DYN_START &&
+	    n->eg_vlan_idx < GSWIP_PAE_EG_VLAN_DYN_SIZE)
+		gswip_pae_eg_vlan_put(pae, n->eg_vlan_idx);
+	n->eg_vlan_idx = GSWIP_PAE_EG_VLAN_NOOP_IDX;
 }
 
 #define GSWIP_PAE_RECLAIM_MAX_FAILS		5
@@ -1100,6 +1138,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 			new_n->dst_mac_idx = old_n->dst_mac_idx;
 			new_n->mtu_idx = old_n->mtu_idx;
 			new_n->pppoe_idx = old_n->pppoe_idx;
+			new_n->eg_vlan_idx = old_n->eg_vlan_idx;
 			gswip_pae_pin_subtables(pae, new_n);
 			new_n->sub_pinned = true;
 			new_n->quarantined = true;
@@ -1131,6 +1170,7 @@ static int gswip_pae_relocate_slot(struct gswip_pae *pae, u16 old_slot)
 	new_n->dst_mac_idx = old_n->dst_mac_idx;
 	new_n->mtu_idx = old_n->mtu_idx;
 	new_n->pppoe_idx = old_n->pppoe_idx;
+	new_n->eg_vlan_idx = old_n->eg_vlan_idx;
 	new_n->ext_id = old_n->ext_id;
 	new_n->is_ipv6 = old_n->is_ipv6;
 	new_n->l4proto = old_n->l4proto;
@@ -1202,6 +1242,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 	int dst_ip_idx = -1, src_ip_idx = -1, nat_ip_idx = GSWIP_PAE_IP_NONE;
 	int src_mac_idx = -1, dst_mac_idx = -1, mtu_idx = -1;
 	int pppoe_idx = GSWIP_PAE_PPPOE_NONE;
+	int eg_vlan_idx = GSWIP_PAE_EG_VLAN_NOOP_IDX;
 	int slot = -1, stub = -1, tail = -1;
 	s16 handle = -1;
 	bool appended = false, took_free = false, keep_sub = false;
@@ -1362,6 +1403,14 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 			goto err_sub;
 		}
 	}
+	eg_vlan_idx = gswip_pae_eg_vlan_get(pae, flow->vlan_pop,
+					    flow->vlan_push,
+					    flow->out_vlan_id);
+	if (eg_vlan_idx < 0) {
+		err = eg_vlan_idx;
+		eg_vlan_idx = GSWIP_PAE_EG_VLAN_NOOP_IDX;
+		goto err_sub;
+	}
 
 	/* Select session table slot */
 	if (pae->nodes[hval].in_free) {
@@ -1407,7 +1456,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 	op.val[5] = dst_mac_idx & 0x1FF;
 	op.val[6] = flow->pppoe_en ? (pppoe_idx & 0xF) : 0; /* PPPoE idx / no tunnel */
 	op.val[7] = 0x3F << 8; /* RTP measurement disabled */
-	op.val[8] = 0; /* FID=0, FlowId=0 */
+	op.val[8] = eg_vlan_idx & 0x3F; /* Session FID -> PCE_EG_VLAN index, FlowId=0 */
 	op.val[9] = 0; /* DSCP/TC remarking disabled */
 	op.val[10] = 0; /* session byte counter low */
 	op.val[11] = 0; /* session byte counter high */
@@ -1430,6 +1479,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 			qn->dst_mac_idx = dst_mac_idx;
 			qn->mtu_idx = mtu_idx;
 			qn->pppoe_idx = pppoe_idx;
+			qn->eg_vlan_idx = (u8)eg_vlan_idx;
 			qn->ext_id = ext_id;
 			qn->is_ipv6 = flow->is_ipv6;
 			qn->l4proto = flow->l4proto;
@@ -1511,6 +1561,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 				qn->dst_mac_idx = dst_mac_idx;
 				qn->mtu_idx = mtu_idx;
 				qn->pppoe_idx = pppoe_idx;
+				qn->eg_vlan_idx = (u8)eg_vlan_idx;
 				qn->ext_id = ext_id;
 				qn->is_ipv6 = flow->is_ipv6;
 				qn->l4proto = flow->l4proto;
@@ -1553,6 +1604,7 @@ static int gswip_pae_flow_add(void *ctx, const struct xrx500_pae_flow *flow,
 		n->dst_mac_idx = dst_mac_idx;
 		n->mtu_idx = mtu_idx;
 		n->pppoe_idx = pppoe_idx;
+		n->eg_vlan_idx = (u8)eg_vlan_idx;
 		n->ext_id = ext_id;
 		n->is_ipv6 = flow->is_ipv6;
 		n->l4proto = flow->l4proto;
@@ -1590,6 +1642,9 @@ err_slot:
 	}
 err_sub:
 	if (!keep_sub) {
+		if (eg_vlan_idx >= GSWIP_PAE_EG_VLAN_DYN_START &&
+		    eg_vlan_idx < GSWIP_PAE_EG_VLAN_DYN_SIZE)
+			gswip_pae_eg_vlan_put(pae, eg_vlan_idx);
 		if (pppoe_idx != GSWIP_PAE_PPPOE_NONE && pppoe_idx >= 0)
 			gswip_pae_pppoe_put(pae, pppoe_idx);
 		if (dst_mac_idx > 0)
@@ -1724,6 +1779,10 @@ static int gswip_pae_flow_del(void *ctx, u16 handle)
 	if (n->pppoe_idx < GSWIP_PAE_PPPOE_SIZE)
 		gswip_pae_pppoe_put(pae, n->pppoe_idx);
 	n->pppoe_idx = GSWIP_PAE_PPPOE_NONE;
+	if (n->eg_vlan_idx >= GSWIP_PAE_EG_VLAN_DYN_START &&
+	    n->eg_vlan_idx < GSWIP_PAE_EG_VLAN_DYN_SIZE)
+		gswip_pae_eg_vlan_put(pae, n->eg_vlan_idx);
+	n->eg_vlan_idx = GSWIP_PAE_EG_VLAN_NOOP_IDX;
 
 	/* Step 3: Unlink non-head node immediately from chain & reclaim it */
 	if (idx != hval) {
@@ -2070,6 +2129,167 @@ static int gswip_pae_program_pce_rules(struct gswip_priv *priv)
 					 ((u16)GSWIP_PAE_EXTID_UDP << 8) | 0x03);
 }
 
+/*
+ * GSWIP-3.0 Egress VLAN Treatment Table (PCE_EG_VLAN, table 0x1E) management.
+ *
+ * All data egress ports (1..15) use FID_BASED mode (EGVMD=0, EGVFST=0) so PAE
+ * session val[8][5:0] (nFID) selects the egress VLAN treatment without
+ * conflicting with WLAN DCDP DstSubIfId:
+ *   FID 0      : explicit NO-OP (preserves CPU slow-path TX & L2 MAC_BRIDGE)
+ *   FID 1      : POP ALL (strip any STAG/CTAG on egress)
+ *   FID 2..63  : refcounted PUSH/REPLACE 802.1Q CTAG(vid)
+ * CPU port 0 uses SUBIFID_BASED (EGVMD=1, EGVFST=224, slots 224..255 = NO-OP)
+ * so punted frames always retain their ingress VLAN tags.
+ */
+static int gswip_pae_eg_vlan_hw_write(struct gswip_priv *priv, u8 idx,
+				      u16 val0, u16 val1)
+{
+	u32 ctrl;
+	int err;
+
+	mutex_lock(&priv->pce_table_lock);
+	err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL, ctrl,
+				       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+				       20, 50000);
+	if (err)
+		goto out_unlock;
+
+	err = regmap_write(priv->gswip, GSWIP_PCE_TBL_ADDR, idx);
+	if (!err)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_VAL(0), val0);
+	if (!err)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_VAL(1), val1);
+	if (!err)
+		err = regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL,
+				   GSWIP_PCE_TBL_CTRL_BAS |
+				   GSWIP_PCE_TBL_CTRL_OPMOD_ADWR |
+				   GSWIP_PAE_PCE_TBL_EG_VLAN);
+	if (!err) {
+		err = regmap_read_poll_timeout(priv->gswip, GSWIP_PCE_TBL_CTRL,
+					       ctrl,
+					       !(ctrl & GSWIP_PCE_TBL_CTRL_BAS),
+					       20, 50000);
+		if (err)
+			regmap_write(priv->gswip, GSWIP_PCE_TBL_CTRL, 0);
+	}
+out_unlock:
+	mutex_unlock(&priv->pce_table_lock);
+	return err;
+}
+
+static int gswip_pae_eg_vlan_init(struct gswip_pae *pae)
+{
+	struct gswip_priv *priv = pae->priv;
+	unsigned int i, port;
+	int err;
+
+	/* Slot 0: explicit NO-OP (preserves CPU slow-path TX & L2 offload) */
+	err = gswip_pae_eg_vlan_hw_write(priv, GSWIP_PAE_EG_VLAN_NOOP_IDX,
+					 GSWIP_PAE_EG_VLAN_ACT_EN, 0);
+	if (err)
+		return err;
+
+	/* Slot 1: POP ALL (strip any STAG/CTAG) */
+	err = gswip_pae_eg_vlan_hw_write(priv, GSWIP_PAE_EG_VLAN_POP_IDX,
+					 GSWIP_PAE_EG_VLAN_ACT_EN |
+					 GSWIP_PAE_EG_VLAN_SVID_REM,
+					 GSWIP_PAE_EG_VLAN_CVID_REM);
+	if (err)
+		return err;
+
+	/* Slots 2..63: default NO-OP until dynamically allocated */
+	for (i = GSWIP_PAE_EG_VLAN_DYN_START; i < GSWIP_PAE_EG_VLAN_DYN_SIZE; i++) {
+		err = gswip_pae_eg_vlan_hw_write(priv, (u8)i,
+						 GSWIP_PAE_EG_VLAN_ACT_EN, 0);
+		if (err)
+			return err;
+	}
+
+	/* CPU port 0 slice (224..255): explicit NO-OP */
+	for (i = 0; i < GSWIP_PAE_EG_VLAN_CPU_SLOTS; i++) {
+		err = gswip_pae_eg_vlan_hw_write(priv,
+						 (u8)(GSWIP_PAE_EG_VLAN_CPU_BASE + i),
+						 GSWIP_PAE_EG_VLAN_ACT_EN, 0);
+		if (err)
+			return err;
+	}
+
+	/* CPU port 0: SUBIFID_BASED at 224; ports 1..15: FID_BASED at 0 */
+	err = regmap_write(priv->gswip, GSWIP_PAE_PCE_EVLANCFG(0),
+			   GSWIP_PAE_PCE_EVLANCFG_SUBIF_MODE |
+			   GSWIP_PAE_EG_VLAN_CPU_BASE);
+	if (err)
+		return err;
+
+	for (port = 1; port < priv->hw_info->max_ports; port++) {
+		err = regmap_write(priv->gswip, GSWIP_PAE_PCE_EVLANCFG(port), 0);
+		if (err)
+			return err;
+	}
+
+	return regmap_set_bits(priv->gswip, GSWIP_PCE_GCTRL_0,
+			       GSWIP_PCE_GCTRL_0_VLAN);
+}
+
+/* Caller holds pae->lock */
+static int gswip_pae_eg_vlan_get(struct gswip_pae *pae, bool vlan_pop,
+				 bool vlan_push, u16 vid)
+{
+	int i, free_idx = -1, err;
+
+	if (!vlan_push)
+		return vlan_pop ? GSWIP_PAE_EG_VLAN_POP_IDX :
+				  GSWIP_PAE_EG_VLAN_NOOP_IDX;
+
+	if (!vid || vid > 4094)
+		return -EINVAL;
+
+	for (i = GSWIP_PAE_EG_VLAN_DYN_START; i < GSWIP_PAE_EG_VLAN_DYN_SIZE; i++) {
+		if (pae->eg_vlan_tbl[i].refcnt > 0) {
+			if (pae->eg_vlan_tbl[i].vid == vid) {
+				if (pae->eg_vlan_tbl[i].refcnt == U16_MAX)
+					return -ENOSPC;
+				pae->eg_vlan_tbl[i].refcnt++;
+				return i;
+			}
+		} else if (free_idx < 0) {
+			free_idx = i;
+		}
+	}
+
+	if (free_idx < 0)
+		return -ENOSPC;
+
+	/* Strip any existing STAG/CTAG and insert 802.1Q CTAG with @vid */
+	err = gswip_pae_eg_vlan_hw_write(pae->priv, (u8)free_idx,
+					 GSWIP_PAE_EG_VLAN_ACT_EN |
+					 GSWIP_PAE_EG_VLAN_SVID_REM,
+					 GSWIP_PAE_EG_VLAN_CVID_REM |
+					 GSWIP_PAE_EG_VLAN_CVID_INS |
+					 ((vid & 0xFFFU) << 4));
+	if (err)
+		return err;
+
+	pae->eg_vlan_tbl[free_idx].vid = vid;
+	pae->eg_vlan_tbl[free_idx].refcnt = 1;
+	return free_idx;
+}
+
+/* Caller holds pae->lock */
+static void gswip_pae_eg_vlan_put(struct gswip_pae *pae, u8 idx)
+{
+	if (idx < GSWIP_PAE_EG_VLAN_DYN_START ||
+	    idx >= GSWIP_PAE_EG_VLAN_DYN_SIZE)
+		return;
+	if (!pae->eg_vlan_tbl[idx].refcnt)
+		return;
+	if (--pae->eg_vlan_tbl[idx].refcnt == 0) {
+		pae->eg_vlan_tbl[idx].vid = 0;
+		gswip_pae_eg_vlan_hw_write(pae->priv, idx,
+					   GSWIP_PAE_EG_VLAN_ACT_EN, 0);
+	}
+}
+
 /* Debugfs inspection */
 
 static int gswip_pae_dbg_stats_show(struct seq_file *s, void *unused)
@@ -2091,6 +2311,16 @@ static int gswip_pae_dbg_stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "hw_bytes:    %llu\n", pae->stat_bytes);
 	seq_printf(s, "l2_adds:     %llu\n", pae->stat_l2_adds);
 	seq_printf(s, "l2_dels:     %llu\n", pae->stat_l2_dels);
+	{
+		unsigned int i, eg_active = 0;
+
+		for (i = GSWIP_PAE_EG_VLAN_DYN_START;
+		     i < GSWIP_PAE_EG_VLAN_DYN_SIZE; i++) {
+			if (pae->eg_vlan_tbl[i].refcnt > 0)
+				eg_active++;
+		}
+		seq_printf(s, "eg_vlans:    %u\n", eg_active);
+	}
 	mutex_unlock(&pae->lock);
 	return 0;
 }
@@ -2360,11 +2590,12 @@ static int gswip_pae_dbg_sessions_show(struct seq_file *s, void *unused)
 			__be32 sip = htonl(n->src_ip.ip4);
 			__be32 dip = htonl(n->dst_ip.ip4);
 
-			seq_printf(s, "[%4u] h=%4u %s %pI4:%u -> %pI4:%u pmap=0x%04x bytes=%llu\n",
+			seq_printf(s, "[%4u] h=%4u %s %pI4:%u -> %pI4:%u pmap=0x%04x egv=%u bytes=%llu\n",
 				   i, n->hval,
 				   n->l4proto == IPPROTO_TCP ? "TCP" : "UDP",
 				   &sip, n->src_port, &dip, n->dst_port,
-				   n->dst_port_map, n->total_bytes);
+				   n->dst_port_map, n->eg_vlan_idx,
+				   n->total_bytes);
 		} else {
 			struct in6_addr sip6, dip6;
 			int k;
@@ -2373,11 +2604,12 @@ static int gswip_pae_dbg_sessions_show(struct seq_file *s, void *unused)
 				sip6.s6_addr16[k] = htons(n->src_ip.ip6[k]);
 				dip6.s6_addr16[k] = htons(n->dst_ip.ip6[k]);
 			}
-			seq_printf(s, "[%4u] h=%4u %s6 [%pI6c]:%u -> [%pI6c]:%u pmap=0x%04x bytes=%llu\n",
+			seq_printf(s, "[%4u] h=%4u %s6 [%pI6c]:%u -> [%pI6c]:%u pmap=0x%04x egv=%u bytes=%llu\n",
 				   i, n->hval,
 				   n->l4proto == IPPROTO_TCP ? "TCP" : "UDP",
 				   &sip6, n->src_port, &dip6, n->dst_port,
-				   n->dst_port_map, n->total_bytes);
+				   n->dst_port_map, n->eg_vlan_idx,
+				   n->total_bytes);
 		}
 	}
 	mutex_unlock(&pae->lock);
@@ -2572,6 +2804,7 @@ static int gswip_xrx500_pae_init(struct gswip_priv *priv,
 		n->chain_prev = -1;
 		n->chain_next = -1;
 		n->pppoe_idx = GSWIP_PAE_PPPOE_NONE;
+		n->eg_vlan_idx = GSWIP_PAE_EG_VLAN_NOOP_IDX;
 		n->free_prev = (i == 0) ? -1 : (s16)(i - 1);
 		n->free_next = (i == GSWIP_PAE_SESS_SIZE - 1) ? -1 : (s16)(i + 1);
 		pae->handle_to_slot[i] = -1;
@@ -2591,10 +2824,24 @@ static int gswip_xrx500_pae_init(struct gswip_priv *priv,
 		return err;
 	}
 
+	err = gswip_pae_eg_vlan_init(pae);
+	if (err) {
+		dev_err(priv->dev, "PAE egress VLAN table init failed: %d\n", err);
+		regmap_clear_bits(priv->gswip, GSWIP_PCE_GCTRL_0,
+				  GSWIP_PCE_GCTRL_0_VLAN);
+		regmap_clear_bits(priv->gswip, GSWIP_PCE_GCTRL_1,
+				  GSWIP_PAE_PCE_GCTRL_1_RSCNTMD);
+		return err;
+	}
+
 	err = gswip_pae_program_pce_rules(priv);
 	if (err) {
 		dev_err(priv->dev, "PAE PCE rules init failed: %d\n", err);
 		gswip_pae_disable_pce_rules(priv);
+		regmap_clear_bits(priv->gswip, GSWIP_PCE_GCTRL_0,
+				  GSWIP_PCE_GCTRL_0_VLAN);
+		regmap_clear_bits(priv->gswip, GSWIP_PCE_GCTRL_1,
+				  GSWIP_PAE_PCE_GCTRL_1_RSCNTMD);
 		return err;
 	}
 
@@ -2619,6 +2866,8 @@ static int gswip_xrx500_pae_init(struct gswip_priv *priv,
 		pae->ready = false;
 		*pae_out = NULL;
 		gswip_pae_disable_pce_rules(priv);
+		regmap_clear_bits(priv->gswip, GSWIP_PCE_GCTRL_0,
+				  GSWIP_PCE_GCTRL_0_VLAN);
 		return err;
 	}
 
@@ -2638,6 +2887,8 @@ static void gswip_xrx500_pae_fini(struct gswip_pae **pae_ptr)
 	mutex_lock(&pae->lock);
 	pae->ready = false;
 	gswip_pae_disable_pce_rules(pae->priv);
+	regmap_clear_bits(pae->priv->gswip, GSWIP_PCE_GCTRL_0,
+			  GSWIP_PCE_GCTRL_0_VLAN);
 	mutex_unlock(&pae->lock);
 	gswip_pae_mac_bridge_clear_all(pae);
 

@@ -1169,8 +1169,11 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 	bool has_snat_ip = false, has_dnat_ip = false;
 	bool has_snat_port = false, has_dnat_port = false;
 	bool has_pppoe_push = false;
+	bool has_in_vlan = false, has_vlan_pop = false, has_vlan_push = false;
+	bool in_vlan_br = false, out_vlan_br = false;
 	u32 snat_ip = 0, dnat_ip = 0, in_ifindex = 0;
 	u16 snat_port = 0, dnat_port = 0, pppoe_sid = 0;
+	u16 out_vlan_id = 0;
 	u16 in_subif = 0;
 	bool in_subif_valid = false;
 	struct xrx500_pae_ip_key in_ip_key = {};
@@ -1191,7 +1194,8 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		       BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
 		       BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
 		       BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS) |
-		       BIT_ULL(FLOW_DISSECTOR_KEY_TCP);
+		       BIT_ULL(FLOW_DISSECTOR_KEY_TCP) |
+		       BIT_ULL(FLOW_DISSECTOR_KEY_VLAN);
 	if (dissector->used_keys & ~allowed_keys)
 		return -EOPNOTSUPP;
 
@@ -1210,10 +1214,21 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 			return -EOPNOTSUPP;
 		err = xrx500_pae_resolve_port(idev, NULL, &in_is_wan, &in_is_wlan,
 					      &in_port, NULL);
+		if (!err && !in_is_wan && !in_is_wlan) {
+			struct net_device *br;
+
+			rcu_read_lock();
+			br = netdev_master_upper_dev_get_rcu(idev);
+			in_vlan_br = br && netif_is_bridge_master(br) &&
+				     br_vlan_enabled(br);
+			rcu_read_unlock();
+		}
 		dev_put(idev);
 		idev = NULL;
 		if (err)
 			return err;
+		if (in_vlan_br)
+			return -EOPNOTSUPP;
 	}
 
 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
@@ -1245,6 +1260,20 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 		 */
 		if (match.key->flags != 0 || (match.mask->flags & ~allowed_flags))
 			return -EOPNOTSUPP;
+	}
+
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
+		struct flow_match_vlan match;
+
+		flow_rule_match_vlan(rule, &match);
+		if (match.mask->vlan_tpid != htons(0xFFFF) ||
+		    match.key->vlan_tpid != htons(ETH_P_8021Q) ||
+		    match.mask->vlan_id != 0x0FFF ||
+		    !match.key->vlan_id || match.key->vlan_id > 4094 ||
+		    match.mask->vlan_priority != 0 ||
+		    match.mask->vlan_dei != 0)
+			return -EOPNOTSUPP;
+		has_in_vlan = true;
 	}
 
 	{
@@ -1391,6 +1420,20 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 			has_pppoe_push = true;
 			pppoe_sid = act->pppoe.sid;
 			break;
+		case FLOW_ACTION_VLAN_POP:
+			if (has_vlan_pop)
+				return -EOPNOTSUPP;
+			has_vlan_pop = true;
+			break;
+		case FLOW_ACTION_VLAN_PUSH:
+			if (has_vlan_push ||
+			    act->vlan.proto != htons(ETH_P_8021Q) ||
+			    !act->vlan.vid || act->vlan.vid > 4094 ||
+			    act->vlan.prio != 0)
+				return -EOPNOTSUPP;
+			has_vlan_push = true;
+			out_vlan_id = act->vlan.vid;
+			break;
 		default:
 			return -EOPNOTSUPP;
 		}
@@ -1420,6 +1463,9 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 	if (!is_valid_ether_addr(pf.src_mac) || !is_valid_ether_addr(pf.dst_mac))
 		return -EINVAL;
 
+	if (has_vlan_pop && !has_in_vlan)
+		return -EOPNOTSUPP;
+
 	/* Egress interface must be a wired GSWIP DSA user port or DCDP WLAN VAP */
 	if (!odev)
 		return -EOPNOTSUPP;
@@ -1427,12 +1473,27 @@ static int xrx500_pae_ft_replace_locked(struct flow_cls_offload *f,
 				      &out_port, &pf.dst_subif_id);
 	if (err)
 		return err;
+	if (!out_is_wan && !out_is_wlan) {
+		struct net_device *br;
+
+		rcu_read_lock();
+		br = netdev_master_upper_dev_get_rcu(odev);
+		out_vlan_br = br && netif_is_bridge_master(br) &&
+			      br_vlan_enabled(br);
+		rcu_read_unlock();
+		if (out_vlan_br)
+			return -EOPNOTSUPP;
+	}
 
 	/* Reject hairpin out the same port or simultaneous SNAT+DNAT */
 	if ((in_is_wan == out_is_wan && in_is_wlan == out_is_wlan &&
 	     in_port == out_port) ||
 	    (has_snat && has_dnat))
 		return -EOPNOTSUPP;
+
+	pf.vlan_pop = has_vlan_pop;
+	pf.vlan_push = has_vlan_push;
+	pf.out_vlan_id = out_vlan_id;
 
 	if (has_pppoe_push) {
 		if (!out_is_wan)

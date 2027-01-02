@@ -40,6 +40,9 @@ struct xrx500_pae_flow {
 	u16 mtu;
 	bool pppoe_en;    /* true: push PPPoE on upstream, strip PPPoE on downstream */
 	u16 pppoe_sid;    /* host byte order PPPoE session ID */
+	bool vlan_pop;    /* true: strip ingress 802.1Q VLAN tag on egress */
+	bool vlan_push;   /* true: insert/replace 802.1Q CTAG with out_vlan_id */
+	u16 out_vlan_id;  /* 12-bit egress 802.1Q VID (1..4094) when vlan_push */
 };
 
 struct xrx500_pae_stats {
