@@ -17,7 +17,7 @@ Subject: [PATCH] grx500: resolve GSWIP 3.0 FDB bridge FID via priv->vlans and ve
 ---
 --- a/drivers/net/dsa/lantiq/lantiq_gswip_common.c
 +++ b/drivers/net/dsa/lantiq/lantiq_gswip_common.c
-@@ -1146,6 +1146,9 @@
+@@ -1154,6 +1154,9 @@
  	 * entry in a free slot and prepare the VLAN mapping table entry.
  	 */
  	if (idx == -1) {
@@ -27,7 +27,7 @@ Subject: [PATCH] grx500: resolve GSWIP 3.0 FDB bridge FID via priv->vlans and ve
  		idx = gswip_vlan_active_create(priv, bridge, fid, vid);
  		if (idx < 0)
  			return idx;
-@@ -1598,12 +1601,15 @@
+@@ -1606,12 +1609,15 @@
  	int err;
  
  	/* Where the model confines destination lookup to a forwarding domain,

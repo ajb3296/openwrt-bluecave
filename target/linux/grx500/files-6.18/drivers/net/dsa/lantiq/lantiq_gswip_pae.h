@@ -2227,6 +2227,23 @@ static int gswip_pae_eg_vlan_init(struct gswip_pae *pae)
 			return err;
 	}
 
+	/*
+	 * GSWIP-3.0 PCE_EG_VLAN requires CTAG parsing (TVM=0) and unmodified
+	 * ingress VID (VSR=0) on every port — gswip_setup()'s port-based VLAN
+	 * default sets TVM=1 and VSR=1, which causes hardware to treat CTAGs
+	 * as opaque payload and bypass PCE_EG_VLAN strip/insert.
+	 */
+	for (port = 0; port < priv->hw_info->max_ports; port++) {
+		err = regmap_clear_bits(priv->gswip, GSWIP_PCE_PCTRL_0p(port),
+					GSWIP_PCE_PCTRL_0_TVM);
+		if (err)
+			return err;
+		err = regmap_clear_bits(priv->gswip, GSWIP_PCE_VCTRL(port),
+					GSWIP_PCE_VCTRL_VSR);
+		if (err)
+			return err;
+	}
+
 	return regmap_set_bits(priv->gswip, GSWIP_PCE_GCTRL_0,
 			       GSWIP_PCE_GCTRL_0_VLAN);
 }
